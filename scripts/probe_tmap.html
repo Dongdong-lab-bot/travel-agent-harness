@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>腾讯地图 GL JS 代理模式 · 可行性探测</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; font-family: Consolas, monospace; }
+  #wrap { display: flex; flex-direction: column; height: 100vh; }
+  #map { width: 100%; height: 55vh; background: #222; }
+  #log { flex: 1; overflow: auto; background: #111; color: #ddd; padding: 10px 14px; font-size: 12.5px; line-height: 1.7; }
+  .ok { color: #4ade80; }
+  .bad { color: #f87171; }
+  .dim { color: #888; }
+  .head { color: #60a5fa; font-weight: bold; }
+  #verdict { font-size: 15px; font-weight: bold; padding: 6px 0; border-bottom: 1px solid #333; margin-bottom: 8px; }
+</style>
+<!-- 1. 代理必须在 SDK 加载之前配置（前端零 Key，Key 由后台持有） -->
+<script type="text/javascript">
+  window._TMapSecurityConfig = {
+    serviceHost: 'http://127.0.0.1:__WB_HTTP_PORT__/_TMapService/_wbt/__WB_TMAP_SECRET__',
+  };
+</script>
+<!-- 2. 官方 CDN 加载 SDK，不带 key 参数；服务类需要 libraries=service -->
+<script src="https://map.qq.com/api/gljs?v=1.exp&libraries=service"></script>
+</head>
+<body>
+<div id="wrap">
+  <div id="map"></div>
+  <div id="log">
+    <div id="verdict">探测中…</div>
+    <div id="lines"></div>
+  </div>
+</div>
+<script>
+const lines = document.getElementById('lines');
+function log(msg, cls) {
+  const d = document.createElement('div');
+  if (cls) d.className = cls;
+  d.textContent = msg;
+  lines.appendChild(d);
+}
+function setVerdict(msg, cls) {
+  const v = document.getElementById('verdict');
+  v.textContent = msg;
+  v.className = cls || '';
+}
+
+const results = { sdk: false, map: false, geocoder: false, driving: false };
+
+log('SDK 对象 TMap: ' + (typeof TMap !== 'undefined' ? 'OK' : 'MISSING'), typeof TMap !== 'undefined' ? 'ok' : 'bad');
+log('service 命名空间: ' + (typeof TMap !== 'undefined' && TMap.service ? Object.keys(TMap.service).join(', ') : 'MISSING'));
+results.sdk = typeof TMap !== 'undefined';
+
+// ---------- P1 地图能否渲染 ----------
+let map = null;
+try {
+  map = new TMap.Map('map', {
+    zoom: 11,
+    center: new TMap.LatLng(23.10668, 113.32456),  // 广州塔，GCJ-02
+  });
+  results.map = true;
+  log('P1 地图对象创建成功（center=广州塔 GCJ-02）', 'ok');
+  map.on('idle', () => log('P1b 地图首次渲染完成（idle 事件）', 'ok'));
+} catch (e) {
+  log('P1 地图初始化失败: ' + e.message, 'bad');
+}
+
+// ---------- 超时兜底 ----------
+setTimeout(() => {
+  if (!results.geocoder && !results.driving) {
+    setVerdict('结论：服务调用无响应（超时）—— 代理通道可能不通', 'bad');
+  }
+}, 12000);
+
+// ---------- P2 地名 -> 坐标（Geocoder 走代理） ----------
+try {
+  const geo = new TMap.service.Geocoder();
+  geo.getAddress({ address: '广州白云国际机场' })
+    .then(res => {
+      results.geocoder = true;
+      const loc = res && res.result && res.result.location;
+      log('P2 Geocoder 成功: 广州白云国际机场 -> ' + JSON.stringify(loc), 'ok');
+    })
+    .catch(e => log('P2 Geocoder 失败: ' + (e && (e.message || e.status || JSON.stringify(e))), 'bad'));
+} catch (e) {
+  log('P2 Geocoder 不可用: ' + e.message, 'bad');
+}
+
+// ---------- P3 驾车路线规划（Driving 走代理） ----------
+try {
+  const drv = new TMap.service.Driving({ policy: 'LEAST_TIME' });  // policy 必须是字符串
+  drv.search({
+    from: new TMap.LatLng(23.10668, 113.32456),      // 广州塔
+    to:   new TMap.LatLng(23.39244, 113.29879),      // 白云机场
+  })
+    .then(res => {
+      results.driving = true;
+      const r = (res && res.result && res.result.routes && res.result.routes[0]) || null;
+      if (r) {
+        log('P3 Driving 成功: 距离 ' + (r.distance / 1000).toFixed(1) + ' km，预计 ' +
+            Math.round(r.duration / 60) + ' 分钟', 'ok');
+        // 画一条折线，验证"能画在地图上"
+        try {
+          const path = [];
+          r.polyline.forEach(seg => {
+            for (let i = 0; i < seg.length; i += 2) path.push(new TMap.LatLng(seg[i], seg[i + 1]));
+          });
+          new TMap.MultiPolyline({
+            map,
+            styles: { line: new TMap.PolylineStyle({ color: '#3b82f6', width: 6, borderWidth: 2, borderColor: '#fff' }) },
+            geometries: [{ id: 'route', styleId: 'line', paths: path }],
+          });
+          new TMap.MultiMarker({
+            map,
+            styles: { m: new TMap.MarkerStyle({ width: 22, height: 32, anchor: { x: 11, y: 32 } }) },
+            geometries: [
+              { id: 'a', styleId: 'm', position: new TMap.LatLng(23.10668, 113.32456) },
+              { id: 'b', styleId: 'm', position: new TMap.LatLng(23.39244, 113.29879) },
+            ],
+          });
+          log('P3b 折线 ' + path.length + ' 个点 + 2 个标记已绘制到地图', 'ok');
+        } catch (e) {
+          log('P3b 绘制失败: ' + e.message, 'bad');
+        }
+      } else {
+        log('P3 Driving 返回但无 routes: ' + JSON.stringify(res).slice(0, 200), 'bad');
+      }
+      finish();
+    })
+    .catch(e => {
+      log('P3 Driving 失败: ' + (e && (e.message || e.status || JSON.stringify(e))), 'bad');
+      finish();
+    });
+} catch (e) {
+  log('P3 Driving 不可用: ' + e.message, 'bad');
+}
+
+function finish() {
+  const n = Object.values(results).filter(Boolean).length;
+  if (n === 4) setVerdict('结论：全部通过（地图 + 地名解析 + 路线规划 + 绘制），零 Key 可用', 'ok');
+  else setVerdict('结论：部分通过 ' + JSON.stringify(results), 'bad');
+}
+</script>
+</body>
+</html>

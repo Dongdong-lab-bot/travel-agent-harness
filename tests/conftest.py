@@ -1,0 +1,121 @@
+"""测试夹具与契约校验器。
+
+``assert_messages_valid()`` 是整套测试的总护栏：任何一处破坏了
+"assistant 的 tool_calls 与 tool 消息一一对应"的不变式，它都会立刻报出来。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from agent_harness.config import Config
+from agent_harness.models import VALID_ROLES, Message
+from agent_harness.tools import build_default_registry
+
+
+@pytest.fixture
+def dummy_config() -> Config:
+    """不需要真实 Key 的配置对象。"""
+    return Config(api_key="test-key")
+
+
+@pytest.fixture
+def registry():
+    """全新的注册表实例（避免全局注册表在测试间串状态）。"""
+    return build_default_registry()
+
+
+@pytest.fixture(autouse=True)
+def _disable_js_fallback(monkeypatch):
+    """离线测试一律关闭 ``fetch`` 的"读不到就起浏览器"兜底。
+
+    不加这条会有一个隐蔽的坑：只要哪个用例喂进来一大坨 HTML 又抽不出正文，
+    pytest 就会**真去启动 Chromium**（1~3 秒起步、依赖本机已装 playwright），
+    测试既不快也不可复现。
+
+    需要验证兜底逻辑的用例，自己把 ``FETCH_JS_FALLBACK`` 设回 ``1``，
+    并把 ``fetch_js.fetch_js`` 换成假的 —— 不碰真浏览器。
+    """
+    monkeypatch.setenv("FETCH_JS_FALLBACK", "0")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _disable_map_key(monkeypatch):
+    """离线测试一律把**所有**地图 Key 都当成"没配"（腾讯/高德/百度）。
+
+    不加这条会有两个问题，而且都是**静默**的：
+
+    1. 本机 ``.env`` 里**确实**配了 Key，于是 ``poi_info``（它会尽力取一次坐标）、
+       ``plan_route``、``find_stay`` 都会真打网络请求 —— 测试变慢、结果随配额状态
+       变化，还可能因为配额用尽而在别处"偶发红"。
+    2. "没配 Key 时也要给出准确提示"这条路径**永远测不到**。
+
+    **三家都要关**（2026-10-19 补百度）：门面 ``_geo`` 现在虽然只有百度一家，
+    但 ``PROVIDERS`` 是可以加回的，只要别家 Key 还在，那些"断言报错"的用例
+    就可能变成"前一家报错、后一家成功"，红得莫名其妙，或者更糟 —— 静默联网。
+
+    需要验证地图功能的用例，自己把对应 provider 的读 Key 函数换成假 Key，
+    再把 ``build_session`` 换成假 Session —— 不碰真网络。
+    （与 ``_disable_js_fallback`` 同一个套路：**把可选的外部依赖默认关掉**。）
+    """
+    from agent_harness.tools import _amap, _baidu, _tencent
+
+    monkeypatch.setattr(_tencent, "get_map_key", lambda: "")
+    monkeypatch.setattr(_amap, "get_key", lambda: "")
+    monkeypatch.setattr(_baidu, "get_key", lambda: "")
+    # **浏览器端那把也要摘**：``/api/state`` 下发的是 ``get_js_key()``。
+    # 2026-10-19 用户真的往 .env 填了两把 AK 之后，``test_api_state_..._map_key_flag``
+    # 立刻红了 —— 它断言的"没 Key 时下发空串"被本机配置污染。
+    # 只摘 ``get_key`` 是漏了一半：两把 AK 是两个变量、两条读 env 的路径。
+    monkeypatch.setattr(_baidu, "get_js_key", lambda: "")
+    # 「当日额度用尽」的熔断状态是**进程内全局**的（每家一张表）。
+    # 不在这里清，某个用例模拟出来的 121 / 10003 / 302 会让后面的用例直接拿到
+    # "今天不再重试"，变成**跨用例串状态**的偶发红 —— 这种红最难查。
+    _tencent.reset_quota_state()
+    _amap.reset_quota_state()
+    _baidu.reset_quota_state()
+    yield
+
+
+def assert_messages_valid(messages: list[Message]) -> None:
+    """逐条校验 messages 是否符合 docs/数据契约.md 的不变式。"""
+    assert messages, "messages 不应为空"
+    assert messages[0].role == "system", "第 0 条必须是 system 消息"
+
+    for msg in messages:
+        assert msg.role in VALID_ROLES, f"非法 role: {msg.role}"
+
+        if msg.role == "assistant" and msg.tool_calls:
+            # 铁律 2：带工具且无文本时 content 必须是显式 None
+            assert msg.content is None, (
+                f"assistant 带工具调用时 content 必须是 None，实际为 {msg.content!r}"
+            )
+            for call in msg.tool_calls:
+                assert call.type == "function", "tool_call.type 必须是 function"
+                # 铁律 1：arguments 必须是字符串
+                assert isinstance(call.arguments, str), (
+                    f"arguments 必须是 JSON 字符串，实际类型 {type(call.arguments)}"
+                )
+
+        if msg.role == "tool":
+            assert msg.tool_call_id, "tool 消息必须带 tool_call_id"
+            assert isinstance(msg.content, str), "tool 消息的 content 必须是字符串"
+
+    # 配对检查：每个带 tool_calls 的 assistant，后面必须紧跟同样数量、同顺序的 tool 消息
+    index = 0
+    while index < len(messages):
+        msg = messages[index]
+        if msg.role == "assistant" and msg.tool_calls:
+            expected = [c.id for c in msg.tool_calls]
+            actual: list[str] = []
+            cursor = index + 1
+            while cursor < len(messages) and messages[cursor].role == "tool":
+                actual.append(messages[cursor].tool_call_id or "")
+                cursor += 1
+            assert actual == expected, (
+                f"tool 消息与 tool_calls 不匹配：expected={expected}, actual={actual}"
+            )
+            index = cursor
+            continue
+        index += 1

@@ -1,0 +1,603 @@
+"""``plan_route``（腾讯位置服务路线规划）的离线测试。
+
+**全程不联网、不需要 Key**：``_tencent`` 里的 ``build_session`` 与 ``get_map_key``
+被换成假的，所以连"读 .env"这一步都走不到 —— 也就是说，
+即使本机 ``.env`` 里配了真实 Key，这些用例也不会打出去。
+
+（这不只是省事：本机 ``.env`` **确实**配了 ``TENCENT_MAP_KEY``，
+如果不替换读 Key 的入口，"没配 Key 也要能给出准确提示"这条就永远测不到。）
+
+要守住的三条：
+
+1. **纬度在前**。腾讯的 ``from``/``to`` 是 ``纬度,经度``，写反了不报错，
+   只会算出一段毫无意义的"路线"。
+2. **单位原样**：``distance`` 是米、``duration`` 是分钟，工具不做换算。
+3. **公交查不到就是查不到** —— 绝不能"补一条"出来。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agent_harness.tools import _geo, _tencent
+from agent_harness.tools import map as map_tools
+
+# ----------------------------------------------------------------------
+# 假对象
+# ----------------------------------------------------------------------
+
+
+class FakeResponse:
+    def __init__(self, payload: object = None, status_code: int = 200):
+        self.payload = payload
+        self.status_code = status_code
+
+    def json(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+class FakeSession:
+    """按 url 片段路由的假 Session。路由值是 FakeResponse / dict / 异常。"""
+
+    def __init__(self, routes: list[tuple[str, object]]):
+        self.routes = routes
+        self.calls: list[dict] = []
+
+    def get(self, url: str, params: dict | None = None, timeout=None, headers=None):
+        self.calls.append({"url": url, "params": dict(params or {})})
+        for fragment, behavior in self.routes:
+            if fragment in url:
+                if isinstance(behavior, Exception):
+                    raise behavior
+                if isinstance(behavior, FakeResponse):
+                    return behavior
+                return FakeResponse(behavior)
+        raise AssertionError(f"未预置该 url 的响应: {url}")
+
+
+@pytest.fixture(autouse=True)
+def _isolate(monkeypatch):
+    """默认给一个假 Key —— 真 Key 在 .env 里，测"没 Key"的用例得自己关掉。
+
+    另外把 ``_geo.PROVIDERS`` 临时钉回腾讯：本文件的历史用例是照着腾讯的
+    URL 片段（``geocoder/v1``）与错误码（``121``）写的，而**工具层的逻辑与
+    provider 无关** —— 它们要测的是"坐标怎么解析、错误 JSON 怎么拼"。
+    生产已改为百度单源，百度路径由 ``tests/test_baidu.py`` 的端到端用例守着。
+    """
+    monkeypatch.setattr(_geo, "PROVIDERS", ("tencent",))
+    monkeypatch.setattr(_tencent, "get_map_key", lambda: "fake-key")
+    yield
+
+
+def _patch(monkeypatch, routes: list[tuple[str, object]]) -> FakeSession:
+    session = FakeSession(routes)
+    monkeypatch.setattr(_tencent, "build_session", lambda: session)
+    return session
+
+
+def _no_key(monkeypatch) -> None:
+    monkeypatch.setattr(_tencent, "get_map_key", lambda: "")
+
+
+# ----------------------------------------------------------------------
+# 样本数据（结构照腾讯官方返回）
+# ----------------------------------------------------------------------
+
+GEOCODER_OK = {
+    "status": 0,
+    "message": "query ok",
+    "result": {
+        "title": "宽窄巷子",
+        "address": "成都市青羊区金河路",
+        "location": {"lat": 30.6691, "lng": 104.0632},
+        "ad_info": {"city": "成都市", "province": "四川省"},
+    },
+}
+
+DRIVING_OK = {
+    "status": 0,
+    "message": "query ok",
+    "result": {
+        "routes": [
+            {"mode": "driving", "distance": 3200, "duration": 14},
+            {"mode": "driving", "distance": 4100, "duration": 21},
+        ]
+    },
+}
+
+WALKING_OK = {
+    "status": 0,
+    "message": "query ok",
+    "result": {"routes": [{"mode": "walking", "distance": 850, "duration": 12}]},
+}
+
+ROUTES = [
+    ("geocoder/v1", GEOCODER_OK),
+    ("direction/v1/driving", DRIVING_OK),
+]
+
+
+# ----------------------------------------------------------------------
+# 1) 纯函数：坐标 / 模式 / 路线解析
+# ----------------------------------------------------------------------
+
+
+def test_parse_lat_lng_is_latitude_first():
+    """**纬度在前** —— 这条写反了不会报错，只会算出荒唐的路线。"""
+    assert _tencent.parse_lat_lng("30.669,104.063") == (30.669, 104.063)
+
+
+def test_parse_lat_lng_tolerates_fullwidth_comma_and_spaces():
+    assert _tencent.parse_lat_lng(" 30.669 ， 104.063 ") == (30.669, 104.063)
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "30.669", "104.063,30.669,1", None])
+def test_parse_lat_lng_rejects_non_coordinates(raw):
+    assert _tencent.parse_lat_lng(raw) is None
+
+
+@pytest.mark.parametrize("raw", ["91,104", "-91,104", "30,181", "30,-181"])
+def test_parse_lat_lng_rejects_out_of_range(raw):
+    """超出经纬度范围的数字不是坐标，是用户写错了 —— 不能拿它去请求。"""
+    assert _tencent.parse_lat_lng(raw) is None
+
+
+def test_format_lat_lng_keeps_six_decimals():
+    assert _tencent.format_lat_lng(30.6691, 104.0632) == "30.669100,104.063200"
+
+
+def test_resolve_mode_accepts_aliases():
+    assert map_tools.resolve_mode("driving") == "driving"
+    assert map_tools.resolve_mode("开车") == "driving"
+    assert map_tools.resolve_mode("步行") == "walking"
+    assert map_tools.resolve_mode("公交") == "transit"
+    assert map_tools.resolve_mode("TRANSIT") == "transit"
+
+
+def test_resolve_mode_defaults_only_on_empty():
+    """空 = 没传，走默认；给了但不认识 = 报错。
+
+    把"不认识"也默认成 driving 会让"我想走路去"变成驾车耗时，
+    这两种数字能差一个量级。
+    """
+    assert map_tools.resolve_mode("") == "driving"
+    assert map_tools.resolve_mode(None) == "driving"
+    assert map_tools.resolve_mode("飞机") is None
+    assert map_tools.resolve_mode("cycling") is None
+
+
+def test_parse_route_payload_keeps_official_units():
+    """**原样透出**：米与分钟。工具不做换算（换算是模型和前端的事）。"""
+    legs = map_tools.parse_route_payload(DRIVING_OK)
+    assert legs == {"distance_meters": 3200, "duration_minutes": 14}
+    assert "distance_km" not in legs
+    assert "duration_hours" not in legs
+
+
+def test_parse_route_payload_takes_first_route():
+    assert map_tools.parse_route_payload(DRIVING_OK)["distance_meters"] == 3200
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"result": {}},
+        {"result": {"routes": []}},
+        {"result": {"routes": [{"mode": "transit"}]}},
+        None,
+        "not a dict",
+    ],
+)
+def test_parse_route_payload_returns_empty_when_no_usable_route(payload):
+    assert map_tools.parse_route_payload(payload) == {}
+
+
+def test_check_status_flags_a_missing_status_field():
+    """``status`` 缺失**不能当成功** —— 那多半是返回体结构变了。
+
+    本项目在博查那边吃过一次"证据消失"的亏（错误信息的键名读错，
+    只看到 None），所以这里宁可报错也不默认通过。
+    """
+    message, hint = _tencent.check_status({})
+    assert "no usable status field" in message
+    assert hint
+
+
+def test_check_status_translates_quota_error():
+    message, hint = _tencent.check_status(
+        {"status": "121", "message": "此key每日调用量已达到上限"}
+    )
+    # code 实测是**字符串**，用 isinstance(int) 判定会静默漏掉
+    assert "status=121" in message
+    assert "每日调用量已达上限" in hint
+
+
+def test_check_status_is_empty_on_success():
+    assert _tencent.check_status({"status": 0}) == ("", "")
+
+
+# ----------------------------------------------------------------------
+# 2) plan_route：入参解析
+# ----------------------------------------------------------------------
+
+
+def test_plan_route_coordinates_skip_geocoding(monkeypatch):
+    """传坐标就**不该**再调地理编码 —— 省一次配额，也省一次重名歧义。"""
+    session = _patch(monkeypatch, ROUTES)
+    result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+
+    assert len(session.calls) == 1, "传坐标时只应有一次请求"
+    assert "direction/v1/driving" in session.calls[0]["url"]
+    assert result["from"]["resolved_by"] == "coordinates"
+
+
+def test_plan_route_sends_latitude_first(monkeypatch):
+    session = _patch(monkeypatch, ROUTES)
+    map_tools.plan_route("30.669,104.063", "30.657,104.081")
+    params = session.calls[0]["params"]
+    assert params["from"] == "30.669000,104.063000"
+    assert params["to"] == "30.657000,104.081000"
+    assert params["key"] == "fake-key"
+
+
+def test_plan_route_geocodes_place_names(monkeypatch):
+    session = _patch(monkeypatch, ROUTES)
+    result = json.loads(map_tools.plan_route("宽窄巷子", "30.657,104.081"))
+
+    assert len(session.calls) == 2, "地名应触发一次地理编码"
+    assert "geocoder/v1" in session.calls[0]["url"]
+    assert session.calls[0]["params"]["address"] == "宽窄巷子"
+    # 名字用地理编码返回的标题（"宽窄巷子"），比用户输入更规范
+    assert result["from"]["name"] == "宽窄巷子"
+    assert result["from"]["resolved_by"] == "geocoder"
+    assert result["to"]["resolved_by"] == "coordinates"
+
+
+def test_plan_route_accepts_chinese_mode_aliases(monkeypatch):
+    _patch(
+        monkeypatch,
+        [("geocoder/v1", GEOCODER_OK), ("direction/v1/walking", WALKING_OK)],
+    )
+    result = json.loads(map_tools.plan_route("宽窄巷子", "30.657,104.081", mode="步行"))
+    assert result["mode"] == "walking"
+    assert result["distance_meters"] == 850
+
+
+# ----------------------------------------------------------------------
+# 3) plan_route：返回形状
+# ----------------------------------------------------------------------
+
+
+def test_plan_route_returns_contract_shape(monkeypatch):
+    _patch(monkeypatch, ROUTES)
+    result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+
+    assert result["mode"] == "driving"
+    assert result["distance_meters"] == 3200
+    assert result["duration_minutes"] == 14
+    assert result["source"] == "tencent_lbs"
+    assert result["from"]["location"] == {"lat": 30.669, "lng": 104.063}
+    assert result["to"]["location"] == {"lat": 30.657, "lng": 104.081}
+    # 提醒模型"单位要自己换"，否则很容易把 3200 念成"3200 公里"
+    assert "米" in result["note"] and "分钟" in result["note"]
+
+
+# ----------------------------------------------------------------------
+# 4) plan_route：错误路径（都不能抛异常）
+# ----------------------------------------------------------------------
+
+
+def test_plan_route_reports_missing_key(monkeypatch):
+    _no_key(monkeypatch)
+    result = json.loads(map_tools.plan_route("成都", "宽窄巷子"))
+    assert "no map API key configured" in result["error"]
+    # 变量名只在 ``_geo.NO_KEY_HINT`` 里定义一次，工具把整句放进 hint。
+    # 三个变量都要点到：手上只有腾讯或高德 Key 的人不该被劝去申请百度。
+    assert "BAIDU_MAP_AK" in result["hint"]
+    assert "TENCENT_MAP_KEY" in result["hint"] and "AMAP_KEY" in result["hint"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("from_place", ""), ("to_place", ""), ("from_place", None), ("to_place", 5)],
+)
+def test_plan_route_rejects_empty_endpoints(monkeypatch, field, value):
+    _patch(monkeypatch, ROUTES)
+    kwargs = {"from_place": "成都", "to_place": "宽窄巷子", field: value}
+    result = json.loads(map_tools.plan_route(**kwargs))
+    assert "error" in result
+
+
+def test_plan_route_rejects_unknown_mode(monkeypatch):
+    _patch(monkeypatch, ROUTES)
+    result = json.loads(map_tools.plan_route("成都", "宽窄巷子", mode="骑马"))
+    assert "unsupported travel mode" in result["error"]
+    assert result["supported"] == ["driving", "walking", "transit"]
+
+
+def test_plan_route_reports_geocoding_quota_error(monkeypatch):
+    _patch(
+        monkeypatch,
+        [("geocoder/v1", {"status": 121, "message": "此key每日调用量已达到上限"})],
+    )
+    result = json.loads(map_tools.plan_route("成都", "30.657,104.081"))
+    assert "geocoding rejected" in result["error"]
+    assert result["status"] == 121
+    assert "每日调用量已达上限" in result["hint"]
+
+
+def test_plan_route_reports_route_quota_error(monkeypatch):
+    _patch(
+        monkeypatch,
+        [
+            ("geocoder/v1", GEOCODER_OK),
+            ("direction/v1/driving", {"status": 121, "message": "额度用尽"}),
+        ],
+    )
+    result = json.loads(map_tools.plan_route("宽窄巷子", "30.657,104.081"))
+    assert "route query rejected" in result["error"]
+
+
+def test_plan_route_reports_unlocatable_place(monkeypatch):
+    _patch(monkeypatch, [("geocoder/v1", {"status": 0, "result": {}})])
+    result = json.loads(map_tools.plan_route("不存在的鬼地方", "30.657,104.081"))
+    assert "could not locate" in result["error"]
+    assert "latitude first" in result["hint"]
+
+
+def test_plan_route_transit_without_route_is_an_error(monkeypatch):
+    """**公交查不到就报错** —— 交通是用户会照着走的，编一条比报错危险得多。"""
+    _patch(
+        monkeypatch,
+        [
+            ("geocoder/v1", GEOCODER_OK),
+            ("direction/v1/transit", {"status": 0, "result": {"routes": []}}),
+        ],
+    )
+    result = json.loads(
+        map_tools.plan_route("宽窄巷子", "30.657,104.081", mode="transit")
+    )
+    assert "no route found" in result["error"]
+    assert "distance_meters" not in result
+    assert "duration_minutes" not in result
+    assert "Never make up" in result["hint"]
+
+
+def test_plan_route_reports_missing_status(monkeypatch):
+    """响应体里没有 status -> 报错，而不是默认成功。"""
+    _patch(monkeypatch, [("direction/v1/driving", {"foo": "bar"})])
+    result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+    assert "MapError" in result["error"]
+
+
+@pytest.mark.parametrize("boom", [RuntimeError("boom"), ValueError("bad json")])
+def test_plan_route_wraps_transport_errors(monkeypatch, boom):
+    _patch(monkeypatch, [("direction/v1/driving", boom)])
+    result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+    assert "MapError" in result["error"]
+
+
+def test_plan_route_never_raises_on_http_error(monkeypatch):
+    _patch(monkeypatch, [("direction/v1/driving", FakeResponse(None, status_code=502))])
+    result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+    assert "HTTP 502" in result["error"]
+
+
+# ----------------------------------------------------------------------
+# 5) 注册与 schema
+# ----------------------------------------------------------------------
+
+
+def test_tool_is_registered():
+    from agent_harness.tools import build_default_registry
+
+    registry = build_default_registry()
+    assert "plan_route" in registry.names()
+    spec = registry.get("plan_route")
+    assert spec.parameters["required"] == ["from_place", "to_place"]
+    assert spec.parameters["properties"]["mode"]["enum"] == [
+        "driving",
+        "walking",
+        "transit",
+    ]
+
+
+def test_formal_parameter_names_avoid_python_keyword():
+    """形参不能叫 ``from`` —— 那是 Python 关键字，直接语法错误。"""
+    from agent_harness.tools import build_default_registry
+
+    spec = build_default_registry().get("plan_route")
+    properties = spec.parameters["properties"]
+    assert "from" not in properties
+    assert "from_place" in properties and "to_place" in properties
+
+
+def test_module_fixture_installs_a_fake_key():
+    """守门人：本模块的 autouse 夹具必须**晚于** ``conftest._disable_map_key`` 生效。
+
+    两个都是 autouse，靠的是 pytest "外层 conftest 先实例化"的顺序。
+    万一哪天顺序颠倒，这条会红（而不是变成一串看不懂的失败）。
+    """
+    assert _tencent.get_map_key() == "fake-key"
+
+
+# ----------------------------------------------------------------------
+# 地名歧义：传了 city 就走 POI 检索，**别只信地理编码**
+# ----------------------------------------------------------------------
+#
+# 为什么值得单独测：``geocoding`` 是"把字符串当地址"的接口，没有城市上下文
+# 就会给出全国任意一处同名点。2026-11-02 真机实测：
+#   geocode("锦里")     -> 上海 (121.377, 31.288)
+#   geocode("宽窄巷子") -> 北京 (116.596, 40.051)
+# 于是"天府广场到锦里"算出 1675 公里 / 850 分钟，而且全程不报错。
+# 换成 ``place`` 检索 + ``region(成都)``，三条都精确落在成都市区。
+
+CITY_POI_OK = {
+    "status": 0,
+    "data": [
+        {
+            "title": "锦里古街",
+            "address": "武侯区武侯祠大街",
+            "location": {"lat": 30.653791, "lng": 104.055393},
+        },
+        {
+            "title": "锦里",
+            "address": "武侯区",
+            "location": {"lat": 30.651206, "lng": 104.056268},
+        },
+    ],
+}
+
+
+def test_plan_route_with_city_uses_poi_search(monkeypatch):
+    """传了 city：两端都先在该城市检索，**一次地理编码都不发**。"""
+    session = _patch(
+        monkeypatch,
+        [("place/v1/search", CITY_POI_OK), ("direction/v1/driving", DRIVING_OK)],
+    )
+    result = json.loads(map_tools.plan_route("天府广场", "锦里", "driving", "成都"))
+
+    poi_calls = [c for c in session.calls if "place/v1/search" in c["url"]]
+    geocoder_calls = [c for c in session.calls if "geocoder/v1" in c["url"]]
+    assert len(poi_calls) == 2, "两端各检索一次"
+    assert geocoder_calls == [], "有城市就不该再走那条会跑到外省的地理编码"
+    assert all(c["params"]["boundary"] == "region(成都,0)" for c in poi_calls)
+    assert result["from"]["resolved_by"] == "poi_search"
+    assert result["to"]["resolved_by"] == "poi_search"
+    assert result["to"]["name"] == "锦里古街", "取检索结果里的正式名称"
+
+
+def test_plan_route_without_city_keeps_geocoding(monkeypatch):
+    """不传 city 时行为不变（仍走地理编码）—— 跨城路线不该被钉在一个城市里。"""
+    session = _patch(monkeypatch, ROUTES)
+    result = json.loads(map_tools.plan_route("宽窄巷子", "30.657,104.081"))
+    assert any("geocoder/v1" in c["url"] for c in session.calls)
+    assert result["from"]["resolved_by"] == "geocoder"
+
+
+def test_plan_route_with_city_falls_back_to_geocoding_when_poi_misses(monkeypatch):
+    """城市里检索不到（跨城路线就是这种）退回地理编码，**不是直接报错**。"""
+    session = _patch(
+        monkeypatch,
+        [
+            ("place/v1/search", {"status": 0, "data": []}),
+            ("geocoder/v1", GEOCODER_OK),
+            ("direction/v1/driving", DRIVING_OK),
+        ],
+    )
+    result = json.loads(map_tools.plan_route("宽窄巷子", "30.657,104.081", "driving", "西安"))
+
+    assert any("place/v1/search" in c["url"] for c in session.calls), "先试城市检索"
+    assert result["from"]["resolved_by"] == "geocoder", "检索不到才退回地理编码"
+
+
+# ----------------------------------------------------------------------
+# 公交备选方案：用户问"坐地铁"时，第一条可能是公交
+# ----------------------------------------------------------------------
+#
+# 2026-11-02 实测天府广场 → 锦里：腾讯返回 5 条，第一条是"53 路 45 分钟"，
+# 第二、三、四条全是地铁，其中地铁 2 号线直达只要 40 分钟 —— **比排第一的还快**。
+# 只把第一条交出去，就会把"坐地铁怎么走"答成"坐公交"，还慢 5 分钟。
+
+TRANSIT_MULTI = {
+    "status": 0,
+    "result": {
+        "routes": [
+            {
+                "distance": 4199,
+                "duration": 45,
+                "steps": [
+                    {
+                        "mode": "TRANSIT",
+                        "duration": 30,
+                        "lines": [
+                            {
+                                "vehicle": "BUS",
+                                "title": "53路",
+                                "station_count": 3,
+                                "geton": {"title": "太升南路"},
+                                "getoff": {"title": "小南街南"},
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "distance": 3211,
+                "duration": 40,
+                "steps": [
+                    {
+                        "mode": "TRANSIT",
+                        "duration": 12,
+                        "lines": [
+                            {
+                                "vehicle": "SUBWAY",
+                                "title": "地铁2号线",
+                                "station_count": 1,
+                                "geton": {"title": "天府广场"},
+                                "getoff": {"title": "人民公园"},
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "distance": 3612,
+                "duration": 40,
+                "steps": [
+                    {
+                        "mode": "TRANSIT",
+                        "duration": 20,
+                        "lines": [
+                            {
+                                "vehicle": "SUBWAY",
+                                "title": "地铁17号线",
+                                "station_count": 1,
+                                "geton": {"title": "人民公园"},
+                                "getoff": {"title": "小南街"},
+                            }
+                        ],
+                    }
+                ],
+            },
+        ]
+    },
+}
+
+
+def test_transit_payload_carries_alternatives(monkeypatch):
+    """公交要给备选，且备选里要能看到地铁 —— 否则"坐地铁"会被答成"坐公交"。"""
+    _patch(
+        monkeypatch,
+        [
+            ("geocoder/v1", GEOCODER_OK),
+            ("direction/v1/transit", TRANSIT_MULTI),
+            ("direction/v1/driving", DRIVING_OK),
+        ],
+    )
+    data = json.loads(map_tools.plan_route("天府广场", "锦里", "transit"))
+
+    assert data["segments"][0]["line"] == "53路", "主方案仍是 provider 的推荐（第一条）"
+    alternatives = data["alternatives"]
+    assert len(alternatives) == 2, "最多带 2 条备选"
+    lines = [
+        seg["line"]
+        for alt in alternatives
+        for seg in alt["segments"]
+        if seg["kind"] == "ride"
+    ]
+    assert "地铁2号线" in lines, f"备选里要有地铁：{lines}"
+    assert alternatives[0]["duration_minutes"] == 40
+
+
+def test_driving_payload_has_no_alternatives(monkeypatch):
+    """驾车/步行**不带**备选：问"多远"不需要几条平行方案，只会挤上下文。"""
+    _patch(monkeypatch, [("direction/v1/driving", DRIVING_OK)])
+    data = json.loads(map_tools.plan_route("30.630,104.142", "30.669,104.058"))
+    assert "alternatives" not in data
+    assert data["distance_meters"] == 3200

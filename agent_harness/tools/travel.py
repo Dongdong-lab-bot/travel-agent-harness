@@ -1,0 +1,1290 @@
+"""旅游专属工具箱（阶段四）。
+
+五个工具，对应需求 FR-18 ~ FR-22：
+
+| 工具 | 干什么 | 数据来自哪 |
+|---|---|---|
+| ``get_weather`` | 目的地未来几天天气 | Open-Meteo（免 Key） |
+| ``convert_currency`` | 汇率换算 | Frankfurter（免 Key，ECB 日频） |
+| ``estimate_budget`` | 按目的地/天数/人数/档位估算花费 | 本地单价表，零外部依赖 |
+| ``poi_info`` | 某个景点的门票/开放时间/交通等原始资料（+ 坐标，尽力而为） | ``search`` + ``fetch`` 组合（+ 腾讯地理编码） |
+| ``plan_itinerary`` | 按天排上午/下午/晚上的行程骨架 | 本地编排规则 + **真实交通时刻约束** |
+
+三条贯穿全篇的设计约束（都是踩过或预判过坑才定下的）：
+
+1. **工具内部不再调用 LLM**（架构决策 D-7）。``poi_info`` 只把原始资料片段交回，
+   由外层主模型整理成自然语言 —— 这样既不会递归调用，也不会费用失控。
+2. **异常一律转成错误 JSON，绝不向上抛**（能力 A-11「异常不中断」）。
+   模型看得到错误，才有机会换关键词或换工具。
+3. **需要署名/时效说明的数据源，必须把说明写进返回值**：
+   Open-Meteo 要求 CC BY 4.0 署名；Frankfurter 是 ECB 的**日频**数据，
+   周末取到的是上周五的值，所以返回里带 ``date``，免得模型当成实时汇率报给用户。
+
+关于 ``plan_itinerary`` 的**交通约束**（第十一阶段补）：行程排不排得开，取决于
+**真实的车次/航班时刻**。首日下午 3 点才落地，当天上午就是空的；末日下午 2 点的车，
+当天下午和晚上都不该排景点。所以本工具接受 ``arrive_time`` / ``depart_time``
+（来自 ``search_train`` / ``flight_deals`` 的**实际返回**），把装不下的时段
+**整段撤掉**并在 ``cuts`` 里写明原因。它自己**不联网** —— 时刻由模型查好再传进来，
+这样工具保持纯本地、可离线断言，网络失败也不会让排程崩掉。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from datetime import datetime
+from typing import Any
+
+from agent_harness.registry import tool
+from agent_harness.tools import _geo
+from agent_harness.tools._http import err
+from agent_harness.tools._http import TIMEOUT
+from agent_harness.tools._http import build_session
+from agent_harness.tools.web_fetch import fetch
+from agent_harness.tools.web_search import search
+
+__all__ = [
+    "get_weather",
+    "convert_currency",
+    "estimate_budget",
+    "poi_info",
+    "plan_itinerary",
+    "wmo_to_chinese",
+    "estimate_cost",
+    "extract_facts",
+    "build_plan",
+    "usable_segments",
+    "parse_hhmm",
+    "CITY_COSTS",
+    "LEVEL_FACTORS",
+    "DEFAULT_MAX_FORECAST_DAYS",
+]
+
+#: Open-Meteo 免费版最长 16 天预报
+DEFAULT_MAX_FORECAST_DAYS = 16
+DEFAULT_FORECAST_DAYS = 3
+
+_GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+_FRANKFURTER_URL = "https://api.frankfurter.app/latest"
+
+#: Open-Meteo 的许可是 CC BY 4.0，使用必须署名。写进返回值，让它随 tool 消息一起进上下文。
+_WEATHER_ATTRIBUTION = "Weather data by Open-Meteo.com (CC BY 4.0)"
+
+
+# --------------------------------------------------------------------------- #
+# 通用小工具
+# --------------------------------------------------------------------------- #
+
+
+def _clamp(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(number, high))
+
+
+def _json_call(
+    url: str, params: dict[str, Any] | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """发一个 GET 并解析 JSON，返回 ``(payload, error)`` —— **不抛异常**。
+
+    网络的三种坏法（连不上、状态码非 2xx、返回的不是 JSON）在这里统一归一，
+    调用方只管判断 ``error`` 是否为空。
+    """
+    try:
+        response = build_session().get(url, params=params, timeout=TIMEOUT)
+    except Exception as exc:  # noqa: BLE001 —— 连接层异常一律归一
+        return None, f"{type(exc).__name__}: {exc}"[:200]
+
+    if response.status_code >= 400:
+        return None, f"HTTP {response.status_code}"
+
+    try:
+        data = response.json()
+    except Exception as exc:  # noqa: BLE001 —— 服务端返回了非 JSON（如网关错误页）
+        return None, f"InvalidJSON: {type(exc).__name__}"
+
+    if not isinstance(data, dict):
+        return None, "InvalidJSON: expected a JSON object"
+    return data, None
+
+
+# --------------------------------------------------------------------------- #
+# 1) 天气：Open-Meteo
+# --------------------------------------------------------------------------- #
+
+#: WMO 天气代码 -> 中文。Open-Meteo 只给数字代码，不给文字，必须自己翻。
+_WMO_CODES: dict[int, str] = {
+    0: "晴",
+    1: "多云间晴",
+    2: "多云",
+    3: "阴",
+    45: "有雾",
+    48: "雾凇",
+    51: "毛毛雨（小）",
+    53: "毛毛雨（中）",
+    55: "毛毛雨（大）",
+    56: "冻毛毛雨（小）",
+    57: "冻毛毛雨（大）",
+    61: "小雨",
+    63: "中雨",
+    65: "大雨",
+    66: "冻雨（小）",
+    67: "冻雨（大）",
+    71: "小雪",
+    73: "中雪",
+    75: "大雪",
+    77: "米雪",
+    80: "阵雨（小）",
+    81: "阵雨（中）",
+    82: "阵雨（强）",
+    85: "阵雪（小）",
+    86: "阵雪（强）",
+    95: "雷阵雨",
+    96: "雷阵雨伴小冰雹",
+    99: "雷阵雨伴大冰雹",
+}
+
+#: 会下雨（或下雪）的代码，用来给模型一句"要不要带伞"的判断依据
+_WET_CODES = frozenset(
+    [51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99]
+)
+
+_WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def wmo_to_chinese(code: Any) -> str:
+    """WMO 天气代码转中文描述。未知代码返回 ``未知（代码 N）``，不抛异常。"""
+    try:
+        number = int(code)
+    except (TypeError, ValueError):
+        return "未知"
+    return _WMO_CODES.get(number, f"未知（代码 {number}）")
+
+
+@tool(
+    name="get_weather",
+    description=(
+        "Get the weather forecast for a city for the next few days. "
+        "Use it to advise what to pack and to avoid scheduling outdoor sights on rainy days. "
+        "Accepts a city name in Chinese or English, e.g. '杭州' or 'Tokyo'."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "location": {
+                "type": "string",
+                "description": "city name, e.g. '杭州'",
+            },
+            "days": {
+                "type": "integer",
+                "description": "how many days of forecast to return",
+                "default": DEFAULT_FORECAST_DAYS,
+                "minimum": 1,
+                "maximum": DEFAULT_MAX_FORECAST_DAYS,
+            },
+        },
+        "required": ["location"],
+    },
+)
+def get_weather(location: str, days: int = DEFAULT_FORECAST_DAYS) -> str:
+    """查目的地未来几天的天气（JSON 文本）。"""
+    if not isinstance(location, str) or not location.strip():
+        return err("WeatherError: empty location")
+
+    location = location.strip()
+    days = _clamp(days, 1, DEFAULT_MAX_FORECAST_DAYS, DEFAULT_FORECAST_DAYS)
+
+    # 第一步：城市名 -> 经纬度。Open-Meteo 的预报接口只认坐标。
+    geo, geo_error = _json_call(
+        _GEOCODE_URL,
+        {"name": location, "count": 1, "language": "zh", "format": "json"},
+    )
+    if geo_error:
+        return err(
+            f"WeatherError: geocoding failed ({geo_error})",
+            location=location,
+            hint="The place name may be misspelled, or the network is unavailable.",
+        )
+
+    matches = geo.get("results") or []
+    if not matches:
+        return err(
+            "WeatherError: unknown location",
+            location=location,
+            hint="Try the city name in Chinese, e.g. '杭州' or 'Tokyo'.",
+        )
+
+    place = matches[0]
+    latitude = place.get("latitude")
+    longitude = place.get("longitude")
+
+    # 第二步：拉逐日预报
+    forecast, forecast_error = _json_call(
+        _FORECAST_URL,
+        {
+            "latitude": latitude,
+            "longitude": longitude,
+            "daily": (
+                "weather_code,temperature_2m_max,temperature_2m_min,"
+                "precipitation_probability_max"
+            ),
+            "timezone": "auto",
+            "forecast_days": days,
+        },
+    )
+    if forecast_error:
+        return err(
+            f"WeatherError: forecast failed ({forecast_error})",
+            location=location,
+            hint="Retry later; if it keeps failing, tell the user you could not get the forecast.",
+        )
+
+    daily = forecast.get("daily") or {}
+    dates = daily.get("time") or []
+    codes = daily.get("weather_code") or []
+    highs = daily.get("temperature_2m_max") or []
+    lows = daily.get("temperature_2m_min") or []
+    rains = daily.get("precipitation_probability_max") or []
+
+    rows: list[dict[str, Any]] = []
+    for index, date_text in enumerate(dates):
+        code = codes[index] if index < len(codes) else None
+        rows.append(
+            {
+                "date": date_text,
+                "weekday": _weekday_of(date_text),
+                "weather": wmo_to_chinese(code),
+                "weather_code": code,
+                "temp_max": _pick(highs, index),
+                "temp_min": _pick(lows, index),
+                "precip_prob": _pick(rains, index),
+                "wet": _is_wet(code),
+            }
+        )
+
+    wet_days = [row["date"] for row in rows if row["wet"]]
+    payload: dict[str, Any] = {
+        "location": location,
+        "resolved_name": place.get("name"),
+        "admin": place.get("admin1"),
+        "country": place.get("country"),
+        "latitude": latitude,
+        "longitude": longitude,
+        "timezone": forecast.get("timezone"),
+        "days": len(rows),
+        "forecast": rows,
+        "rainy_days": wet_days,
+        "source": "open-meteo",
+        "attribution": _WEATHER_ATTRIBUTION,
+    }
+    if wet_days:
+        payload["advice"] = (
+            f"{len(wet_days)} 天有降水（{ '、'.join(wet_days) }），"
+            "建议提醒带伞并把户外景点排到不下雨的那天。"
+        )
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _pick(sequence: list[Any], index: int) -> Any:
+    return sequence[index] if index < len(sequence) else None
+
+
+def _weekday_of(date_text: Any) -> str:
+    try:
+        parsed = datetime.strptime(str(date_text), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return ""
+    return _WEEKDAY_CN[parsed.weekday()]
+
+
+def _is_wet(code: Any) -> bool:
+    try:
+        return int(code) in _WET_CODES
+    except (TypeError, ValueError):
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# 2) 汇率：Frankfurter（ECB 日频）
+# --------------------------------------------------------------------------- #
+
+
+@tool(
+    name="convert_currency",
+    description=(
+        "Convert an amount between two currencies using the latest ECB reference rates. "
+        "Use it for cross-border trips, e.g. turning a hotel price in JPY into CNY. "
+        "Rates are published daily on working days, so always mention the rate date."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "amount": {
+                "type": "number",
+                "description": "how much money to convert, e.g. 20000",
+            },
+            "from_currency": {
+                "type": "string",
+                "description": "3-letter source currency code, e.g. 'JPY'",
+            },
+            "to_currency": {
+                "type": "string",
+                "description": "3-letter target currency code, e.g. 'CNY'",
+            },
+        },
+        "required": ["amount", "from_currency", "to_currency"],
+    },
+)
+def convert_currency(
+    amount: Any, from_currency: str, to_currency: str
+) -> str:
+    """按 ECB 参考汇率换算金额（JSON 文本）。"""
+    source = (from_currency or "").strip().upper()
+    target = (to_currency or "").strip().upper()
+
+    if not source or not target:
+        return err("CurrencyError: empty currency code")
+
+    try:
+        value = float(amount)
+    except (TypeError, ValueError):
+        return err(f"CurrencyError: amount must be a number, got {amount!r}")
+
+    if value < 0:
+        return err("CurrencyError: amount must not be negative")
+
+    # 同币种不必请求外部接口（ECB 接口对 from == to 会报错）
+    if source == target:
+        return json.dumps(
+            {
+                "amount": value,
+                "from": source,
+                "to": target,
+                "rate": 1.0,
+                "result": round(value, 2),
+                "source": "identity",
+                "note": "Same currency, nothing to convert.",
+            },
+            ensure_ascii=False,
+        )
+
+    # 注意：**不能**把 amount 传给 Frankfurter。
+    # 带了 ``amount`` 时，它返回的 ``rates[to]`` 是「已换算好的金额」而不是汇率
+    # （实测 20000 JPY 返回 rates.CNY = 843.99，直接当汇率用会算出 1687 万）。
+    # 所以这里只问汇率，自己乘。
+    data, request_error = _json_call(
+        _FRANKFURTER_URL,
+        {"from": source, "to": target},
+    )
+    if request_error:
+        unsupported = request_error == "HTTP 404"
+        return err(
+            (
+                "CurrencyError: unsupported currency"
+                if unsupported
+                else f"CurrencyError: {request_error}"
+            ),
+            **{"from": source, "to": target},
+            hint=(
+                "The ECB rate list does not publish this currency code "
+                "(TWD and several others are missing). "
+                "Try a different code, or convert via a currency that is published."
+                if unsupported
+                else "The exchange-rate service is unreachable; retry later."
+            ),
+        )
+
+    rates = data.get("rates") or {}
+    if target not in rates:
+        return err(
+            "CurrencyError: unsupported currency pair",
+            **{"from": source, "to": target},
+            supported_sample=sorted(rates)[:15],
+        )
+
+    rate = float(rates[target])
+    converted = value * rate
+    return json.dumps(
+        {
+            "amount": value,
+            "from": source,
+            "to": target,
+            "rate": rate,
+            "result": round(converted, 2),
+            "rate_date": data.get("date"),
+            "source": "frankfurter (ECB reference rates)",
+            "note": (
+                "ECB publishes rates on working days around 16:00 CET. "
+                f"If today is a weekend, {data.get('date')} is the previous Friday's rate."
+            ),
+        },
+        ensure_ascii=False,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 3) 预算估算：本地单价表（零外部依赖）
+# --------------------------------------------------------------------------- #
+
+#: 城市单价表（人民币，舒适档）。字段含义：
+#:   lodging_night       一间标准间一晚
+#:   meals_day           每人每天餐饮
+#:   transit_day         每人每天市内交通
+#:   tickets_day         每人每天门票
+#:   intercity_roundtrip 每人往返大交通（不乘档位系数）
+#:
+#: 表的意义不是"算准"，而是给模型一个**有依据的起点**，
+#: 再由它结合检索到的实际价格调整。数据为量级参考，随季节浮动。
+#:
+#: 港、澳、台城市均属中国。境外城市按人民币预估，跨境消费请再用 convert_currency 换算。
+CITY_COSTS: dict[str, dict[str, float]] = {
+    # ---------- 中国内地 ----------
+    "杭州": {"lodging_night": 480, "meals_day": 130, "transit_day": 40, "tickets_day": 90, "intercity_roundtrip": 700},
+    "北京": {"lodging_night": 520, "meals_day": 140, "transit_day": 45, "tickets_day": 80, "intercity_roundtrip": 1100},
+    "上海": {"lodging_night": 560, "meals_day": 150, "transit_day": 45, "tickets_day": 90, "intercity_roundtrip": 900},
+    "成都": {"lodging_night": 380, "meals_day": 110, "transit_day": 35, "tickets_day": 70, "intercity_roundtrip": 750},
+    "西安": {"lodging_night": 380, "meals_day": 100, "transit_day": 35, "tickets_day": 90, "intercity_roundtrip": 700},
+    "重庆": {"lodging_night": 380, "meals_day": 110, "transit_day": 35, "tickets_day": 60, "intercity_roundtrip": 750},
+    "广州": {"lodging_night": 450, "meals_day": 140, "transit_day": 40, "tickets_day": 60, "intercity_roundtrip": 900},
+    "深圳": {"lodging_night": 520, "meals_day": 150, "transit_day": 45, "tickets_day": 60, "intercity_roundtrip": 950},
+    "三亚": {"lodging_night": 700, "meals_day": 180, "transit_day": 60, "tickets_day": 120, "intercity_roundtrip": 1300},
+    "厦门": {"lodging_night": 480, "meals_day": 140, "transit_day": 40, "tickets_day": 90, "intercity_roundtrip": 900},
+    "丽江": {"lodging_night": 420, "meals_day": 120, "transit_day": 40, "tickets_day": 100, "intercity_roundtrip": 1100},
+    "昆明": {"lodging_night": 380, "meals_day": 110, "transit_day": 35, "tickets_day": 80, "intercity_roundtrip": 1000},
+    "青岛": {"lodging_night": 450, "meals_day": 130, "transit_day": 40, "tickets_day": 80, "intercity_roundtrip": 850},
+    "南京": {"lodging_night": 450, "meals_day": 130, "transit_day": 40, "tickets_day": 80, "intercity_roundtrip": 700},
+    "苏州": {"lodging_night": 480, "meals_day": 140, "transit_day": 40, "tickets_day": 90, "intercity_roundtrip": 750},
+    "桂林": {"lodging_night": 380, "meals_day": 110, "transit_day": 35, "tickets_day": 100, "intercity_roundtrip": 900},
+    "张家界": {"lodging_night": 400, "meals_day": 110, "transit_day": 40, "tickets_day": 130, "intercity_roundtrip": 950},
+    "哈尔滨": {"lodging_night": 420, "meals_day": 120, "transit_day": 40, "tickets_day": 90, "intercity_roundtrip": 1100},
+    "拉萨": {"lodging_night": 450, "meals_day": 130, "transit_day": 50, "tickets_day": 120, "intercity_roundtrip": 1500},
+    "乌鲁木齐": {"lodging_night": 420, "meals_day": 120, "transit_day": 45, "tickets_day": 100, "intercity_roundtrip": 1600},
+    "贵阳": {"lodging_night": 360, "meals_day": 100, "transit_day": 35, "tickets_day": 80, "intercity_roundtrip": 900},
+    "南宁": {"lodging_night": 360, "meals_day": 100, "transit_day": 35, "tickets_day": 70, "intercity_roundtrip": 850},
+    "福州": {"lodging_night": 420, "meals_day": 120, "transit_day": 40, "tickets_day": 70, "intercity_roundtrip": 800},
+    # ---------- 中国的港澳台 ----------
+    "中国香港": {"lodging_night": 800, "meals_day": 250, "transit_day": 80, "tickets_day": 100, "intercity_roundtrip": 1800},
+    "中国澳门": {"lodging_night": 750, "meals_day": 230, "transit_day": 70, "tickets_day": 90, "intercity_roundtrip": 1700},
+    "台北": {"lodging_night": 600, "meals_day": 180, "transit_day": 60, "tickets_day": 80, "intercity_roundtrip": 2000},
+    # ---------- 境外热门目的地（人民币预估） ----------
+    "东京": {"lodging_night": 900, "meals_day": 280, "transit_day": 90, "tickets_day": 120, "intercity_roundtrip": 3000},
+    "大阪": {"lodging_night": 820, "meals_day": 260, "transit_day": 85, "tickets_day": 110, "intercity_roundtrip": 2800},
+    "京都": {"lodging_night": 850, "meals_day": 270, "transit_day": 85, "tickets_day": 110, "intercity_roundtrip": 2800},
+    "首尔": {"lodging_night": 700, "meals_day": 220, "transit_day": 70, "tickets_day": 90, "intercity_roundtrip": 2200},
+    "曼谷": {"lodging_night": 450, "meals_day": 140, "transit_day": 50, "tickets_day": 80, "intercity_roundtrip": 2000},
+    "清迈": {"lodging_night": 380, "meals_day": 120, "transit_day": 45, "tickets_day": 70, "intercity_roundtrip": 2000},
+    "新加坡": {"lodging_night": 900, "meals_day": 260, "transit_day": 80, "tickets_day": 100, "intercity_roundtrip": 2600},
+    "吉隆坡": {"lodging_night": 420, "meals_day": 130, "transit_day": 45, "tickets_day": 70, "intercity_roundtrip": 2000},
+    "巴厘岛": {"lodging_night": 500, "meals_day": 150, "transit_day": 60, "tickets_day": 90, "intercity_roundtrip": 2800},
+    "巴黎": {"lodging_night": 1100, "meals_day": 350, "transit_day": 110, "tickets_day": 150, "intercity_roundtrip": 5000},
+    "伦敦": {"lodging_night": 1200, "meals_day": 380, "transit_day": 120, "tickets_day": 160, "intercity_roundtrip": 5200},
+    "罗马": {"lodging_night": 950, "meals_day": 320, "transit_day": 100, "tickets_day": 140, "intercity_roundtrip": 4800},
+    "纽约": {"lodging_night": 1300, "meals_day": 400, "transit_day": 130, "tickets_day": 150, "intercity_roundtrip": 6000},
+    "悉尼": {"lodging_night": 1000, "meals_day": 330, "transit_day": 110, "tickets_day": 130, "intercity_roundtrip": 4500},
+}
+
+#: 档位系数：只作用于"当地花费"，往返大交通不乘系数（机票不因你住得省而变便宜）
+LEVEL_FACTORS: dict[str, float] = {
+    "economy": 0.65,
+    "comfort": 1.0,
+    "luxury": 1.8,
+}
+
+#: 档位的中英文别名 -> 标准键
+_LEVEL_ALIASES: dict[str, str] = {
+    "economy": "economy",
+    "budget": "economy",
+    "经济": "economy",
+    "省钱": "economy",
+    "青旅": "economy",
+    "comfort": "comfort",
+    "standard": "comfort",
+    "舒适": "comfort",
+    "标准": "comfort",
+    "中档": "comfort",
+    "luxury": "luxury",
+    "premium": "luxury",
+    "豪华": "luxury",
+    "高端": "luxury",
+}
+
+#: 城市名别名 -> 城市表键
+_CITY_ALIASES: dict[str, str] = {
+    "香港": "中国香港",
+    "hong kong": "中国香港",
+    "澳门": "中国澳门",
+    "macau": "中国澳门",
+    "macao": "中国澳门",
+    "台湾": "台北",
+    "taipei": "台北",
+}
+
+#: 未收录城市使用的通用基准（会明确标注 matched=false，让模型知道这是粗估）
+_DEFAULT_COST: dict[str, float] = {
+    "lodging_night": 450,
+    "meals_day": 130,
+    "transit_day": 45,
+    "tickets_day": 90,
+    "intercity_roundtrip": 900,
+}
+
+
+def _normalize_key(text: str) -> str:
+    return (text or "").strip().lower().replace(" ", "")
+
+
+def match_city(destination: str) -> tuple[str, dict[str, float], bool]:
+    """把用户写的城市名映射到单价表。返回 ``(表键, 单价, 是否命中)``。"""
+    raw = (destination or "").strip()
+    if not raw:
+        return "", dict(_DEFAULT_COST), False
+
+    normalized = _normalize_key(raw)
+    alias = _CITY_ALIASES.get(normalized)
+    if alias:
+        return alias, dict(CITY_COSTS[alias]), True
+
+    for key, cost in CITY_COSTS.items():
+        if normalized == _normalize_key(key):
+            return key, dict(cost), True
+
+    # 带上行政后缀（"杭州市"）或英文名（"Hangzhou"）也要能命中
+    for key, cost in CITY_COSTS.items():
+        if normalized.startswith(_normalize_key(key)):
+            return key, dict(cost), True
+
+    return raw, dict(_DEFAULT_COST), False
+
+
+def resolve_level(level: str) -> tuple[str, float, bool]:
+    """把档位写法归一为 ``(标准键, 系数, 是否识别)``。
+
+    无法识别时**按舒适档处理，但把 ``recognized=False`` 报出去** ——
+    静默兜底会让模型以为自己拿到了"豪华档"的结果。
+    """
+    normalized = _normalize_key(level)
+    if normalized in _LEVEL_ALIASES:
+        key = _LEVEL_ALIASES[normalized]
+        return key, LEVEL_FACTORS[key], True
+    return "comfort", LEVEL_FACTORS["comfort"], False
+
+
+def estimate_cost(
+    destination: str,
+    days: int,
+    travelers: int,
+    level: str = "comfort",
+) -> dict[str, Any]:
+    """预算估算的纯函数版本（便于单测，也便于将来被别处复用）。"""
+    days = max(int(days), 1)
+    travelers = max(int(travelers), 1)
+    nights = max(days - 1, 1)
+    rooms = max(math.ceil(travelers / 2), 1)
+
+    key, costs, matched = match_city(destination)
+    level_key, factor, level_known = resolve_level(level)
+
+    lodging = costs["lodging_night"] * rooms * nights * factor
+    meals = costs["meals_day"] * travelers * days * factor
+    transit = costs["transit_day"] * travelers * days * factor
+    tickets = costs["tickets_day"] * travelers * days * factor
+    # 往返大交通不乘档位系数：机票/高铁票价与你的住宿档次无关
+    intercity = costs["intercity_roundtrip"] * travelers
+
+    breakdown = {
+        "lodging": round(lodging),
+        "meals": round(meals),
+        "local_transit": round(transit),
+        "tickets": round(tickets),
+        "intercity_roundtrip": round(intercity),
+    }
+    total = sum(breakdown.values())
+
+    notes = [
+        f"住宿按 {rooms} 间房 x {nights} 晚估算（2 人一间）。",
+        f"往返大交通按每人 {int(costs['intercity_roundtrip'])} 元估算，不随档位变化。",
+        "单价为量级参考，节假日与旺季会明显上浮；建议再用 search 核对当地实际价格。",
+    ]
+    if not matched:
+        notes.insert(
+            0,
+            f"城市表未收录「{destination}」，已按通用基准估算，误差可能较大。",
+        )
+    if not level_known:
+        notes.insert(
+            0,
+            f"档位「{level}」无法识别，已按舒适档（comfort）计算。"
+            "可改用 economy / comfort / luxury。",
+        )
+    if level_key == "economy":
+        notes.append("经济档已按青旅/快捷酒店与简餐预估。")
+    elif level_key == "luxury":
+        notes.append("豪华档已按高星酒店与较贵餐饮预估，实际可能更高。")
+
+    return {
+        "destination": destination,
+        "matched": matched,
+        "city_key": key,
+        "days": days,
+        "travelers": travelers,
+        "nights": nights,
+        "rooms": rooms,
+        "level": level_key,
+        "level_factor": factor,
+        "currency": "CNY",
+        "breakdown": breakdown,
+        "total": total,
+        "per_person": round(total / travelers),
+        "notes": notes,
+        "source": "local_estimate",
+    }
+
+
+@tool(
+    name="estimate_budget",
+    description=(
+        "Estimate the cost of a trip from a built-in price table. "
+        "Returns a breakdown (lodging / meals / local transit / tickets / travel) plus a total. "
+        "Use it for any budget question, then adjust the result with real prices you found online. "
+        "Levels: 'economy', 'comfort' (default), 'luxury'."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "destination": {
+                "type": "string",
+                "description": "destination city, e.g. '杭州'",
+            },
+            "days": {
+                "type": "integer",
+                "description": "trip length in days",
+                "default": 3,
+                "minimum": 1,
+                "maximum": 30,
+            },
+            "travelers": {
+                "type": "integer",
+                "description": "number of people",
+                "default": 2,
+                "minimum": 1,
+                "maximum": 30,
+            },
+            "level": {
+                "type": "string",
+                "description": "spending level: economy / comfort / luxury",
+                "enum": ["economy", "comfort", "luxury"],
+                "default": "comfort",
+            },
+        },
+        "required": ["destination", "days", "travelers"],
+    },
+)
+def estimate_budget(
+    destination: str,
+    days: int = 3,
+    travelers: int = 2,
+    level: str = "comfort",
+) -> str:
+    """按目的地 / 天数 / 人数 / 档位估算花费（JSON 文本）。"""
+    if not isinstance(destination, str) or not destination.strip():
+        return err("BudgetError: empty destination")
+
+    days = _clamp(days, 1, 30, 3)
+    travelers = _clamp(travelers, 1, 30, 2)
+
+    result = estimate_cost(destination.strip(), days, travelers, level)
+    return json.dumps(result, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- #
+# 4) 景点资料：search + fetch 组合（工具内部不调 LLM）
+# --------------------------------------------------------------------------- #
+
+#: 抽句时关注的关键词：命中它们的句子对"回答门票/时间/交通"最有用
+_FACT_KEYWORDS = (
+    "门票",
+    "票价",
+    "价格",
+    "多少钱",
+    "开放时间",
+    "营业时间",
+    "闭馆",
+    "地址",
+    "交通",
+    "地铁",
+    "公交",
+    "打车",
+    "停车",
+    "预约",
+    "优惠",
+    "免费",
+    "老人",
+    "学生",
+    "儿童",
+    "电话",
+    "建议",
+    "注意",
+    "最佳",
+    "小时",
+)
+
+#: 句末标点（中英文都算）
+_SENTENCE_ENDINGS = ("。", "！", "？", "；", "\n", ". ", "!", "?")
+
+
+def extract_facts(
+    text: str,
+    keywords: tuple[str, ...] = _FACT_KEYWORDS,
+    limit: int = 12,
+    max_chars: int = 160,
+) -> list[str]:
+    """从正文里挑出含关键信息的句子。纯函数，可离线测试。
+
+    为什么不让模型自己读全文？因为全文动辄几千字，而"门票 80 元、开放时间
+    7:00-18:00"这样的句子只有几句。先把它们挑出来，能显著提高模型的命中率。
+    """
+    if not text:
+        return []
+
+    # 先按句末标点切分，再补上逗号切分 —— 中文网页里长句常把多个事实挤在一起
+    chunks: list[str] = []
+    buffer = text
+    for ending in _SENTENCE_ENDINGS:
+        buffer = buffer.replace(ending, "\x00")
+    chunks = [part.strip() for part in buffer.split("\x00") if part.strip()]
+
+    facts: list[str] = []
+    seen: set[str] = set()
+    for chunk in chunks:
+        if not any(keyword in chunk for keyword in keywords):
+            continue
+        if len(chunk) > max_chars:
+            chunk = chunk[:max_chars].rstrip() + "…"
+        fingerprint = chunk[:16]
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        facts.append(chunk)
+        if len(facts) >= limit:
+            break
+    return facts
+
+
+_POI_CANDIDATES = 6
+_POI_PAGES = 2
+_POI_PAGE_CHARS = 4000
+
+
+def _locate(name: str, city: str) -> tuple[dict[str, Any] | None, str, str]:
+    """尽力而为地查一次景点坐标（GCJ-02）。
+
+    返回 ``(坐标, 失败原因, 来源)``；失败时坐标是 ``None``，来源是空串。
+
+    **为什么是"尽力而为"**：``poi_info`` 的核心价值是**门票/开放时间这些原文资料**，
+    它由 ``search`` + ``fetch`` 供源。坐标只是给前端地图用的附加信息（FR-32）。
+    如果因为没配地图 Key、或者地图接口额度用尽，就让整个 ``poi_info`` 失败 ——
+    那是拿附加功能去砸主功能，不划算。
+
+    所以这里**永不抛异常、永不把错误往上冒**：拿不到就返回一句原因，
+    由调用方放进 ``location_note``，模型自己决定要不要提这件事。
+
+    用**地理编码**而不是 POI 搜索：这一步只要一个点，
+    地理编码对"景点名"直接可用，少一层关键词匹配的歧义。
+    """
+    if not _geo.has_any_key():
+        return (
+            None,
+            "未取坐标：未配置任何地图 Key（BAIDU_MAP_AK / TENCENT_MAP_KEY / AMAP_KEY）",
+            "",
+        )
+    try:
+        payload, request_error = _geo.geocode(f"{city}{name}".strip())
+        if request_error:
+            return None, f"未取坐标：{request_error}", ""
+        message, _hint = _geo.check_status(payload)
+        if message:
+            return None, f"未取坐标：地图服务返回 {message}", ""
+        location = ((payload or {}).get("result") or {}).get("location") or {}
+        lat, lng = location.get("lat"), location.get("lng")
+        if lat is None or lng is None:
+            return None, "未取坐标：地理编码没有返回位置（地名可能太泛或不在境内）", ""
+        return (
+            {"lat": float(lat), "lng": float(lng)},
+            "",
+            f"{_geo.source_name(payload)} (GCJ-02)",
+        )
+    except Exception as exc:  # noqa: BLE001 —— 附加信息绝不能连累主流程
+        return None, f"未取坐标：{type(exc).__name__}", ""
+
+
+@tool(
+    name="poi_info",
+    description=(
+        "Collect raw reference material about a specific attraction (ticket price, opening "
+        "hours, transport, discounts). Internally it searches the web and reads the most "
+        "readable pages, then returns extracted sentences. "
+        "It also returns the attraction's GCJ-02 `location` when the map service is "
+        "available -- if you don't see it, just omit coordinates rather than guessing. "
+        "It does NOT summarise -- you must turn the returned facts into the final answer, "
+        "and say so when a fact could not be confirmed."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "attraction name, e.g. '灵隐寺'",
+            },
+            "city": {
+                "type": "string",
+                "description": "city it is in, e.g. '杭州' (helps disambiguate)",
+            },
+        },
+        "required": ["name"],
+    },
+)
+def poi_info(name: str, city: str = "") -> str:
+    """查询一个景点的门票/开放时间/交通等原始资料（JSON 文本）。"""
+    if not isinstance(name, str) or not name.strip():
+        return err("PoiInfoError: empty name")
+
+    name = name.strip()
+    city = (city or "").strip()
+    query = f"{city} {name} 门票 开放时间 交通 攻略".strip()
+
+    # ---- 第一步：找候选来源 ----
+    try:
+        found = json.loads(search(query, max_results=_POI_CANDIDATES))
+    except Exception as exc:  # noqa: BLE001 —— search 理论上不抛，这里仍然兜住
+        return err(f"PoiInfoError: {type(exc).__name__}: {exc}"[:200], query=query)
+
+    if not isinstance(found, dict) or found.get("error"):
+        return err(
+            "PoiInfoSearchFailed",
+            query=query,
+            detail=str((found or {}).get("error"))[:200],
+            hint="Web search is unavailable right now; tell the user the info could not be verified.",
+        )
+
+    candidates = [
+        item
+        for item in (found.get("results") or [])
+        if isinstance(item, dict) and item.get("url")
+    ]
+
+    # ---- 第二步：读可读的前几页，挑出关键句 ----
+    pages: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for item in candidates:
+        if len(pages) >= _POI_PAGES:
+            break
+        try:
+            page = json.loads(fetch(item["url"], max_chars=_POI_PAGE_CHARS))
+        except Exception as exc:  # noqa: BLE001
+            skipped.append({"url": item["url"], "error": type(exc).__name__})
+            continue
+        if not isinstance(page, dict) or page.get("error"):
+            skipped.append(
+                {
+                    "url": item["url"],
+                    "error": str((page or {}).get("error", "Unknown"))[:80],
+                }
+            )
+            continue
+
+        content = page.get("content") or ""
+        pages.append(
+            {
+                "url": item["url"],
+                "title": page.get("title") or item.get("title") or "",
+                "chars": page.get("chars") or len(content),
+                "facts": extract_facts(content),
+                "excerpt": content[:500],
+            }
+        )
+
+    if not pages:
+        return err(
+            "PoiInfoNoReadableSource",
+            query=query,
+            skipped=skipped[:5],
+            hint=(
+                "Candidate pages were unreadable (anti-bot or login walls). "
+                "Try another attraction name, or just use `search` and read snippets."
+            ),
+        )
+
+    location, location_note, location_source = _locate(name, city)
+
+    payload: dict[str, Any] = {
+        "name": name,
+        "city": city,
+        "query": query,
+        "sources": [
+            {"title": item.get("title", ""), "url": item["url"]}
+            for item in candidates[: _POI_CANDIDATES]
+        ],
+        "pages": pages,
+        "skipped": skipped,
+        "note": (
+            "These are raw sentences copied from the pages, not a summary. "
+            "Cross-check them and mark anything you could not confirm."
+        ),
+    }
+    if location:
+        payload["location"] = location
+        payload["location_source"] = location_source
+    else:
+        payload["location_note"] = location_note
+    return json.dumps(payload, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- #
+# 5) 行程骨架：纯本地编排
+# --------------------------------------------------------------------------- #
+
+#: 节奏 -> 每个时段安排几个点
+_PACE_SLOTS: dict[str, dict[str, int]] = {
+    "relaxed": {"morning": 1, "afternoon": 1, "evening": 1},
+    "balanced": {"morning": 1, "afternoon": 2, "evening": 1},
+    "intensive": {"morning": 2, "afternoon": 2, "evening": 1},
+}
+
+_PACE_ALIASES: dict[str, str] = {
+    "relaxed": "relaxed",
+    "slow": "relaxed",
+    "轻松": "relaxed",
+    "慢": "relaxed",
+    "悠闲": "relaxed",
+    "balanced": "balanced",
+    "moderate": "balanced",
+    "适中": "balanced",
+    "标准": "balanced",
+    "intensive": "intensive",
+    "packed": "intensive",
+    "紧凑": "intensive",
+    "特种兵": "intensive",
+}
+
+_SLOT_CN = {"morning": "上午", "afternoon": "下午", "evening": "晚上"}
+
+#: 三个"可排时段"各自的可用窗口（分钟数，从 00:00 起算）。
+#:
+#: 上午 08:00 起、下午 13:00 起（留出午休）、晚上 21:00 收 —— 是给"能不能排下一个点"
+#: 定的一个**可解释**的口径，不是精确到分钟的营业时间（那要靠 ``poi_info``）。
+#: 有了窗口，才能把"真实到达/返程时刻"换算成"当天还剩哪几段能排"。
+_SEGMENT_WINDOWS: dict[str, tuple[int, int]] = {
+    "morning": (8 * 60, 12 * 60),
+    "afternoon": (13 * 60, 17 * 60 + 30),
+    "evening": (18 * 60 + 30, 21 * 60),
+}
+
+#: 一段至少还剩多少分钟，才值得往里排一个景点；不够就**整段撤掉**。
+#: 宁可明说"这段排不了"，也不要塞一个"其实是赶场"的点进去。
+_MIN_USABLE_MINUTES = 90
+
+#: 落地（取行李、进城、可能还要先去酒店放东西）与返程（提前到站/机场、安检）
+#: 各需要预留的分钟数。少了这个缓冲，行程表会很漂亮但根本走不通。
+_ARRIVAL_BUFFER_MINUTES = 90
+_DEPARTURE_BUFFER_MINUTES = 90
+
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def parse_hhmm(text: Any) -> int:
+    """把 ``"11:30"`` 解析成从 00:00 起算的分钟数；格式不对抛 ``ValueError``。
+
+    只认 24 小时制的 ``H:MM`` / ``HH:MM``。**故意不猜**：``"1:30"`` 不猜是下午，
+    因为行程表差 12 小时是灾难性的，宁可让调用方重传。
+    """
+    if not isinstance(text, str):
+        raise ValueError(
+            f"time must be a string like '11:30', got {type(text).__name__}"
+        )
+    match = _HHMM_RE.match(text.strip())
+    if not match:
+        raise ValueError(f"time must look like 'HH:MM' in 24h form, got {text!r}")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        raise ValueError(f"time out of range (00:00-23:59): {text!r}")
+    return hour * 60 + minute
+
+
+def _minutes_to_hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def usable_segments(
+    arrive_minutes: int | None = None,
+    depart_minutes: int | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """算出三个时段里**哪些还能排**，以及被撤掉的段和原因。
+
+    这是"交通约束行程"的全部逻辑，故意做成**纯函数**（输入两个分钟数、输出结论），
+    所以能完全离线断言，不用碰网络。
+
+    调用方决定传哪一头：首日只传 ``arrive_minutes``，末日只传 ``depart_minutes``，
+    当天往返就两个都传。
+
+    :return: ``(可排的段名列表, {被撤的段: 原因})``
+    """
+    start_limit = (
+        None if arrive_minutes is None else arrive_minutes + _ARRIVAL_BUFFER_MINUTES
+    )
+    end_limit = (
+        None if depart_minutes is None else depart_minutes - _DEPARTURE_BUFFER_MINUTES
+    )
+
+    usable: list[str] = []
+    cuts: dict[str, str] = {}
+
+    for segment, (begin, finish) in _SEGMENT_WINDOWS.items():
+        low = begin if start_limit is None else max(begin, start_limit)
+        high = finish if end_limit is None else min(finish, end_limit)
+        if high - low >= _MIN_USABLE_MINUTES:
+            usable.append(segment)
+            continue
+
+        # 把"为什么排不了"写清楚，模型才能如实告诉用户，而不是悄悄少排一个点。
+        reasons: list[str] = []
+        if start_limit is not None and start_limit > begin:
+            reasons.append(
+                f"{_minutes_to_hhmm(arrive_minutes)} 抵达，"
+                f"预留 {_ARRIVAL_BUFFER_MINUTES} 分钟落地进城"
+            )
+        if end_limit is not None and end_limit < finish:
+            reasons.append(
+                f"{_minutes_to_hhmm(depart_minutes)} 出发，"
+                f"需提前 {_DEPARTURE_BUFFER_MINUTES} 分钟到站/机场"
+            )
+        detail = "，".join(reasons) if reasons else "可用时间不足"
+        cuts[segment] = (
+            f"{_SLOT_CN[segment]}撤掉：{detail}，"
+            f"剩余不足 {_MIN_USABLE_MINUTES} 分钟。"
+        )
+
+    return usable, cuts
+
+
+def resolve_pace(pace: str) -> str:
+    """把节奏写法归一为 relaxed / balanced / intensive。"""
+    return _PACE_ALIASES.get(_normalize_key(pace), "balanced")
+
+
+def build_plan(
+    destination: str,
+    days: int,
+    interests: list[str] | None = None,
+    pace: str = "balanced",
+    must_see: list[str] | None = None,
+    arrive_minutes: int | None = None,
+    depart_minutes: int | None = None,
+) -> dict[str, Any]:
+    """行程编排的纯函数版本：把候选景点填进逐日时段槽位。
+
+    ``arrive_minutes`` / ``depart_minutes`` 是**真实交通时刻**（从 00:00 起的分钟数）：
+    首日受前者约束、末日受后者约束，当天往返时两者同时生效。
+    装不下的时段会**整段撤掉**，并在该日的 ``cuts`` 里写明原因 ——
+    空槽位是"排不了"，不是"还没排"，这个区别必须让模型看得见。
+    """
+    days = max(int(days), 1)
+    topics = [str(item).strip() for item in (interests or []) if str(item).strip()]
+    spots = [str(item).strip() for item in (must_see or []) if str(item).strip()]
+    pace_key = resolve_pace(pace)
+    slots = _PACE_SLOTS[pace_key]
+
+    remaining = list(spots)
+    itinerary: list[dict[str, Any]] = []
+    no_slot_days: list[int] = []
+
+    for day in range(1, days + 1):
+        theme = topics[(day - 1) % len(topics)] if topics else "综合"
+
+        # 首日受到达时刻约束、末日受返程时刻约束；days == 1 时两个都生效（当天往返）。
+        usable, cuts = usable_segments(
+            arrive_minutes if day == 1 else None,
+            depart_minutes if day == days else None,
+        )
+        if not usable:
+            no_slot_days.append(day)
+
+        day_slots: dict[str, list[str]] = {}
+        for slot in ("morning", "afternoon", "evening"):
+            if slot not in usable:
+                day_slots[slot] = []  # 明确留空：这一段时间在路上
+                continue
+            planned: list[str] = []
+            for _ in range(slots[slot]):
+                if remaining:
+                    planned.append(remaining.pop(0))
+                else:
+                    planned.append(f"自由安排（推荐方向：{theme}）")
+            day_slots[slot] = planned
+
+        entry: dict[str, Any] = {
+            "day": day,
+            "theme": theme,
+            "slots": day_slots,
+        }
+        if cuts:
+            entry["cuts"] = cuts
+        itinerary.append(entry)
+
+    left_over = remaining  # 天数排不下时，不丢弃，明确交回给模型
+    notes = [
+        "这是骨架，不是最终行程：具体景点顺序、开放时间与交通需结合 poi_info / get_weather 的结果调整。",
+        "老人或小孩同行时，建议每天不超过 2 个主要景点，并保留午休时间。",
+    ]
+    if left_over:
+        notes.append(
+            f"以下地点没排进 {days} 天，请与用户确认是否延长天数或取舍：{'、'.join(left_over)}"
+        )
+    if not spots:
+        notes.append(
+            "调用时未提供 must_see，槽位已按兴趣方向留白；可先用 poi_info 或 search 确定具体景点再排。"
+        )
+
+    transport: dict[str, Any] = {}
+    if arrive_minutes is not None:
+        transport["arrive_time"] = _minutes_to_hhmm(arrive_minutes)
+    if depart_minutes is not None:
+        transport["depart_time"] = _minutes_to_hhmm(depart_minutes)
+    if transport:
+        transport["arrival_buffer_minutes"] = _ARRIVAL_BUFFER_MINUTES
+        transport["departure_buffer_minutes"] = _DEPARTURE_BUFFER_MINUTES
+        transport["min_usable_minutes"] = _MIN_USABLE_MINUTES
+
+        described = []
+        if arrive_minutes is not None:
+            described.append(f"首日 {_minutes_to_hhmm(arrive_minutes)} 抵达")
+        if depart_minutes is not None:
+            described.append(f"末日 {_minutes_to_hhmm(depart_minutes)} 出发")
+        notes.append(
+            f"已按真实交通时刻收缩行程（{'；'.join(described)}）："
+            f"装不下的时段整段撤掉，原因写在该日的 cuts 里。"
+            f"打车/地铁进城的实际耗时会浮动，落地缓冲按 {_ARRIVAL_BUFFER_MINUTES} 分钟估的。"
+        )
+        if no_slot_days:
+            listed = "、".join(f"第 {d} 天" for d in no_slot_days)
+            notes.append(
+                f"{listed}没有可用时段（当天基本在路上），"
+                f"请如实告知用户，并建议改签到更早/更晚的班次或增加一天。"
+            )
+
+    result: dict[str, Any] = {
+        "destination": destination,
+        "days": days,
+        "pace": pace_key,
+        "interests": topics,
+        "itinerary": itinerary,
+        "unplaced": left_over,
+        "notes": notes,
+        "source": "local_planner",
+    }
+    if transport:
+        result["transport"] = transport
+    return result
+
+
+@tool(
+    name="plan_itinerary",
+    description=(
+        "Turn a list of places into a day-by-day skeleton (morning / afternoon / evening). "
+        "Purely local -- it does not search or call a model. "
+        "Give it the attractions you already decided on via `must_see`, plus the traveller's "
+        "interests and pace, and then refine the result in your final answer. "
+        "IMPORTANT: if you already know the real arrival / departure time (from `search_train` "
+        "or `flight_deals`), pass them as `arrive_time` / `depart_time` -- the tool then drops "
+        "the day-1 / last-day segments that no longer fit and explains why in `cuts`. "
+        "Call it without them only when the traveller's transport is genuinely unknown."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "destination": {
+                "type": "string",
+                "description": "destination city",
+            },
+            "days": {
+                "type": "integer",
+                "description": "number of days to plan",
+                "default": 3,
+                "minimum": 1,
+                "maximum": 15,
+            },
+            "interests": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "interests to theme each day with, e.g. ['自然', '美食']",
+            },
+            "pace": {
+                "type": "string",
+                "description": "relaxed / balanced / intensive",
+                "enum": ["relaxed", "balanced", "intensive"],
+                "default": "balanced",
+            },
+            "must_see": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "places to fit into the schedule, in priority order",
+            },
+            "arrive_time": {
+                "type": "string",
+                "description": (
+                    "Time the traveller reaches the destination ON DAY 1, 'HH:MM' 24h "
+                    "(e.g. '11:30'). Take it from the real `search_train` / `flight_deals` "
+                    "arrival time, not from guesswork. Day-1 segments that no longer fit "
+                    "after arrival are dropped."
+                ),
+            },
+            "depart_time": {
+                "type": "string",
+                "description": (
+                    "Time the traveller leaves the destination ON THE LAST DAY, 'HH:MM' 24h "
+                    "(e.g. '14:00'). Take it from the real `search_train` / `flight_deals` "
+                    "departure time, not from guesswork. Last-day segments that no longer fit "
+                    "before it are dropped. For a same-day round trip pass both."
+                ),
+            },
+        },
+        "required": ["destination", "days"],
+    },
+)
+def plan_itinerary(
+    destination: str,
+    days: int = 3,
+    interests: list[str] | None = None,
+    pace: str = "balanced",
+    must_see: list[str] | None = None,
+    arrive_time: str | None = None,
+    depart_time: str | None = None,
+) -> str:
+    """按天生成上午 / 下午 / 晚上的行程骨架（JSON 文本）。
+
+    ``arrive_time`` / ``depart_time`` 是**真实交通时刻**，由模型从
+    ``search_train`` / ``flight_deals`` 的结果里取来传入；本工具自己不联网。
+    """
+    if not isinstance(destination, str) or not destination.strip():
+        return err("ItineraryError: empty destination")
+
+    try:
+        arrive_minutes = parse_hhmm(arrive_time) if arrive_time else None
+        depart_minutes = parse_hhmm(depart_time) if depart_time else None
+    except ValueError as exc:
+        return err(f"ItineraryError: {exc}")
+
+    days = _clamp(days, 1, 15, 3)
+    result = build_plan(
+        destination.strip(),
+        days,
+        interests,
+        pace,
+        must_see,
+        arrive_minutes=arrive_minutes,
+        depart_minutes=depart_minutes,
+    )
+    return json.dumps(result, ensure_ascii=False)

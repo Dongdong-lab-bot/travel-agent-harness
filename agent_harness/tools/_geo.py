@@ -1,0 +1,732 @@
+"""地图门面：**百度优先，腾讯、高德依次兜底**。
+
+``PROVIDERS = ("baidu", "tencent", "amap")``
+
+## 为什么是这个顺序（2026-10-19 定）
+
+**百度排第一**：三家商业地图里唯一允许个人认证开发者购买配额流量包的
+（30 元/万次，见 ``_baidu.py`` 开头；腾讯要营业执照、高德要「技术服务许可」），
+所以它承担日常主力 —— 勾齐"地点检索 / 地理编码 / 三种路线"后额度最宽，
+``place`` 只有 100/日 的那口井由"地理编码优先"策略绕开。
+
+**腾讯排第二**：``transit`` 实测可用（``status=0``），``place`` 200/日 比百度宽，
+百度额度用尽时能接住公交与 POI。它同样**不能充值**，所以只当"临时接住"。
+
+**高德排第三**：只实现了 ``driving`` / ``walking``（公交要城市编码，而本项目
+``plan_route`` 没有城市参数），``place`` 也是 100/日；它的主要价值在
+5000/日 的**地理编码**，所以放在最后兜底。
+
+**顺序不是装饰**：``_run`` 按元组顺序逐个尝试、第一个成功就返回 ——
+改顺序等于改"谁先烧额度"。加回或摘掉一家都只改这一行，消费者一行不动
+（``tests/test_tools_*`` 也是靠这个才做到"换源不用改断言"）。
+
+## 这一层仍然解决两件事
+
+上层（``plan_route`` / ``find_stay`` / ``search_hotels`` / ``poi_info`` / 网页取坐标）
+只该关心"我要一个坐标 / 一串酒店 / 一段路程"，不该关心：
+
+1. **今天额度还剩多少**（百度 ``4`` / ``301`` / ``302`` 都是额度类，命中即熔断）；
+2. **这家的错误码是什么意思**（``210`` 是 IP 白名单、``240`` 是没勾服务、``220`` 是
+   Referer —— 三个码三套排查动作，混成一句"调用失败"等于没说）。
+
+## 坐标系
+
+内部口径**始终是 GCJ-02**。百度原生是 BD-09，但接口支持
+``coord_type=gcj02`` / ``ret_coordtype=gcj02``，所以进出的都是 GCJ-02；
+BD-09 只在浏览器端出现（``web/map.js`` 喂给 BMapGL 之前转换）。
+
+## 多源切换判据（**当前生效**）
+
+下面这张表说明"什么时候该换下一家"。现在三家都在 ``PROVIDERS`` 里，
+所以它**真的在被执行**：百度出问题就按它判要不要切腾讯，再不行切高德。
+
+| 当前这家的情况 | 切下一家 | 归类 |
+|---|---|---|
+| 没配 Key / 今日已熔断 | 是（不发请求） | ``no_key`` / ``breaker_open`` |
+| 连不上 / HTTP 4xx+ / 不是 JSON | 是 | ``network_error`` |
+| ``status`` 缺失、结构变了、未知码 | 是 | ``unexpected_response`` |
+| ``121`` 日额度（或额度没分配给该 Key） | 是（并记熔断） | ``quota_exhausted`` |
+| ``347`` 无匹配（地理编码 / POI） | 是 | ``no_result`` |
+| ``110/111/112/113/190/301/303/356`` Key 配置问题 | **是** | ``config_error`` |
+| ``120`` 每秒限流 | **否** | ``rate_limited`` |
+| ``300/348`` 参数错误 | **否** | ``rejected`` |
+
+最后两行是**故意不切**的：
+
+- ``120`` 是秒级的，下一秒就好；切过去会让来源在两次调用之间漂移，还烧高德更小的池；
+- ``300/348`` 意味着**我们自己把参数拼错了**，那是代码 bug，必须暴露出来。
+
+``110/113/190`` 这类"Key 配错了"按用户要求**也切**（否则一把坏 Key 会让整个
+服务不可用），但**切换必须留痕**：返回里带 ``source: "amap_lbs"`` 与
+``source_note``（写明腾讯侧到底报了什么）。兜底可以救场，但不能把配置问题藏起来。
+
+## 三条工程约束
+
+- **门面总是返回"第一个真正产出的 payload"**，并原样保留它的 ``status``
+  （腾讯是字符串 ``"121"``，别顺手转 int，有断言守着）。
+- ``attempts`` 是**函数局部变量**随 payload 返回，**绝不**放模块全局 ——
+  ``web_server`` 是多线程的。
+- 内部一律 ``_tencent.xxx(...)`` / ``_amap.xxx(...)`` **按模块属性调用**，
+  不 ``from ... import xxx``：这样离线用例只 monkeypatch provider 一处，
+  整条网络路径就摘掉了。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from agent_harness.tools import _amap, _baidu, _quota, _tencent
+from agent_harness.tools._http import as_int
+
+__all__ = [
+    "NO_KEY_HINT",
+    "PROVIDERS",
+    "available",
+    "check_status",
+    "error_extra",
+    "geocode",
+    "has_any_key",
+    "is_fallback",
+    "outcome_of",
+    "path_available",
+    "poi_search",
+    "route",
+    "route_path",
+    "source_extra",
+    "source_name",
+    "transit_available",
+]
+
+#: 优先级顺序：**百度主力，腾讯接公交与 POI，高德最后兜底**。
+#: 理由见模块 docstring；改顺序等于改"谁先烧额度"，所以只在这里写一次。
+#:
+#: 三家都留成有序元组而不是三个 if：``_run`` 的循环、``attempts`` 留痕、
+#: 切换判定、错误码分表都是按"有序多家"写的 —— 单源与多源走的是**同一条代码路径**，
+#: 所以不存在"多源逻辑平时不跑、用的时候才发现坏了"。
+PROVIDERS: tuple[str, ...] = ("baidu", "tencent", "amap")
+
+#: 哪些 provider 有公交数据。百度与腾讯都有；高德的公交要城市编码，本项目的
+#: ``plan_route`` 没有城市参数，所以历史上就没接。**这个集合与 PROVIDERS 分开**：
+#: 一家 provider 存在不等于它能做所有事。
+TRANSIT_PROVIDERS: frozenset[str] = frozenset({"tencent", "baidu"})
+
+#: **一片 Key 都没有**时统一给这一句（``has_any_key()`` 为假才用它）。
+#:
+#: 推荐填百度、但也点出另外两个变量：用户手上可能只有腾讯或高德的 Key，
+#: 只说 ``BAIDU_MAP_AK`` 会让人以为"必须先去申请百度"，而他明明已经有一把能用的。
+#: 三家任一把配上，地图工具就能出数（差异见模块 docstring 的能力表）。
+NO_KEY_HINT = (
+    "在项目根目录的 .env 里填一把地图 Key（推荐 BAIDU_MAP_AK=<百度服务端 AK>，"
+    "网页底图另需 BAIDU_MAP_JS_AK=<百度浏览器端 AK>；"
+    "也可以填 TENCENT_MAP_KEY / AMAP_KEY 兜底），然后运行 "
+    "scripts\\probe_map_key.py 体检（用装好依赖的那个 Python，见 docs/如何运行.md §2）。"
+    "服务端 AK 的 IP 白名单建议填 0.0.0.0/0（本地宽带是动态 IP）。"
+)
+
+#: 腾讯的配置类错误：不是额度问题，是 Key 配错了。按约定**也切**，但必须留痕。
+_TENCENT_CONFIG_STATUS: frozenset[int] = frozenset({110, 111, 112, 113, 190, 301, 303, 356})
+#: 腾讯"没有匹配数据"：覆盖差异，另一家可能有。
+_TENCENT_NO_RESULT: frozenset[int] = frozenset({347})
+#: 腾讯"参数错误"：是我们拼错了，不许用兜底盖住。
+_TENCENT_PARAM_STATUS: frozenset[int] = frozenset({300, 348})
+#: 腾讯"每秒限流"：下一秒就好，不切（切过去会让来源漂移）。
+_TENCENT_RATE_STATUS: frozenset[int] = frozenset({120})
+
+#: 高德的配置类错误。
+_AMAP_CONFIG_INFOCODE: frozenset[int] = frozenset(
+    {10001, 10002, 10005, 10006, 10007, 10009, 10012, 10013, 10026}
+)
+#: 高德的限流类错误（都不熔断）。
+_AMAP_RATE_INFOCODE: frozenset[int] = frozenset({10004, 10014, 10016, 10019, 10020, 10021})
+
+#: 百度错误码分组**直接引用 provider 的定义**，不在这里再抄一份。
+#:
+#: 抄一份的代价很隐蔽：单源时熔断发生在 ``_baidu._call`` 里，门面这份副本
+#: 只影响 ``_classify`` 的返回值，而它的返回值在单源下不改变任何外部行为 ——
+#: 于是"改坏了也全绿"。2026-10-19 的违例演练就是这么发现它的。
+#:
+#: **注意不要把 ``301`` 记成腾讯那种"Key 字段缺失"**：百度的 301 是"永久配额超限"。
+#: 同一个数字在两家的含义可以完全不同，这也是 ``check_status`` 必须分表的原因。
+_BAIDU_CONFIG_STATUS = _baidu.CONFIG_STATUS
+_BAIDU_QUOTA_STATUS = _baidu.QUOTA_STATUS
+_BAIDU_RATE_STATUS = _baidu.RATE_STATUS
+_BAIDU_PARAM_STATUS = _baidu.PARAM_STATUS
+
+#: 写进 ``attempts[].detail`` 的接口短名（**不写完整 URL、更不写 Key**）。
+_INTERFACE: dict[str, dict[str, str]] = {
+    "tencent": {
+        "geocode": "geocoder/v1",
+        "poi": "place/v1/search",
+        "route": "direction/v1",
+    },
+    "amap": {
+        "geocode": "geocode/geo",
+        "poi": "place/text",
+        "route": "direction",
+    },
+    "baidu": {
+        "geocode": "geocoding/v3",
+        "poi": "place/v2/search",
+        "route": "directionlite/v1",
+        # 折线与路线同一个接口（``steps[].path``），只是用途不同：
+        # ``route`` 给模型数字，``path`` 给前端几何。
+        "path": "directionlite/v1",
+    },
+}
+
+#: ``attempts[].outcome`` 的全部取值（写死一份，文档与测试都照它断言）。
+OUTCOMES: tuple[str, ...] = (
+    "no_key",
+    "breaker_open",
+    "network_error",
+    "unexpected_response",
+    "quota_exhausted",
+    "no_result",
+    "config_error",
+    "rate_limited",
+    "rejected",
+)
+
+#: 归类结果 -> 给人看的一句话（``source_note`` 用）。
+_OUTCOME_CN: dict[str, str] = {
+    "no_key": "未配置 Key",
+    "breaker_open": "今天已判定额度用尽",
+    "network_error": "网络请求失败",
+    "unexpected_response": "响应结构异常",
+    "quota_exhausted": "当日额度用尽",
+    "no_result": "没有匹配结果",
+    "config_error": "Key 配置有问题",
+    "rate_limited": "请求频率超限",
+    "rejected": "请求参数被拒绝",
+}
+
+
+# ----------------------------------------------------------------------
+# 谁可用
+# ----------------------------------------------------------------------
+
+
+def _has_key(provider: str) -> bool:
+    """这个 provider 配了 Key 吗（**动态读**，方便离线用例摘掉 Key）。"""
+    if provider == "tencent":
+        return bool(_tencent.get_map_key())
+    if provider == "amap":
+        return bool(_amap.get_key())
+    return bool(_baidu.get_key())
+
+
+def has_any_key() -> bool:
+    """至少一家配了 Key 吗 —— 工具层的"能不能用地图"闸就看这个。
+
+    为什么不能用 ``_baidu.get_key()`` 直接判：``PROVIDERS`` 现在有三家，
+    "只配了腾讯"会被判成"地图整体不可用" —— 用户明明配了 Key 却拿到一句
+    "没配 Key"，这是最难自证的那种 bug。
+    """
+    return any(_has_key(provider) for provider in PROVIDERS)
+
+
+def available() -> dict[str, bool]:
+    """各家的可用状态（体检脚本与验收表头用）。"""
+    return {provider: _has_key(provider) for provider in PROVIDERS}
+
+
+def transit_available() -> bool:
+    """公交路线现在能查吗。
+
+    百度与腾讯都有公交数据，高德没有（它要城市编码，而 ``plan_route`` 没有城市参数）。
+    所以判据是"**有没有任意一家既配了 Key、又能做公交、且今天没熔断**"，
+    不是"百度有没有 Key" —— 这样加回第二家时不用改这里。
+
+    不可用时上层要**明确告诉模型"查不到公交"**，不能让它把"没查"讲成"两地不通公交"。
+    """
+    for provider in PROVIDERS:
+        if provider not in TRANSIT_PROVIDERS:
+            continue
+        if not _has_key(provider):
+            continue
+        url = _transit_url(provider)
+        if url and _is_exhausted(provider, url):
+            continue
+        return True
+    return False
+
+
+def path_available() -> bool:
+    """折线几何现在取得到吗 —— 需要"**会画折线**且配了 Key"的 provider。
+
+    **不要拿 ``has_any_key()`` 顶替**：腾讯与高德都没有 ``route_path``，
+    所以"只配了腾讯"时 ``has_any_key()`` 为真、地图整体确实可用（能算距离、
+    能出 POI 卡片），但"画真实折线"不成立。两件事混成一个闸，后果是
+    ``/api/route`` 会把"没配百度"误诊成 ``network_error`` —— 用户照着去查网络，
+    方向全错（2026-10-19 三家启用时发现）。
+
+    当前只有百度实现 ``route_path``，但这个函数**不写死百度**：
+    哪天腾讯或高德补上，这里自动跟上，消费者一行不动。
+    """
+    for provider in PROVIDERS:
+        module = _PROVIDER_MODULES.get(provider)
+        if module is None or not hasattr(module, "route_path"):
+            continue
+        if _has_key(provider):
+            return True
+    return False
+
+
+def _transit_url(provider: str) -> str:
+    """该 provider 的公交接口地址（用来查熔断状态）；没有就返回空串。"""
+    if provider == "tencent":
+        return _tencent.DIRECTION_URLS.get("transit", "")
+    if provider == "baidu":
+        return _baidu.DIRECTION_URLS.get("transit", "")
+    return ""
+
+
+def _is_exhausted(provider: str, url: str) -> bool:
+    """这个 provider 的这个接口今天是否已判定用尽（各读各的表）。"""
+    if provider == "tencent":
+        return _tencent.is_exhausted(url)
+    if provider == "amap":
+        return _amap.is_exhausted(url)
+    return _baidu.is_exhausted(url)
+
+
+# ----------------------------------------------------------------------
+# 来源标注
+# ----------------------------------------------------------------------
+
+
+def _provider_of(payload: Any) -> str:
+    """payload 出自哪家。
+
+    缺省返回 ``PROVIDERS[0]``（当前是 ``baidu``）；用例把 ``PROVIDERS``
+    monkeypatch 成 ``("tencent", ...)`` 时就是 ``tencent``。**不要写死某一个** ——
+    那样换主源之后，"没标 ``_provider`` 的 payload"会被喂进错误的那张错误码表。
+    """
+    if isinstance(payload, dict):
+        value = payload.get("_provider")
+        if value in PROVIDERS:
+            return str(value)
+    return PROVIDERS[0] if PROVIDERS else "baidu"
+
+
+def source_name(payload: Any) -> str:
+    """写进工具返回值的 ``source`` 字段：``baidu_lbs`` / ``tencent_lbs`` / ``amap_lbs``。"""
+    provider = _provider_of(payload)
+    if provider == "amap":
+        return "amap_lbs"
+    if provider == "baidu":
+        return "baidu_lbs"
+    return "tencent_lbs"
+
+
+def is_fallback(payload: Any) -> bool:
+    """这条数据是不是**切换**来的。
+
+    判据是"成功返回但前面有人失败过"（``_attempts`` 非空）。**不按 provider 名字判** ——
+    那样"腾讯挂在第一个、百度接住"会被漏掉，而它恰恰是最该标注来源的情形。
+    """
+    if not isinstance(payload, dict):
+        return False
+    return bool(payload.get("_attempts"))
+
+
+def _attempt_note(attempt: dict[str, Any]) -> str:
+    """把一条 attempts 记录翻成人话（给 ``source_note`` 用）。"""
+    outcome = str(attempt.get("outcome") or "")
+    text = _OUTCOME_CN.get(outcome, outcome)
+    status = attempt.get("status")
+    if status is not None:
+        text += f"（status={status}）"
+    return text
+
+
+#: provider -> 中文叫法（``source_note`` 里用）。
+_PROVIDER_CN: dict[str, str] = {
+    "tencent": "腾讯位置服务",
+    "amap": "高德",
+    "baidu": "百度地图",
+}
+
+
+def source_extra(payload: Any) -> dict[str, Any]:
+    """切换过就补一句 ``source_note``；正常情况返回空字典。
+
+    这样"这次是别家出的数"永远不是静默的 —— 用户与前端都能看见。
+    文案按**实际出数的那家**拼，不写死名字。
+    """
+    if not is_fallback(payload):
+        return {}
+    attempts = payload.get("_attempts") or []
+    first = attempts[0] if attempts and isinstance(attempts[0], dict) else {}
+    provider = str(first.get("provider") or "")
+    reason = _attempt_note(first) if first else "不可用"
+    who = _PROVIDER_CN.get(provider, "前一家")
+    target = source_name(payload)
+    note = f"{who}{reason}，本条数据来自{_PROVIDER_CN.get(_provider_of(payload), '备用源')}（{target}）。"
+    if first.get("outcome") == "config_error":
+        note += f"{who}的 Key 配置需要修一下，否则会一直走兜底。"
+    return {"source_note": note}
+
+
+def error_extra(payload: Any) -> dict[str, Any]:
+    """两家都试过时，把 ``attempts`` / ``providers`` 注入错误 JSON。
+
+    让"腾讯 121 用尽 + 高德 10003 用尽"能被一眼看见，而不是一句
+    "service unreachable"—— 那句会让人去查网络，方向全错。
+    """
+    if not isinstance(payload, dict):
+        return {}
+    attempts = payload.get("_attempts")
+    if not isinstance(attempts, list) or not attempts:
+        return {}
+    providers = [str(item.get("provider")) for item in attempts if isinstance(item, dict)]
+    return {"providers": providers, "attempts": attempts}
+
+
+# ----------------------------------------------------------------------
+# 错误码分表
+# ----------------------------------------------------------------------
+
+
+def check_status(payload: Any) -> tuple[str, str]:
+    """检查**归一后**的响应，返回 ``(错误短语, 修复提示)``；成功两个都是空串。
+
+    按 ``payload["_provider"]`` 选错误码表：百度看 ``status``（4/210/240/302...），
+    腾讯看 ``status``（121/113/190...），高德看归一后的 ``infocode``（10003/10009...）。
+    上层只管 ``if message:``。
+
+    **必须分表**：同一个数字在两家含义可以完全不同 —— 百度 ``301`` 是"永久配额超限"，
+    腾讯 ``301`` 是"Key 字段缺失"。混表的后果是把额度问题误诊成配置问题。
+
+    多家都试过时，修复提示后面会补一句"另一家也失败：..."，否则只看到一家的
+    错误会让人以为另一家还能用。
+    """
+    provider = _provider_of(payload)
+    if provider == "amap":
+        message, hint = _amap.check_status(payload)
+    elif provider == "baidu":
+        message, hint = _baidu.check_status(payload)
+    else:
+        message, hint = _tencent.check_status(payload)
+
+    attempts = payload.get("_attempts") if isinstance(payload, dict) else None
+    if message and isinstance(attempts, list) and len(attempts) > 1:
+        own = _provider_of(payload)
+        # 只列**别家**的失败：这条 payload 自己的错已经在 message / hint 里了
+        others = [
+            item
+            for item in attempts
+            if isinstance(item, dict) and item.get("provider") != own
+        ]
+        notes = []
+        for item in others:
+            text = f"{item.get('provider')}：{_OUTCOME_CN.get(str(item.get('outcome')), '失败')}"
+            if item.get("status") is not None:
+                text += f"（status={item['status']}）"
+            notes.append(text)
+        if notes:
+            prefix = "主源此前也失败：" if own == "amap" else "备用源也失败："
+            hint = (hint + " " if hint else "") + prefix + "；".join(notes) + "。"
+    return message, hint
+
+
+# ----------------------------------------------------------------------
+# 归类与切换
+# ----------------------------------------------------------------------
+
+
+def _classify(payload: dict[str, Any], provider: str) -> str:
+    """把一次业务失败归类成 ``OUTCOMES`` 里的一个。"""
+    status = as_int(payload.get("status"))
+    if status is None or status == 0:
+        return "unexpected_response"
+
+    if provider == "amap":
+        if status in _amap.EXHAUSTED_INFOCODE:
+            return "quota_exhausted"
+        if status in _AMAP_RATE_INFOCODE:
+            return "rate_limited"
+        if status in _AMAP_CONFIG_INFOCODE:
+            return "config_error"
+        if status in (20000, 20001, 20002, 20003):
+            return "rejected"
+        return "unexpected_response"
+
+    if provider == "baidu":
+        if status in _BAIDU_QUOTA_STATUS:
+            return "quota_exhausted"
+        if status in _BAIDU_CONFIG_STATUS:
+            return "config_error"
+        if status in _BAIDU_RATE_STATUS:
+            return "rate_limited"
+        if status in _BAIDU_PARAM_STATUS:
+            return "rejected"
+        return "unexpected_response"
+
+    if status in _tencent.EXHAUSTED_STATUS:
+        return "quota_exhausted"
+    if status in _TENCENT_NO_RESULT:
+        return "no_result"
+    if status in _TENCENT_CONFIG_STATUS:
+        return "config_error"
+    if status in _TENCENT_RATE_STATUS:
+        return "rate_limited"
+    if status in _TENCENT_PARAM_STATUS:
+        return "rejected"
+    return "unexpected_response"
+
+
+def _should_switch(outcome: str, kind: str) -> bool:
+    """这个归类结果要不要再试下一家。
+
+    只有两种情况**不切**：频率限流（下一秒就好）与参数错误（是我们自己的 bug）。
+    路线的"无匹配"也不切：驾车/步行没有路线通常是真的没有，换一家大概率一样。
+    """
+    if outcome in ("rate_limited", "rejected"):
+        return False
+    if outcome == "no_result" and kind == "route":
+        return False
+    return True
+
+
+def _call_provider(
+    provider: str, kind: str, args: tuple, kwargs: dict
+) -> tuple[dict[str, Any] | None, str | None]:
+    """按 provider + 用途分派。**按模块属性取函数**，不提前绑死。
+
+    三个 provider 的公开函数签名是刻意对齐的（``geocode(address, session=None)``、
+    ``poi_search(keyword, boundary, page_size, page_index, session=None)``、
+    ``route(mode, origin, destination, session=None)``），所以这里可以直接
+    ``*args, **kwargs`` 转发。**加 provider 时先对齐签名，不要在这里写特判**。
+    """
+    module = _PROVIDER_MODULES.get(provider)
+    if module is None:
+        return None, f"unknown provider: {provider}"
+
+    if kind == "geocode":
+        return module.geocode(*args, **kwargs)
+    if kind == "poi":
+        return module.poi_search(*args, **kwargs)
+    if kind == "path":
+        # 折线是**可选能力**：不是每家 provider 都会实现（腾讯/高德没有）。
+        # 用 getattr 探一步，缺了就当成"这家没有这个能力"，而不是抛 AttributeError。
+        func = getattr(module, "route_path", None)
+        if func is None:
+            return None, f"{provider}: no path capability"
+        return func(*args, **kwargs)
+    return module.route(*args, **kwargs)
+
+
+#: provider -> 模块。**按属性取函数**（不 from-import），这样离线用例
+#: monkeypatch 一个函数就能摘掉整条网络路径。
+_PROVIDER_MODULES: dict[str, Any] = {
+    "tencent": _tencent,
+    "amap": _amap,
+    "baidu": _baidu,
+}
+
+
+def _transit_itinerary_missing(payload: Any) -> bool:
+    """这条公交 payload 里**有没有可照着走的换乘链**。
+
+    判据是归一化后的 ``routes[].segments`` —— 两家 provider 都要把自己的
+    ``steps[]`` 收成这个字段（``_baidu.parse_transit_steps`` /
+    ``_tencent.parse_transit_steps``），所以这里不必知道任何一家的原始形状。
+
+    **为什么需要这个函数**：``status == 0`` 不等于"答得上"。2026-11-02 实测，
+    百度的 ``directionlite/v1/transit`` 对成都的查询返回
+    ``result.routes[].{distance,duration}`` —— **没有 ``steps``**，于是
+    "天府广场到锦里"能算出"35 分钟"，却说不出一句"坐 1 号线到省体育馆换 3 号线"。
+    同一对坐标走腾讯的 ``direction/v1/transit`` 是有完整 ``lines[]`` 的。
+    旧的 ``_run`` 见到 ``status == 0`` 就返回，于是永远停在百度，
+    永远不会去问那家**真给得出线路**的。
+    """
+    if not isinstance(payload, dict):
+        return True
+    routes = (payload.get("result") or {}).get("routes") or []
+    for candidate in routes:
+        if not isinstance(candidate, dict):
+            continue
+        segments = candidate.get("segments")
+        if isinstance(segments, list) and segments:
+            return False
+    return True
+
+
+def _run(
+    kind: str, args: tuple, kwargs: dict
+) -> tuple[dict[str, Any] | None, str | None]:
+    """依次试 PROVIDERS，返回 ``(payload, error)`` —— 两者必有其一。
+
+    ``error`` 只在整个链**一个 payload 都没拿到**时出现（都没配 Key / 都网络失败）。
+    """
+    # 没传 session 就不传这个关键字：provider 的默认值本来就是 None，
+    # 而离线用例常常把 ``geocode`` 换成一个只收位置参数的 lambda ——
+    # 硬塞一个 ``session=None`` 会把那些老用例打成 TypeError。
+    if kwargs.get("session") is None:
+        kwargs = {key: value for key, value in kwargs.items() if key != "session"}
+
+    attempts: list[dict[str, Any]] = []
+    payloads: list[dict[str, Any]] = []
+    errors: list[str] = []
+    #: 公交专用：某家给了距离耗时却给不出换乘链，先存着。等所有 provider 试完
+    #: 仍没人给得出线路，再把它当降级结果返回（"35 分钟，但说不出坐几号线"）。
+    degraded: dict[str, Any] | None = None
+
+    # 公交只有部分 provider 有（高德要城市编码，本项目没有）。按能力矩阵**跳过**而不是
+    # ``break``：这既支持"百度在前"的现状，也支持将来把腾讯放前面。跳过**不记 attempt** ——
+    # "没有这个能力"不是"试过并失败"，记下来会让日志把两件事混成一件。
+    wants_transit = kind == "route" and bool(args) and str(args[0]) == "transit"
+
+    for provider in PROVIDERS:
+        if wants_transit and provider not in TRANSIT_PROVIDERS:
+            continue
+        # 折线同理：没有 ``route_path`` 的 provider 直接跳过，**不记 attempt** ——
+        # 同上，"没有这个能力"不是"试过并失败"。
+        if kind == "path" and not hasattr(_PROVIDER_MODULES.get(provider), "route_path"):
+            continue
+
+        if not _has_key(provider):
+            attempts.append({"provider": provider, "outcome": "no_key"})
+            errors.append(f"{provider}: no key configured")
+            continue
+
+        payload, error = _call_provider(provider, kind, args, kwargs)
+        if error:
+            outcome = (
+                "breaker_open" if _quota.is_exhausted_error(error) else "network_error"
+            )
+            attempts.append(
+                {
+                    "provider": provider,
+                    "outcome": outcome,
+                    "detail": _INTERFACE[provider].get(kind, kind),
+                }
+            )
+            errors.append(f"{provider}: {error}")
+            continue
+
+        assert payload is not None  # 契约：error 为空时必须有 payload
+        payload = dict(payload)
+        payload["_provider"] = provider
+
+        message, _hint = check_status(payload)
+        if not message:
+            # 公交：成功了却没换乘链，等于"算出多远、说不出坐哪路"。**继续问下一家**，
+            # 而不是拿这份回去 —— 用户问的是"坐几号线"，答"35 分钟"不算答上。
+            # 这里记一次 attempt：它确实被问过了，只是给不出要的东西。
+            if wants_transit and _transit_itinerary_missing(payload):
+                judge = {
+                    "provider": provider,
+                    "outcome": "no_itinerary",
+                    "detail": _INTERFACE[provider].get(kind, kind),
+                }
+                attempts.append(judge)
+                errors.append(f"{provider}: transit route without itinerary")
+                if degraded is None:
+                    degraded = payload
+                continue
+            if attempts:
+                payload["_attempts"] = attempts  # 兜底过：留痕
+            return payload, None
+
+        outcome = _classify(payload, provider)
+        judge: dict[str, Any] = {
+            "provider": provider,
+            "outcome": outcome,
+            "detail": _INTERFACE[provider].get(kind, kind),
+        }
+        status = as_int(payload.get("status"))
+        if status is not None:
+            judge["status"] = status
+        attempts.append(judge)
+        errors.append(f"{provider} {message}")
+
+        payload["_attempts"] = list(attempts)  # 失败 payload 也带一条完整链
+        payloads.append(payload)
+
+        if not _should_switch(outcome, kind):
+            break
+
+    if degraded is not None:
+        # 谁都没给出换乘链。退回那份"至少有距离耗时"的 —— 有数字总比全空强，
+        # 但必须**带着 attempts 一起交出去**，让上层说得清"查过了，但只给到汇总"。
+        # 这里不能编线路：站名和线路号是用户要照着走的东西。
+        degraded = dict(degraded)
+        degraded["_attempts"] = list(attempts)
+        return degraded, None
+    if payloads:
+        # 返回第一条失败 payload：它的 status 是原样保留的，上层 check_status 会
+        # 给出那一家的人话与修复提示。**attempts 必须换成完整那条链** ——
+        # 它在生成时只记到当时为止，不覆盖的话"另一家也失败了"就看不见。
+        first = payloads[0]
+        first["_attempts"] = list(attempts)
+        return first, None
+    return None, "; ".join(errors) or "no map provider available"
+
+
+# ----------------------------------------------------------------------
+# 对外的三个请求函数（签名与 ``_tencent`` 完全一致）
+# ----------------------------------------------------------------------
+
+
+def geocode(
+    address: str, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """地址/地名 -> GCJ-02 坐标（当前走百度 ``geocoding/v3``）。"""
+    return _run("geocode", (address,), {"session": session})
+
+
+def poi_search(
+    keyword: str,
+    boundary: str,
+    page_size: int = 10,
+    page_index: int = 1,
+    session: Any = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """地点检索（当前走百度 ``place/v2/search``；``boundary`` 仍是腾讯写法 ``region(成都,0)``）。"""
+    return _run(
+        "poi",
+        (keyword, boundary),
+        {"page_size": page_size, "page_index": page_index, "session": session},
+    )
+
+
+def route_path(
+    mode: str, origin: str, destination: str, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """一段路线的**折线几何**（``driving`` / ``walking`` / ``riding``）。
+
+    返回 ``{"status": 0, "result": {"path": [{"lat","lng"}, ...]}}``，与 ``route()``
+    同形，所以 ``check_status`` / ``outcome_of`` / ``attempts`` 全都能照用。
+
+    它与 ``route()`` 的区别只在**给谁用**：这个结果进的是网页画线，不进模型上下文
+    （``web_server`` 的 ``/api/route`` 是唯一调用方）。公交不在支持范围内 ——
+    ``_baidu.PATH_MODES`` 里有原因。
+    """
+    return _run("path", (mode, origin, destination), {"session": session})
+
+
+def outcome_of(payload: Any) -> str:
+    """这次失败属于 ``OUTCOMES`` 里的哪一类（按 payload 自己的 provider 查表）。
+
+    ``web_server`` 用它把错误翻成前端能分支的 ``reason``，避免在 web 层再抄一份
+    错误码表 —— 抄一份的代价见上面 ``_BAIDU_*`` 的注释。
+    成功时返回空串。
+    """
+    if not isinstance(payload, dict):
+        return "unexpected_response"
+    if not check_status(payload)[0]:
+        return ""
+    return _classify(payload, _provider_of(payload))
+
+
+def route(
+    mode: str, origin: str, destination: str, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """路线（``origin`` / ``destination`` 是 ``"纬度,经度"``）。
+
+    支持 ``driving`` / ``walking`` / ``transit`` 三种。公交由 ``TRANSIT_PROVIDERS``
+    里的 provider 承担（百度、腾讯都有；高德没有，见 ``transit_available``）。
+    """
+    return _run("route", (mode, origin, destination), {"session": session})

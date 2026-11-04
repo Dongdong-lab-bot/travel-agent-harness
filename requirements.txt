@@ -1,0 +1,15 @@
+# ===== 核心（必装） =====
+requests>=2.31
+python-dotenv>=1.0
+rich>=13.7
+
+# ===== 真实联网（免付费 Key） =====
+ddgs>=9.0
+beautifulsoup4>=4.12
+lxml>=5.0
+
+# 正文抽取首选；若安装困难可移除，web_fetch 会自动降级到 bs4
+trafilatura>=1.8
+
+# ===== 测试 =====
+pytest>=8.0

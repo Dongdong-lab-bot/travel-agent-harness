@@ -1,0 +1,14 @@
+# ===== 可选增强：真实浏览器渲染抓取（fetch_js 工具） =====
+#
+# 这一份**不是必装**。不装它，整个项目照样跑：
+#   - 离线 499 个用例全绿（fetch_js 的几条浏览器用例会自动跳过）；
+#   - 其余 11 个工具（含 search_train / flight_deals）全部正常；
+#   - 只有 fetch_js 一个工具会返回"未安装"的结构化错误，Agent 会自行改用 fetch。
+#
+# 安装步骤（两步，缺一不可）：
+#   pip install -r requirements-web.txt
+#   playwright install chromium        # 下载浏览器内核，约 130MB
+#
+# 之后的启动方式和平时完全一样（双击 启动网页演示.bat / "%PY%" web_server.py），无需改任何配置。
+
+playwright>=1.40
