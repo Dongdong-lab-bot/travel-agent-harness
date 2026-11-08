@@ -78,6 +78,34 @@ def _disable_map_key(monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _disable_spot_images(monkeypatch, tmp_path):
+    """离线测试一律掐掉"景点配图"这条链路（百科查询 + 图片下载）。
+
+    和 ``_disable_map_key`` 同一个道理：不加这条，``poi_info`` / ``spot_photos``
+    每次都会**真去打百度百科、真下载图片**，测试变慢、依赖外网，还会把一堆
+    jpg 写进仓库的 ``web/assets/spots/``。
+
+    需要验证配图的用例，自己把 ``_baike.build_session`` 换成假 Session、
+    把 ``_images.ASSET_DIR`` 指到临时目录 —— 不碰真网络，也不写仓库目录。
+    """
+    from agent_harness.tools import _baike, _images, _webimg, travel
+
+    def _offline(*_args, **_kwargs):
+        raise RuntimeError("offline test: network disabled")
+
+    monkeypatch.setattr(_baike, "build_session", _offline)
+    monkeypatch.setattr(_images, "build_session", _offline)
+    # "网页抓图"这条路是最后兜底：一开浏览器就是好几秒，还会真连外网。
+    # 离线测试一律掐掉，需要验证它的用例自己换回来。
+    monkeypatch.setattr(_webimg, "find_photos", lambda *_a, **_k: ([], "offline test"))
+    # "最近展示过"是进程级缓存，用例之间必须清干净，否则先跑的用例会把后跑的挤掉
+    travel.reset_shown_cache()
+    # 下载目录也换掉：万一哪条用例真的走到了写文件，也只写在 tmp 里
+    monkeypatch.setattr(_images, "ASSET_DIR", tmp_path / "spots")
+    yield
+
+
 def assert_messages_valid(messages: list[Message]) -> None:
     """逐条校验 messages 是否符合 docs/数据契约.md 的不变式。"""
     assert messages, "messages 不应为空"

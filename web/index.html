@@ -81,6 +81,14 @@
   .msg.user .bubble{background:var(--accent); color:#fff; border-bottom-right-radius:2px}
   .msg.bot .bubble{background:var(--panel); border:1px solid var(--border); border-bottom-left-radius:2px}
   .msg.bot .bubble.pending{color:var(--muted); font-style:italic}
+  /* 景点配图（FR-51）：后端已把图下载到本地，这里只负责排版。
+     width:100% + object-fit:cover 是为了让竖构图也别把对话撑成一屏。 */
+  .msg.bot .bubble img{
+    display:block; width:100%; max-height:300px; object-fit:cover;
+    margin:8px 0; border-radius:8px; border:1px solid var(--border);
+    background:var(--bg);
+  }
+  .msg.bot .bubble img:first-child{margin-top:2px}
 
   /* ---------- 输入区 ---------- */
   .composer{

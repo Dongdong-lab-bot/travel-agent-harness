@@ -37,7 +37,7 @@ from agent_harness.tools.web_fetch import (
     detect_block_page,
 )
 
-__all__ = ["fetch_js", "playwright_available", "chromium_available"]
+__all__ = ["fetch_js", "page_images", "playwright_available", "chromium_available"]
 
 DEFAULT_MAX_CHARS = 8000
 MIN_MAX_CHARS = 500
@@ -168,8 +168,13 @@ def _close_quietly(obj: Any) -> None:
         pass
 
 
-def _render_html(url: str, timeout_ms: int) -> tuple[str, str, str]:
-    """启动无头浏览器渲染页面，返回 ``(html, final_url, title)``。
+def _render(
+    url: str,
+    timeout_ms: int,
+    *,
+    collect_images: bool = False,
+) -> dict[str, Any]:
+    """启动无头浏览器渲染页面，返回一个 ``box``（html / final_url / title / images）。
 
     可能抛异常（没装浏览器 / 超时 / 网络不通），由调用方统一转成错误 JSON。
 
@@ -211,6 +216,20 @@ def _render_html(url: str, timeout_ms: int) -> tuple[str, str, str]:
             box["html"] = page.content()
             box["final_url"] = page.url
             box["title"] = page.title()
+            if collect_images:
+                # ``currentSrc`` 才是浏览器最终加载的那个（``src`` 可能是占位图）；
+                # ``naturalWidth/Height`` 是真实像素，用来筛掉图标与 1x1 追踪像素。
+                try:
+                    box["images"] = page.eval_on_selector_all(
+                        "img",
+                        "els => els.map(e => ({"
+                        " src: e.currentSrc || e.src || '',"
+                        " w: e.naturalWidth || 0,"
+                        " h: e.naturalHeight || 0,"
+                        " alt: e.alt || ''}))",
+                    )
+                except Exception:  # noqa: BLE001 —— 取不到图不影响取正文
+                    box["images"] = []
             _close_quietly(context)  # 毫秒级：释放页面与渲染进程资源
         except BaseException as exc:  # noqa: BLE001 —— 交给主线程决定怎么报
             box["error"] = exc
@@ -228,9 +247,34 @@ def _render_html(url: str, timeout_ms: int) -> tuple[str, str, str]:
         raise TimeoutError(
             f"browser render exceeded {timeout_ms / 1000.0:.0f}s + margin"
         )
+    return box
+
+
+def _render_html(url: str, timeout_ms: int) -> tuple[str, str, str]:
+    """``_render`` 的薄封装：只要正文三件套，失败就抛。"""
+    box = _render(url, timeout_ms)
     if "error" in box:
         raise box["error"]
     return box.get("html", ""), box.get("final_url", url), box.get("title", "")
+
+
+def page_images(
+    url: str,
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
+) -> tuple[list[dict[str, Any]], str]:
+    """用真浏览器打开页面，只取里面的图片地址（带真实像素尺寸）。
+
+    返回 ``(images, error)``，**不抛异常** —— 拿不到就当成"这页没图"。
+    给"百科查不到图上哪、只能去网页里找实拍"那条路用（见 ``_webimg``）。
+    """
+    try:
+        box = _render(url, timeout_ms, collect_images=True)
+    except Exception as exc:  # noqa: BLE001 —— 抓图失败要能降级，不能中断
+        return [], f"{type(exc).__name__}"
+    images = box.get("images")
+    if not isinstance(images, list):
+        return [], "NoImages"
+    return [item for item in images if isinstance(item, dict)], ""
 
 
 @tool(

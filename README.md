@@ -30,6 +30,7 @@
      帮我查去程和返程的车次和票价，然后按真实的到站和发车时间给我排一个三天的行程。
 
   search_train（去程） → search_train（返程） → get_weather → poi_info ×3
+  → spot_photos ×1（三个景点各配一张图，下载到本地后同源显示）
   → plan_itinerary(arrive_time="11:24", depart_time="08:00")   ← 时刻是查来的，不是编的
   → 输出：首日上午不排（11:24 才落地）／末日不排景点（08:00 发车）
           + 主动提醒"返程太早，第三天等于没有，建议改乘更晚班次"
@@ -183,7 +184,7 @@ copy .env.example .env
 |  LLM 客户端    llm_client.py                          |  手写 requests 调 /chat/completions
 |                                                        |  重试 · 退避 · 超时
 +-------------------------------------------------------+
-|  工具层        tools/  (15 个工具，注册表统一管理)      |  函数 + JSON Schema 绑定
+|  工具层        tools/  (16 个工具，注册表统一管理)      |  函数 + JSON Schema 绑定
 |                                                        |  自动生成 API tools 参数
 +-------------------------------------------------------+
 |  配置与持久化  config.py / events.py / session.py      |  .env -> Config
@@ -250,7 +251,7 @@ W11 是**纯离线**的多源兜底链演练，不需要 Key —— 它直接走
 
 ---
 
-## 15 个工具
+## 16 个工具
 
 | 工具 | 用途 | 数据来源 |
 |---|---|---|
@@ -260,7 +261,8 @@ W11 是**纯离线**的多源兜底链演练，不需要 Key —— 它直接走
 | `get_weather` | 天气预报（出行穿衣、避开雨天） | Open-Meteo（免 Key） |
 | `convert_currency` | 汇率换算（跨境消费） | Frankfurter / ECB（免 Key） |
 | `estimate_budget` | 预算估算（住宿/餐饮/交通/门票明细） | 内置城市单价表 × 档位系数 |
-| `poi_info` | 景点门票 / 开放时间 / 优惠政策（+ 坐标） | 内部组合 `search` + `fetch`；坐标尽力而为 |
+| `poi_info` | 景点门票 / 开放时间 / 优惠政策（+ 坐标 + 配图） | 内部组合 `search` + `fetch`；坐标与配图**尽力而为** |
+| **`spot_photos`** | **给一批景点各配一张能显示的图**（回答里配图） | **百度百科摘要图**（免 Key）；没图且有城市时兜一次高德 POI 图片 |
 | `plan_itinerary` | 按天排出上午/下午/晚上骨架，**并按真实到站/发车时刻收缩首尾两天** | 本地编排 + `search_train` / `flight_deals` 提供的真实时刻 |
 | **`search_train`** | **火车票时刻 / 余票 / 真实票价**（+ 12306 跳转入口） | **12306 官网（免 Key）** |
 | **`flight_deals`** | **机票真实特价（航司官网）**（+ 南航预订入口） | **中国南方航空官网（免 Key）** |
@@ -269,6 +271,12 @@ W11 是**纯离线**的多源兜底链演练，不需要 Key —— 它直接走
 | **`search_hotels`** | **住宿报价：住哪家、几晚、总价多少**（+ 携程入口） | **真实 POI 身份（百度地图）+ 本机规则算出的模拟报价** |
 | `calculator` | 精确算术 | 本地（不心算） |
 | `get_current_time` | 当前时间（推算"明天""下周末"） | 本地 |
+
+> **配图为什么要"下载到本地"**：图片是**浏览器**去加载的，后端走代理也救不了页面上的
+> `<img>`；而外链图还带防盗链与签名过期两个坑。所以 `spot_photos` 取到 URL 后
+> 立刻下载进 `web/assets/spots/`，只把同源的 `/assets/spots/…` 交给前端 ——
+> 无 Referer 校验、无时效、断网也能从 Service Worker 缓存里出来。
+> 详见 `docs/数据来源策略.md` 第 3.5 节。
 
 > `search_train` 与 `flight_deals` 都是**信息所有者自己的官方渠道** ——
 > 12306 是铁路票务的所有者，航司是机票的所有者。
@@ -345,11 +353,11 @@ CLI 里敲 **`/trace`** 就能打印完整 messages（含 `role` / `tool_calls` 
 │  ├─ cli.py                #   终端渲染层（rich 优先，可降级纯文本）
 │  ├─ prompts.py            #   旅游助手 system prompt
 │  ├─ fake_llm.py           #   脚本化 LLM 替身（离线测试与演示共用）
-│  └─ tools/                #   15 个工具（web_search / web_fetch / fetch_js / travel /
-│                           #              train / flight / map / stay / builtin）
+│  └─ tools/                #   16 个工具（web_search / web_fetch / fetch_js / travel /
+│                           #              train / flight / map / stay / hotel / builtin）
 ├─ examples/                # m1~m7 + 冒烟/端到端脚本（web / travel / session / cli /
 │                           #                        fetch_js / train / flight / itinerary / map / real）
-├─ tests/                   # 17 个测试文件；无 Key、无网络也能全绿
+├─ tests/                   # 30 个测试文件；无 Key、无网络也能全绿
 └─ docs/                    # 需求基线 / 架构方案 / 数据契约 / 里程碑对照 /
                             # 术语表 / 数据来源策略 / Agent功能说明 / 如何运行 /
                             # 5分钟汇报讲稿 / 结题汇报讲稿 / 汇报讲解稿 / 演示脚本 / 验收结果快照

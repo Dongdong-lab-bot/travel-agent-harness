@@ -1,13 +1,14 @@
 """旅游专属工具箱（阶段四）。
 
-五个工具，对应需求 FR-18 ~ FR-22：
+六个工具，对应需求 FR-18 ~ FR-22、FR-51：
 
 | 工具 | 干什么 | 数据来自哪 |
 |---|---|---|
 | ``get_weather`` | 目的地未来几天天气 | Open-Meteo（免 Key） |
 | ``convert_currency`` | 汇率换算 | Frankfurter（免 Key，ECB 日频） |
 | ``estimate_budget`` | 按目的地/天数/人数/档位估算花费 | 本地单价表，零外部依赖 |
-| ``poi_info`` | 某个景点的门票/开放时间/交通等原始资料（+ 坐标，尽力而为） | ``search`` + ``fetch`` 组合（+ 腾讯地理编码） |
+| ``poi_info`` | 某个景点的门票/开放时间/交通等原始资料（+ 坐标、配图，尽力而为） | ``search`` + ``fetch`` 组合（+ 地图地理编码 + 百科摘要图） |
+| ``spot_photos`` | 给一批景点各配一张可显示的图 | 百度百科摘要图 / 高德 POI 图片，下载到本地后同源下发 |
 | ``plan_itinerary`` | 按天排上午/下午/晚上的行程骨架 | 本地编排规则 + **真实交通时刻约束** |
 
 三条贯穿全篇的设计约束（都是踩过或预判过坑才定下的）：
@@ -33,11 +34,13 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
+import time
 from datetime import datetime
 from typing import Any
 
 from agent_harness.registry import tool
-from agent_harness.tools import _geo
+from agent_harness.tools import _amap, _baike, _geo, _images, _webimg
 from agent_harness.tools._http import err
 from agent_harness.tools._http import TIMEOUT
 from agent_harness.tools._http import build_session
@@ -49,6 +52,7 @@ __all__ = [
     "convert_currency",
     "estimate_budget",
     "poi_info",
+    "spot_photos",
     "plan_itinerary",
     "wmo_to_chinese",
     "estimate_cost",
@@ -821,6 +825,199 @@ def _locate(name: str, city: str) -> tuple[dict[str, Any] | None, str, str]:
         return None, f"未取坐标：{type(exc).__name__}", ""
 
 
+#: 同一张图在这个时间窗内不再重复展示。
+#:
+#: 背景（2026-11-08）：先问"香港有哪些景点"、再单独问"维多利亚港"，
+#: 同一张图连着出现两次 —— 观感上像"你只有这一张图"。
+#: 按**原始图床地址**记，因为同一张图换个标题还是同一个 URL。
+_SHOWN_TTL_S = 30 * 60
+
+_shown_at: dict[str, float] = {}
+_shown_lock = threading.Lock()
+
+
+#: 同一轮对话里"刚记上"的图不算重复（详见 ``_seen_recently``）。
+_SAME_TURN_GRACE_S = 15.0
+
+
+def _seen_recently(url: str, min_age: float = 0.0) -> bool:
+    """这张图在最近 ``_SHOWN_TTL_S`` 秒内展示过吗。
+
+    ``min_age`` 用来放过"同一轮对话里刚记上的那一条"：模型常常先调 ``poi_info``
+    拿到图、紧接着再调 ``spot_photos``，两次调用相隔不到几秒。若不加这个宽限，
+    第二轮就会把自己上一秒记的图当成"刚展示过"，结果是整轮一张图都没有。
+    """
+    if not url:
+        return False
+    now = time.time()
+    with _shown_lock:
+        stamp = _shown_at.get(url)
+        if stamp is None:
+            return False
+        age = now - stamp
+        if age > _SHOWN_TTL_S:
+            _shown_at.pop(url, None)
+            return False
+        return age >= min_age
+
+
+def _remember_shown(url: str) -> None:
+    if not url:
+        return
+    now = time.time()
+    with _shown_lock:
+        _shown_at[url] = now
+        for key, stamp in list(_shown_at.items()):
+            if now - stamp > _SHOWN_TTL_S:
+                _shown_at.pop(key, None)
+
+
+def reset_shown_cache() -> None:
+    """清空"最近展示过"的记录（测试与"新会话"用）。"""
+    with _shown_lock:
+        _shown_at.clear()
+
+
+#: 百科摘要图"宽/高"低于这个值，就先当成**徽标**而不是实景照。
+#:
+#: 为什么只凭长宽比：实景照片绝大多数是横构图（1.3 ~ 1.8），而校徽、院徽、
+#: 单位 Logo、印章几乎都是竖向或近正方形。这个判据不需要额外请求，
+#: 判错的代价也小 —— 最多多问一次高德，拿到的是实拍，不会更差。
+_EMBLEM_MAX_RATIO = 1.0
+
+
+def _looks_like_emblem(image: dict[str, Any]) -> bool:
+    """百科摘要图是不是**徽标**（校徽 / Logo / 印章）而非实景照。
+
+    背景（2026-11-08）：用户问"深圳技术大学的实景图"，百科返回的是
+    1864×2281 的**校徽**，页面照实显示了，等于答错。
+    高校、医院、政府机关这类词条，摘要图经常就是标志图案。
+    """
+    try:
+        width = float(image.get("width") or 0)
+        height = float(image.get("height") or 0)
+    except (TypeError, ValueError):
+        return False
+    if width <= 0 or height <= 0:
+        return False
+    return width / height < _EMBLEM_MAX_RATIO
+
+
+def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
+    """尽力而为取**一张**景点图，返回 ``(图片信息, 说明)``。
+
+    顺序：**百度百科摘要图 → 高德 POI 图片**。
+
+    为什么是这个顺序（不是随便排的）：
+
+    - 百科那份是**词条摘要图**，编辑挑过、和景点对得上，而且**不吃任何地图额度**；
+    - 高德要有 ``city`` 才能走 ``place/text``，一次 1 个搜索额度（个人 100 次/日，
+      很紧），所以只在前一条**没图**时才兜一次，并且必须带城市。
+
+    **永不抛异常、永不把错误往上冒**：配图是附加信息，拿不到就返回一句原因，
+    由调用方放进 ``images_note``。这与 ``_locate()`` 是同一套态度 ——
+    附加功能不能砸主功能。
+
+    返回的 ``url`` **是同源绝对路径**（``/assets/spots/xxx.jpg``），
+    不是外部图床地址。外链有防盗链和过期两个坑，见 ``_images`` 模块头。
+    """
+    remote, source = "", ""
+    note = ""
+    baike_remote, baike_source, baike_emblem = "", "", False
+
+    try:
+        info, lookup_error = _baike.lookup_best(name, city)
+        if lookup_error:
+            note = f"百科查询失败：{lookup_error}"
+        image = (info or {}).get("image") or {}
+        if isinstance(image, dict) and image.get("url"):
+            baike_remote = str(image["url"])
+            baike_source = "百度百科"
+            baike_emblem = _looks_like_emblem(image)
+    except Exception as exc:  # noqa: BLE001 —— 附件级功能，绝不连累主流程
+        note = f"百科查询异常：{type(exc).__name__}"
+
+    if baike_remote and not baike_emblem:
+        remote, source = baike_remote, baike_source
+
+    # 百科那张是徽标、或者压根没图 → 再问高德要用户实拍。
+    # 只有带 city 才问：``place/text`` 一次吃 1 个搜索额度（个人 100 次/日）。
+    if not remote and city:
+        try:
+            payload, map_error = _amap.poi_search(
+                name, f"region({city},0)", page_size=1
+            )
+            if not map_error and payload and payload.get("status") == 0:
+                for poi in payload.get("data") or []:
+                    photos = poi.get("photos") if isinstance(poi, dict) else None
+                    if photos:
+                        remote = str(photos[0])
+                        source = "高德地图"
+                        break
+                else:
+                    note = note or "两家都没有配图（百科无摘要图、高德该点位无图片）"
+            elif map_error and not note:
+                note = f"百科无图，高德兜底失败：{map_error}"
+        except Exception as exc:  # noqa: BLE001
+            note = note or f"高德兜底异常：{type(exc).__name__}"
+
+    # 前面都没拿到才走最后一条路：去公开网页的帖子里找实拍大图。
+    # 这一步要搜一次 + 开一次浏览器（5~15 秒），所以只在"真没图"时才走。
+    if not remote:
+        try:
+            found, web_error = _webimg.find_photos(name, city, want=1)
+        except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
+            found, web_error = [], f"网页配图异常：{type(exc).__name__}"
+        if found:
+            photo = dict(found[0])
+            photo["markdown"] = _photo_markdown(photo)
+            return photo, ""
+        if web_error and web_error not in note:
+            note = f"{note}；{web_error}" if note else web_error
+
+    # 连网页都没有 → 退回百科那张；哪怕是徽标，也比没有强
+    if not remote and baike_remote:
+        remote, source = baike_remote, baike_source
+
+    if not remote:
+        return None, note or "该景点没有可用的配图"
+
+    try:
+        local_url, image_error = _images.localize(remote)
+    except Exception as exc:  # noqa: BLE001 —— 下载层异常也不许冒泡
+        return None, f"图片下载异常：{type(exc).__name__}"
+    if local_url is None:
+        return None, f"图片下载失败：{image_error}"
+
+    photo = {
+        "url": local_url,
+        "source": source,
+        "origin": remote,
+        "caption": name,
+        # 百科/高德的图都不是 CC0，显示时把出处带上，别让模型当成"自有素材"
+        "credit": (
+            f"图片来自{source}，仅用于行程参考"
+            if source == "百度百科"
+            else "图片来自高德地图用户实拍，仅用于行程参考"
+        ),
+    }
+    photo["markdown"] = _photo_markdown(photo)
+    return photo, ""
+
+
+def _photo_markdown(photo: dict[str, Any]) -> str:
+    """拼成可以直接放进回答的 markdown 图片语法。
+
+    为什么由工具拼好、而不是让模型自己拼：模型抄长 URL 会截断、会自己编。
+    把它降级成"复制这一行"，出错概率接近于零（前端也只认 ``![]()`` 这一种语法）。
+    """
+    caption = str(photo.get("caption") or photo.get("source") or "景点图片")
+    url = str(photo.get("url") or "")
+    # 方括号里出现 `]` 会把语法提前截断，去掉最省事
+    caption = caption.replace("[", "").replace("]", "").strip() or "景点图片"
+    return f"![{caption}]({url})"
+
+
 @tool(
     name="poi_info",
     description=(
@@ -829,6 +1026,9 @@ def _locate(name: str, city: str) -> tuple[dict[str, Any] | None, str, str]:
         "readable pages, then returns extracted sentences. "
         "It also returns the attraction's GCJ-02 `location` when the map service is "
         "available -- if you don't see it, just omit coordinates rather than guessing. "
+        "When a photo exists, `images[0]` carries a ready-made `markdown` line: copy that "
+        "line verbatim on its own line in your answer so the page shows the picture. "
+        "Never write an image URL that did not come from this tool. "
         "It does NOT summarise -- you must turn the returned facts into the final answer, "
         "and say so when a fact could not be confirmed."
     ),
@@ -940,13 +1140,146 @@ def poi_info(name: str, city: str = "") -> str:
         payload["location_source"] = location_source
     else:
         payload["location_note"] = location_note
+
+    photo, photo_note = _spot_photo(name, city)
+    if photo and not _seen_recently(photo["origin"], _SAME_TURN_GRACE_S):
+        _remember_shown(photo["origin"])
+        payload["images"] = [photo]
+    elif photo:
+        # 和 spot_photos 共用同一份"最近展示过"记录：同一张图不连着给两次
+        payload["images"] = []
+        payload["images_note"] = "这张图刚展示过，本轮不重复"
+    else:
+        payload["images"] = []
+        # 明确写"没有图"，否则模型会自己补一张 —— 和"不许编线路名"是同一条底线
+        payload["images_note"] = photo_note
+    return json.dumps(payload, ensure_ascii=False)
+
+
+#: 一次最多取几张图。4 个 = 一次推荐里最常见的景点数，
+#: 再多就变成"图墙"，既拖慢回复也没有信息量。
+MAX_SPOT_PHOTOS = 4
+
+_NAME_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
+
+
+@tool(
+    name="spot_photos",
+    description=(
+        "Get one real photo per place, ready to embed in your answer. "
+        "Works for any named place that has a Baidu Baike entry — attractions, "
+        "landmarks, universities, museums, stadiums, stations — not only tourist spots. "
+        "Returns `photos[]`, each with `name`, `source`, `url` and a ready-made "
+        "`markdown` line like `![西湖](/assets/spots/ab12.jpg)`. "
+        "**Copy that markdown line verbatim onto its own line in your answer** — "
+        "`/assets/spots/...` is served by this very site, so the chat turns it into a "
+        "picture. It is NOT a dead link: never swap it for an external URL, and never "
+        "tell the user it cannot be opened. "
+        "Call this whenever your reply names specific places: recommendations, "
+        "day-by-day itineraries, 'what to see' guides, or whenever the user asks for "
+        "pictures / 实景图 / 照片. One call per reply is enough; skip it for cities, "
+        "hotels, restaurants or transport. "
+        "Never invent, guess or modify an image URL — if a name is missing from the "
+        "result, that place simply has no photo, so leave it out. "
+        "A picture already shown in the last 30 minutes comes back under `skipped`: "
+        "do NOT paste it again and do not describe it as a new picture. Only when the "
+        "user explicitly asks to see that same picture again, call once more with "
+        "`repeat=true`."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "names": {
+                "type": "string",
+                "description": (
+                    "place names separated by commas, e.g. '西湖,灵隐寺,雷峰塔'. "
+                    f"At most {MAX_SPOT_PHOTOS} names per call. "
+                    "Write the commonly used full name (e.g. '香港星光大道' rather "
+                    "than '星光大道'), otherwise you may get a namesake's logo."
+                ),
+            },
+            "city": {
+                "type": "string",
+                "description": (
+                    "city / region they are in, e.g. '杭州' or '香港'. Pass it whenever "
+                    "you know it: it disambiguates namesakes ('星光大道' is a TV show, "
+                    "'香港星光大道' is the promenade) and is the only way to fall back "
+                    "to map POI photos."
+                ),
+            },
+            "repeat": {
+                "type": "boolean",
+                "description": (
+                    "set true only when the user explicitly asks to see a picture that "
+                    "was already shown; default false lets repeated images be skipped"
+                ),
+                "default": False,
+            },
+        },
+        "required": ["names"],
+    },
+)
+def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
+    """给一批地点各配一张图（JSON 文本）。"""
+    if not isinstance(names, str) or not names.strip():
+        return err("SpotPhotosError: empty names")
+
+    wanted: list[str] = []
+    for raw in _NAME_SPLIT_RE.split(names):
+        name = raw.strip()
+        if name and name not in wanted:
+            wanted.append(name)
+    if not wanted:
+        return err("SpotPhotosError: empty names")
+    wanted = wanted[:MAX_SPOT_PHOTOS]
+
+    city = (city or "").strip()
+    photos: list[dict[str, Any]] = []
+    missing: list[str] = []
+    skipped: list[str] = []
+    for name in wanted:
+        photo, _note = _spot_photo(name, city)
+        if not photo:
+            missing.append(name)
+            continue
+        if not repeat and _seen_recently(photo["origin"], _SAME_TURN_GRACE_S):
+            # 同一张图刚展示过：这轮不再给，避免"来回就这一张"
+            skipped.append(name)
+            continue
+        _remember_shown(photo["origin"])
+        photos.append({"name": name, **photo})
+
+    payload: dict[str, Any] = {
+        "photos": photos,
+        "missing": missing,
+        "note": (
+            "Use each `markdown` string as-is, on its own line. "
+            "Names listed in `missing` have no photo — say nothing about them, "
+            "and never substitute a URL of your own."
+        ),
+    }
+    if skipped:
+        payload["skipped"] = skipped
+        payload["note"] += (
+            " Names in `skipped` had their picture shown a moment ago: do not paste "
+            "that picture again, and do not present it as a new one."
+        )
+    if not photos:
+        payload["hint"] = (
+            "Pictures for these names were already shown in the last 30 minutes. "
+            "Answer with text only — do not repeat the image and do not describe a "
+            "different one. If the user explicitly asks to see it again, call "
+            "`spot_photos` again with `repeat=true`."
+            if skipped and not missing
+            else "None of these places has a usable photo. Answer with text only; "
+            "do not describe pictures you cannot show."
+        )
     return json.dumps(payload, ensure_ascii=False)
 
 
 # --------------------------------------------------------------------------- #
 # 5) 行程骨架：纯本地编排
 # --------------------------------------------------------------------------- #
-
 #: 节奏 -> 每个时段安排几个点
 _PACE_SLOTS: dict[str, dict[str, int]] = {
     "relaxed": {"morning": 1, "afternoon": 1, "evening": 1},

@@ -175,6 +175,27 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _photo_urls(photos: Any, limit: int = 3) -> list[str]:
+    """``photos: [{title: [], url: "..."}]`` -> 可用的图片 URL 列表。
+
+    两个坑：
+    - 高德部分图给的是 ``http://``，页面是 https 时会被按混合内容拦掉，统一升到 https；
+    - ``url`` 可能带 ``?type=pic`` 之类的参数，**原样保留** —— 去掉反而可能取不到图。
+    """
+    urls: list[str] = []
+    for item in photos if isinstance(photos, list) else []:
+        if not isinstance(item, dict):
+            continue
+        url = _text(item.get("url"))
+        if url.startswith("http://"):
+            url = "https://" + url[len("http://") :]
+        if url.startswith("https://") and url not in urls:
+            urls.append(url)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
 def _split_lng_lat(text: Any) -> Optional[dict[str, float]]:
     """``"104.063,30.669"``（**经度在前**）-> ``{"lat": 30.669, "lng": 104.063}``。"""
     if not isinstance(text, str):
@@ -344,7 +365,10 @@ def poi_search(
         "citylimit": "true",
         "offset": offset,
         "page": max(1, int(page_index)),
-        "extensions": "base",
+        # ``all`` 才会带 ``photos`` / ``biz_ext``（评分、营业时间）。
+        # **不多花额度**：同一个请求，只是返回体变大 —— 而高德的搜索类额度是
+        # 个人 100 次/日，绝不能为了取图再单独发一次。
+        "extensions": "all",
     }
     raw, error = _call(PLACE_URL, params, session)
     if error:
@@ -371,6 +395,9 @@ def poi_search(
         tel = _text(poi.get("tel"))
         if tel:
             entry["tel"] = tel
+        photos = _photo_urls(poi.get("photos"))
+        if photos:
+            entry["photos"] = photos
         data.append(entry)
     return {"status": 0, "data": data, "_provider": "amap"}, None
 

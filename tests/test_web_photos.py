@@ -1,0 +1,351 @@
+"""图片去重、同名消歧、网页实拍兜底 —— 三条"用户真的会踩到"的路径。
+
+对应 2026-11-08 的反馈：
+
+1. 同一张图连着出现两次（问完"香港景点"再单独问"维多利亚港"）；
+2. 问"星光大道"拿到的是**央视同名节目**的 Logo；
+3. 问"港大本部大楼 / 陆佑堂内部"这类细节场景，百科根本没图。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from agent_harness.tools import _baike, _images, _webimg, travel
+
+IMAGE_URL = "https://bkimg.cdn.bcebos.com/pic"
+
+#: conftest 的 autouse 夹具会把 ``find_photos`` 换成空实现（防联网）。
+#: 这里留一份原函数，给"要验证真实逻辑"的用例装回去。
+_REAL_FIND_PHOTOS = _webimg.find_photos
+
+
+@pytest.fixture
+def real_find_photos(monkeypatch):
+    monkeypatch.setattr(_webimg, "find_photos", _REAL_FIND_PHOTOS)
+    return _REAL_FIND_PHOTOS
+
+
+def _fake_lookup(mapping):
+    """按词条名返回预设结果，模拟百科"精确匹配"的行为。"""
+
+    def lookup(keyword, **_kwargs):
+        return mapping.get(keyword), None
+
+    return lookup
+
+
+def _pic(width: int, height: int, suffix: str) -> dict:
+    return {
+        "url": f"{IMAGE_URL}/{suffix}.jpg",
+        "width": width,
+        "height": height,
+        "summary": True,
+    }
+
+
+# ----------------------------------------------------------------------
+# 1) 同名消歧：城市前缀的那条更像"地方"
+# ----------------------------------------------------------------------
+
+
+def test_lookup_best_prefers_city_prefixed_lemma(monkeypatch):
+    """`星光大道` 是央视节目，`香港星光大道` 才是海滨长廊。
+
+    纯函数层面的证据：两条候选都在，选中的必须是带城市那条。
+    """
+    monkeypatch.setattr(
+        _baike,
+        "lookup",
+        _fake_lookup(
+            {
+                "星光大道": {"title": "星光大道", "image": _pic(2000, 2000, "cctv")},
+                "香港星光大道": {
+                    "title": "香港星光大道",
+                    "image": _pic(4240, 2830, "hk"),
+                },
+            }
+        ),
+    )
+
+    info, error = _baike.lookup_best("星光大道", "香港")
+    assert error is None
+    assert info["title"] == "香港星光大道"
+
+
+def test_lookup_best_without_city_keeps_exact_match(monkeypatch):
+    monkeypatch.setattr(
+        _baike,
+        "lookup",
+        _fake_lookup({"星光大道": {"title": "星光大道", "image": _pic(2000, 2000, "cctv")}}),
+    )
+    info, _error = _baike.lookup_best("星光大道")
+    assert info["title"] == "星光大道"
+
+
+def test_lookup_best_penalises_non_place_titles(monkeypatch):
+    """标题里带"节目/电视剧"字样的，就算带城市也不该赢。"""
+    monkeypatch.setattr(
+        _baike,
+        "lookup",
+        _fake_lookup(
+            {
+                "星光大道": {"title": "星光大道", "image": _pic(1600, 900, "cctv")},
+                "香港星光大道": {
+                    "title": "星光大道（香港节目）",
+                    "image": _pic(4240, 2830, "bad"),
+                },
+            }
+        ),
+    )
+    info, _error = _baike.lookup_best("星光大道", "香港")
+    assert info["title"] == "星光大道"
+
+
+def test_lookup_best_returns_none_when_nothing_found(monkeypatch):
+    monkeypatch.setattr(_baike, "lookup", _fake_lookup({}))
+    info, error = _baike.lookup_best("本部大楼", "香港")
+    assert info is None and error is None
+
+
+# ----------------------------------------------------------------------
+# 2) 图片去重：短时间不给同一张
+# ----------------------------------------------------------------------
+
+
+def _patch_photo(monkeypatch, url: str = f"{IMAGE_URL}/west-lake.jpg"):
+    monkeypatch.setattr(
+        _baike, "lookup", _fake_lookup({})
+    )  # lookup_best 也走 lookup
+    monkeypatch.setattr(
+        _baike,
+        "lookup_best",
+        lambda keyword, city="", **_kw: (
+            {"title": keyword, "image": _pic(1600, 900, "west-lake")},
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        _images, "localize", lambda *_a, **_k: ("/assets/spots/abc.jpg", None)
+    )
+
+
+def test_second_call_skips_the_same_picture(monkeypatch):
+    _patch_photo(monkeypatch)
+
+    first = json.loads(travel.spot_photos("西湖", "杭州"))
+    assert len(first["photos"]) == 1
+
+    # 同一轮里立刻再问一次：还没过宽限期，仍然给（模型常先 poi_info 再 spot_photos）
+    second = json.loads(travel.spot_photos("西湖", "杭州"))
+    assert len(second["photos"]) == 1
+
+
+def test_repeat_after_grace_window_is_skipped(monkeypatch):
+    _patch_photo(monkeypatch)
+    travel.spot_photos("西湖", "杭州")
+
+    # 把记录往前拨 5 分钟，模拟"上一条回复里刚展示过"
+    with travel._shown_lock:
+        for key in list(travel._shown_at):
+            travel._shown_at[key] -= 300
+
+    payload = json.loads(travel.spot_photos("西湖", "杭州"))
+    assert payload["photos"] == []
+    assert payload["skipped"] == ["西湖"]
+    assert "already shown" in payload["hint"]
+
+
+def test_repeat_flag_forces_the_picture_back(monkeypatch):
+    _patch_photo(monkeypatch)
+    travel.spot_photos("西湖", "杭州")
+    with travel._shown_lock:
+        for key in list(travel._shown_at):
+            travel._shown_at[key] -= 300
+
+    payload = json.loads(travel.spot_photos("西湖", "杭州", repeat=True))
+    assert len(payload["photos"]) == 1
+
+
+def test_dedup_key_is_the_original_url(monkeypatch):
+    """同一张图换个本地文件名也算重复 —— 按原图地址记，不按落盘路径。"""
+    _patch_photo(monkeypatch)
+    travel.spot_photos("西湖", "杭州")
+    with travel._shown_lock:
+        for key in list(travel._shown_at):
+            travel._shown_at[key] -= 300
+    assert travel._seen_recently(f"{IMAGE_URL}/west-lake.jpg", 0) is True
+
+
+# ----------------------------------------------------------------------
+# 3) 网页实拍兜底
+# ----------------------------------------------------------------------
+
+
+def test_pick_images_filters_icons_and_banners():
+    raw = [
+        {"src": "https://cdn.example.com/logo.png", "w": 800, "h": 600},  # 站标
+        {"src": "https://cdn.example.com/tiny.png", "w": 120, "h": 90},  # 缩略图
+        {"src": "https://cdn.example.com/banner.jpg", "w": 3000, "h": 300},  # 过长
+        {"src": "https://cdn.example.com/photo1.jpg", "w": 1600, "h": 900},  # 入选
+        {"src": "https://cdn.example.com/photo2.jpg", "w": 2400, "h": 1600},  # 更大
+        {"src": "data:image/png;base64,xxx", "w": 1600, "h": 900},  # data URI
+    ]
+    picked = _webimg.pick_images(raw)
+    assert picked == [
+        "https://cdn.example.com/photo2.jpg",
+        "https://cdn.example.com/photo1.jpg",
+    ]
+
+
+def test_pick_images_skips_unreadable_hosts():
+    raw = [{"src": "https://pic.zhihu.com/a.jpg", "w": 1600, "h": 900}]
+    assert _webimg.pick_images(raw) == []
+
+
+def _bing_item(src: str, title: str, page: str = "", thumb: str = "") -> dict:
+    return {"src": src, "title": title, "page": page or "https://p.example.com/a", "thumb": thumb}
+
+
+def test_pick_search_results_requires_a_real_name_match():
+    """标题只沾城市名不算数 —— 否则"深圳自由行攻略"会被当成深圳大学图书馆。"""
+    items = [
+        _bing_item("https://cdn.example.com/city.jpg", "深圳自由行旅游攻略2026:景点推荐"),
+        _bing_item("https://cdn.example.com/lib.jpg", "深圳大学图书馆-中央图书馆"),
+    ]
+    picked = _webimg.pick_search_results(items, "深圳大学图书馆", "深圳")
+    assert [item["src"] for item in picked] == ["https://cdn.example.com/lib.jpg"]
+
+
+def test_pick_search_results_prefers_the_city_for_same_name_buildings():
+    """港大的陆佑堂 vs 中大附中的陆佑堂：靠城市那一分分开。"""
+    items = [
+        _bing_item("https://cdn.example.com/sysu.jpg", "【国旗下讲话】我们在陆佑堂做实验 | 中山大学附属中学"),
+        _bing_item("https://cdn.example.com/hku.jpg", "陆佑堂，香港大学历史上第一栋建筑_凤凰网"),
+    ]
+    picked = _webimg.pick_search_results(items, "陆佑堂", "香港")
+    assert picked[0]["src"] == "https://cdn.example.com/hku.jpg"
+
+
+def test_pick_search_results_drops_stock_and_share_images():
+    items = [
+        _bing_item("https://imgs.699pic.com/images/700/711/486.jpg", "香港大学本部大楼 正版图片"),
+        _bing_item("https://www.lawyershieh.com/og-image.png", "香港大学本部大楼"),
+        _bing_item("https://cdn.example.com/real.jpg", "香港大学本部大楼图册"),
+    ]
+    picked = _webimg.pick_search_results(items, "香港大学本部大楼", "香港")
+    assert [item["src"] for item in picked] == ["https://cdn.example.com/real.jpg"]
+
+
+def test_find_photos_uses_image_search_first(monkeypatch, real_find_photos):
+    monkeypatch.setattr(
+        _webimg,
+        "_bing_images",
+        lambda query: [
+            _bing_item("https://cdn.example.com/main.jpg", "香港大学本部大楼图册_360百科")
+        ],
+    )
+    monkeypatch.setattr(
+        _images, "localize", lambda *_a, **_k: ("/assets/spots/web.jpg", None)
+    )
+
+    photos, error = _webimg.find_photos("本部大楼", "香港")
+    assert error == ""
+    assert photos[0]["url"] == "/assets/spots/web.jpg"
+    assert "网页" in photos[0]["source"]
+    assert photos[0]["origin"] == "https://cdn.example.com/main.jpg"
+
+
+def test_find_photos_falls_back_to_pages_when_search_is_empty(monkeypatch, real_find_photos):
+    monkeypatch.setattr(_webimg, "_bing_images", lambda query: [])
+    monkeypatch.setattr(
+        _webimg,
+        "search",
+        lambda *_a, **_k: json.dumps(
+            {"results": [{"title": "香港大学本部大楼游记", "url": "https://travel.example.com/hku"}]}
+        ),
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "page_images",
+        lambda url, **_k: ([{"src": "https://cdn.example.com/main.jpg", "w": 1600, "h": 900}], ""),
+    )
+    monkeypatch.setattr(
+        _images, "localize", lambda *_a, **_k: ("/assets/spots/web.jpg", None)
+    )
+
+    photos, error = _webimg.find_photos("香港大学本部大楼", "香港")
+    assert error == ""
+    assert photos[0]["origin"] == "https://cdn.example.com/main.jpg"
+
+
+def test_find_photos_reports_when_nothing_readable(monkeypatch, real_find_photos):
+    monkeypatch.setattr(_webimg, "_bing_images", lambda query: [])
+    monkeypatch.setattr(_webimg, "search", lambda *_a, **_k: json.dumps({"results": []}))
+    photos, error = _webimg.find_photos("某个不存在的地方")
+    assert photos == []
+    assert "没搜到" in error
+
+
+def test_spot_photo_falls_back_to_web_when_nothing_else(monkeypatch):
+    """百科查不到、也没城市问高德 → 走网页实拍，而不是直接说"没图"。"""
+    monkeypatch.setattr(_baike, "lookup_best", lambda *_a, **_k: (None, None))
+    monkeypatch.setattr(
+        travel._webimg,
+        "find_photos",
+        lambda *_a, **_k: (
+            [
+                {
+                    "url": "/assets/spots/web.jpg",
+                    "source": "网页（example.com）",
+                    "origin": "https://cdn.example.com/main.jpg",
+                    "caption": "本部大楼",
+                    "credit": "图片来自公开网页 example.com",
+                }
+            ],
+            "",
+        ),
+    )
+
+    photo, note = travel._spot_photo("本部大楼", "")
+    assert photo is not None
+    assert photo["markdown"] == "![本部大楼](/assets/spots/web.jpg)"
+    assert note == ""
+
+
+def test_spot_photo_still_returns_emblem_when_web_fails(monkeypatch):
+    """网页也找不到 → 退回百科徽标（有图总比没图强）。"""
+    monkeypatch.setattr(
+        _baike,
+        "lookup_best",
+        lambda *_a, **_k: ({"title": "深圳技术大学", "image": _pic(1864, 2281, "emblem")}, None),
+    )
+    monkeypatch.setattr(travel._webimg, "find_photos", lambda *_a, **_k: ([], "没有图"))
+    monkeypatch.setattr(
+        _images, "localize", lambda *_a, **_k: ("/assets/spots/emblem.jpg", None)
+    )
+
+    photo, _note = travel._spot_photo("深圳技术大学")
+    assert photo["source"] == "百度百科"
+
+
+# ----------------------------------------------------------------------
+# 4) SSRF：任意域名下载只放行公网
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8000/api/state",
+        "http://localhost/x.png",
+        "http://10.0.0.5/a.png",
+        "http://192.168.1.1/a.png",
+    ],
+)
+def test_localize_rejects_private_hosts_even_with_allow_any(url):
+    local, error = _images.localize(url, allow_any=True)
+    assert local is None
+    assert "not allowed" in error

@@ -80,7 +80,33 @@
     }
   })();
 
-  /* ---------------- 对话气泡 ---------------- */
+  /* ---------------- 对话气泡 ----------------
+     只认**一种** markdown：图片 `![说明](地址)`，而且地址必须是同源 /assets/
+     或 https。别的一律当纯文本（加粗、列表、链接都不解析）——理由很简单：
+     解析得越多，越容易把模型输出的 HTML 当代码执行。
+
+     顺序必须是「先整体转义、再替换图片」：
+     反过来（直接 innerHTML = text）等于把模型的输出当 HTML 跑，一个 <script>
+     就能执行。先转义再替换，危险字符在这之前就已经变成实体了。 */
+  function escapeHtml(text) {
+    return String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  /* 只认两种地址：本站 /assets/... 与 https://...（原型 http 不放行） */
+  var IMG_RE = /!\[([^\]]*)\]\(((?:\/assets\/|https:\/\/)[^\s)]+)\)/g;
+
+  function richHtml(text) {
+    return escapeHtml(text).replace(IMG_RE, function (_all, alt, src) {
+      return '<img src="' + src + '" alt="' + alt + '"' +
+        ' referrerpolicy="no-referrer" loading="lazy"' +
+        " onerror=\"this.style.display='none'\" />";
+    });
+  }
+
   function addMsg(who, text, cls) {
     var wrap = document.createElement("div");
     wrap.className = "msg " + cls;
@@ -89,7 +115,8 @@
     whoEl.textContent = who;
     var bubble = document.createElement("div");
     bubble.className = "bubble";
-    bubble.textContent = text;
+    if (cls === "bot") bubble.innerHTML = richHtml(text);
+    else bubble.textContent = text;
     wrap.appendChild(whoEl);
     wrap.appendChild(bubble);
     chat.appendChild(wrap);
@@ -189,7 +216,8 @@
   function finishWith(text) {
     if (pendingBubble) {
       pendingBubble.classList.remove("pending");
-      pendingBubble.textContent = text;
+      // 最终答案里可能有景点配图（FR-51），走同一套最小 markdown 渲染
+      pendingBubble.innerHTML = richHtml(text);
       pendingBubble = null;
     } else {
       addMsg("Agent", text, "bot");

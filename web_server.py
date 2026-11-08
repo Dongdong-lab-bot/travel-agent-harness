@@ -130,6 +130,15 @@ _CONTENT_TYPES = {
     # 但规范里的媒体类型是 application/manifest+json，别赌浏览器宽容。
     ".webmanifest": "application/manifest+json; charset=utf-8",
     ".png": "image/png",
+    # 景点配图（FR-51）落在 web/assets/spots/。**少了这几行，图就是 404** ——
+    # resolve_static() 的第二道闸是"后缀必须在白名单里"，.jpg 不在就等于
+    # "文件明明在磁盘上，服务却不发"。`.avif` / `.webp` 也要有：百科图床带
+    # f_auto，同一个 URL 可能回 webp 或 avif。
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".gif": "image/gif",
 }
 
 #: 一次最多解析多少个地名。``place/v1/search`` 个人开发者日额度只有 200 次
