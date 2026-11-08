@@ -584,3 +584,113 @@ def test_localize_stops_streaming_when_the_body_is_too_big(monkeypatch):
     assert url is None
     assert "too large" in error
     assert response.closed is True
+
+
+def _patch_emblem_case(monkeypatch, key: str, width: int, height: int) -> str:
+    """装一套"百科给了 width×height 的图 + 高德有实拍"的环境。"""
+    from agent_harness.tools import _amap
+
+    amap_url = "https://aos-comment.amap.com/B0FFK4HFDB/comment/real.jpg"
+    _patch_baike(
+        monkeypatch,
+        _baike.parse_payload(
+            _baike_payload(image=f"{IMAGE_URL}/card.png", imageWidth=width, imageHeight=height),
+            key,
+        ),
+    )
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+    monkeypatch.setattr(
+        _amap,
+        "poi_search",
+        lambda *_a, **_k: ({"status": 0, "data": [{"photos": [amap_url]}]}, None),
+    )
+    return amap_url
+
+
+def test_square_logo_of_an_institution_counts_as_emblem(monkeypatch):
+    """图书馆/博物馆这类词条，**近正方形的图**多半是馆徽而不是建筑。
+
+    实测（2026-11-08）：深圳大学图书馆的百科摘要是 640×640 的馆徽
+    （圆形印章 + "深圳大学图书馆 1983"），长宽比正好 1.0，按旧规则漏过去了。
+    """
+    amap_url = _patch_emblem_case(monkeypatch, "深圳大学图书馆", 640, 640)
+
+    photo, _note = travel._spot_photo("深圳大学图书馆", "深圳")
+    assert photo["source"] == "高德地图"
+    assert photo["origin"] == amap_url
+
+
+def test_square_photo_of_a_place_is_kept(monkeypatch):
+    """不是机构名就别按形状一刀切 —— 方形照片也可能是好照片。"""
+    from agent_harness.tools import _amap
+
+    _patch_baike(
+        monkeypatch,
+        _baike.parse_payload(
+            _baike_payload(image=f"{IMAGE_URL}/square.jpg", imageWidth=800, imageHeight=800),
+            "西湖",
+        ),
+    )
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("方形照片不该被当成徽标去问高德")
+
+    monkeypatch.setattr(_amap, "poi_search", boom)
+    photo, _note = travel._spot_photo("西湖", "杭州")
+    assert photo["source"] == "百度百科"
+
+
+def _patch_emblem_case(monkeypatch, key: str, width: int, height: int) -> str:
+    """装一套"百科给了 width×height 的图 + 高德有实拍"的环境。"""
+    from agent_harness.tools import _amap
+
+    amap_url = "https://aos-comment.amap.com/B0FFK4HFDB/comment/real.jpg"
+    _patch_baike(
+        monkeypatch,
+        _baike.parse_payload(
+            _baike_payload(image=f"{IMAGE_URL}/card.png", imageWidth=width, imageHeight=height),
+            key,
+        ),
+    )
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+    monkeypatch.setattr(
+        _amap,
+        "poi_search",
+        lambda *_a, **_k: ({"status": 0, "data": [{"photos": [amap_url]}]}, None),
+    )
+    return amap_url
+
+
+def test_square_logo_of_an_institution_counts_as_emblem(monkeypatch):
+    """图书馆/博物馆这类词条，**近正方形的图**多半是馆徽而不是建筑。
+
+    实测（2026-11-08）：深圳大学图书馆的百科摘要是 640×640 的馆徽
+    （圆形印章 + "深圳大学图书馆 1983"），长宽比正好 1.0，按旧规则漏过去了。
+    """
+    amap_url = _patch_emblem_case(monkeypatch, "深圳大学图书馆", 640, 640)
+
+    photo, _note = travel._spot_photo("深圳大学图书馆", "深圳")
+    assert photo["source"] == "高德地图"
+    assert photo["origin"] == amap_url
+
+
+def test_square_photo_of_a_place_is_kept(monkeypatch):
+    """不是机构名就别按形状一刀切 —— 方形照片也可能是好照片。"""
+    from agent_harness.tools import _amap
+
+    _patch_baike(
+        monkeypatch,
+        _baike.parse_payload(
+            _baike_payload(image=f"{IMAGE_URL}/square.jpg", imageWidth=800, imageHeight=800),
+            "西湖",
+        ),
+    )
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("方形照片不该被当成徽标去问高德")
+
+    monkeypatch.setattr(_amap, "poi_search", boom)
+    photo, _note = travel._spot_photo("西湖", "杭州")
+    assert photo["source"] == "百度百科"

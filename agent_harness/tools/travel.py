@@ -885,8 +885,42 @@ def reset_shown_cache() -> None:
 #: 判错的代价也小 —— 最多多问一次高德，拿到的是实拍，不会更差。
 _EMBLEM_MAX_RATIO = 1.0
 
+#: 近正方形（0.9 ~ 1.12）的图，只有配上这些"机构型"名字才当徽标看。
+#:
+#: 补充这条的理由（2026-11-08 实测）：深圳大学图书馆的百科摘要图是
+#: **640×640 的馆徽**（圆形印章、写着"深圳大学图书馆 1983"），
+#: 长宽比正好 1.0，按上面那条规则判不出来，页面照样显示了徽标。
+#: 而"西湖""维多利亚港"这种地方也可能有方形构图的好照片 —— 所以不敢按形状一刀切，
+#: 只在"机构类名称 + 近正方形"同时成立时判徽标。
+_INSTITUTION_HINTS = (
+    "大学",
+    "学院",
+    "学校",
+    "中学",
+    "小学",
+    "图书馆",
+    "博物馆",
+    "美术馆",
+    "纪念馆",
+    "展览馆",
+    "体育馆",
+    "体育场",
+    "剧院",
+    "音乐厅",
+    "车站",
+    "机场",
+    "医院",
+    "政府",
+    "法院",
+    "集团",
+    "公司",
+)
 
-def _looks_like_emblem(image: dict[str, Any]) -> bool:
+_SQUARE_MIN_RATIO = 0.9
+_SQUARE_MAX_RATIO = 1.12
+
+
+def _looks_like_emblem(image: dict[str, Any], name: str = "") -> bool:
     """百科摘要图是不是**徽标**（校徽 / Logo / 印章）而非实景照。
 
     背景（2026-11-08）：用户问"深圳技术大学的实景图"，百科返回的是
@@ -900,7 +934,12 @@ def _looks_like_emblem(image: dict[str, Any]) -> bool:
         return False
     if width <= 0 or height <= 0:
         return False
-    return width / height < _EMBLEM_MAX_RATIO
+    ratio = width / height
+    if ratio < _EMBLEM_MAX_RATIO:
+        return True
+    if not (_SQUARE_MIN_RATIO <= ratio <= _SQUARE_MAX_RATIO):
+        return False
+    return any(hint in (name or "") for hint in _INSTITUTION_HINTS)
 
 
 def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
@@ -933,7 +972,7 @@ def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
         if isinstance(image, dict) and image.get("url"):
             baike_remote = str(image["url"])
             baike_source = "百度百科"
-            baike_emblem = _looks_like_emblem(image)
+            baike_emblem = _looks_like_emblem(image, name)
     except Exception as exc:  # noqa: BLE001 —— 附件级功能，绝不连累主流程
         note = f"百科查询异常：{type(exc).__name__}"
 
