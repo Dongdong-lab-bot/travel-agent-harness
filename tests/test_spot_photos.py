@@ -432,16 +432,38 @@ def test_resolve_static_serves_spot_image():
 
 
 def test_frontend_escapes_before_rendering_images():
-    """顺序必须是"先转义、再替换"：反过来就是 XSS。"""
+    """顺序必须是"先转义 → 再图片 → 最后链接"：反过来就是 XSS。"""
     from pathlib import Path
 
     app_js = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(
         encoding="utf-8"
     )
     assert "function escapeHtml" in app_js
-    assert "escapeHtml(text).replace(IMG_RE" in app_js
     # 只放行本站 /assets/ 与 https，原型 http 不进 <img>
     assert "(?:\\/assets\\/|https:\\/\\/)" in app_js
+    # 图片必须排在链接之前：`![a](b)` 里也含 `[a](b)`，顺序反了图片语法会被吃掉。
+    assert app_js.index("escapeHtml(text)") < app_js.index(".replace(IMG_RE")
+    assert app_js.index(".replace(IMG_RE") < app_js.index(".replace(LINK_RE")
+
+
+def test_frontend_renders_https_links_only():
+    """多图帖降级时要把原帖给出去，所以前端得认 `[文字](https://…)`。
+
+    但**只认 https**：``javascript:`` 是脚本注入，``http`` 在安全上下文里会被拦，
+    放行进 href 只会多一个坑。
+    """
+    from pathlib import Path
+
+    app_js = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(
+        encoding="utf-8"
+    )
+    assert "var LINK_RE" in app_js
+    assert 'target="_blank"' in app_js
+    assert 'rel="noopener' in app_js
+    link_line = next(line for line in app_js.splitlines() if "var LINK_RE" in line)
+    assert "https:\\/\\/" in link_line
+    assert "javascript" not in link_line
+    assert "http:" not in link_line
 
 
 def test_system_prompt_tells_model_to_use_spot_photos():
@@ -505,7 +527,10 @@ def test_spot_photo_prefers_amap_when_baike_image_is_emblem(monkeypatch):
     monkeypatch.setattr(
         _amap,
         "poi_search",
-        lambda *_a, **_k: ({"status": 0, "data": [{"photos": [amap_url]}]}, None),
+        lambda *_a, **_k: (
+            {"status": 0, "data": [{"title": "深圳技术大学", "photos": [amap_url]}]},
+            None,
+        ),
     )
 
     photo, _note = travel._spot_photo("深圳技术大学", "深圳")
@@ -602,7 +627,10 @@ def _patch_emblem_case(monkeypatch, key: str, width: int, height: int) -> str:
     monkeypatch.setattr(
         _amap,
         "poi_search",
-        lambda *_a, **_k: ({"status": 0, "data": [{"photos": [amap_url]}]}, None),
+        lambda *_a, **_k: (
+            {"status": 0, "data": [{"title": key, "photos": [amap_url]}]},
+            None,
+        ),
     )
     return amap_url
 
@@ -641,56 +669,196 @@ def test_square_photo_of_a_place_is_kept(monkeypatch):
     assert photo["source"] == "百度百科"
 
 
-def _patch_emblem_case(monkeypatch, key: str, width: int, height: int) -> str:
-    """装一套"百科给了 width×height 的图 + 高德有实拍"的环境。"""
+# ----------------------------------------------------------------------
+# 6) 图必须"确定是它"：POI 名硬校验 + 多图帖降级给链接
+# ----------------------------------------------------------------------
+# 事故（2026-11-10）：问「深圳技术大学人工湖的图片」，高德 ``place/text``
+# 模糊匹配到「深圳技术大学人工智能学院」，把该点位评论区的**机房照**当成湖发出去，
+# 还配了"湖面开阔"的说明。用户在手机高德上核实过，那张图与"湖"毫无关系。
+
+_POI_PHOTO = "https://store.is.autonavi.com/showpic/884831d85b11e18b0000003194360359"
+_POST_LINK = "https://www.example.com/post/123"
+
+
+def _patch_amap_poi(monkeypatch, title: str, photos: list[str] | None = None) -> None:
     from agent_harness.tools import _amap
 
-    amap_url = "https://aos-comment.amap.com/B0FFK4HFDB/comment/real.jpg"
-    _patch_baike(
-        monkeypatch,
-        _baike.parse_payload(
-            _baike_payload(image=f"{IMAGE_URL}/card.png", imageWidth=width, imageHeight=height),
-            key,
-        ),
-    )
-    _patch_images(monkeypatch, _ImgResp(JPEG))
     monkeypatch.setattr(
         _amap,
         "poi_search",
-        lambda *_a, **_k: ({"status": 0, "data": [{"photos": [amap_url]}]}, None),
-    )
-    return amap_url
-
-
-def test_square_logo_of_an_institution_counts_as_emblem(monkeypatch):
-    """图书馆/博物馆这类词条，**近正方形的图**多半是馆徽而不是建筑。
-
-    实测（2026-11-08）：深圳大学图书馆的百科摘要是 640×640 的馆徽
-    （圆形印章 + "深圳大学图书馆 1983"），长宽比正好 1.0，按旧规则漏过去了。
-    """
-    amap_url = _patch_emblem_case(monkeypatch, "深圳大学图书馆", 640, 640)
-
-    photo, _note = travel._spot_photo("深圳大学图书馆", "深圳")
-    assert photo["source"] == "高德地图"
-    assert photo["origin"] == amap_url
-
-
-def test_square_photo_of_a_place_is_kept(monkeypatch):
-    """不是机构名就别按形状一刀切 —— 方形照片也可能是好照片。"""
-    from agent_harness.tools import _amap
-
-    _patch_baike(
-        monkeypatch,
-        _baike.parse_payload(
-            _baike_payload(image=f"{IMAGE_URL}/square.jpg", imageWidth=800, imageHeight=800),
-            "西湖",
+        lambda *_a, **_k: (
+            {
+                "status": 0,
+                "data": [{"title": title, "photos": photos or [_POI_PHOTO]}],
+            },
+            None,
         ),
     )
+
+
+def _count_localize(monkeypatch) -> list:
+    """把下载换成计数器：这一次**一张都不该下**。"""
+    calls: list = []
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda *args, **_kwargs: (calls.append(args), ("/assets/spots/x.jpg", None))[1],
+    )
+    return calls
+
+
+def test_amap_poi_name_mismatch_is_rejected(monkeypatch):
+    """高德命中了「人工智能学院」→ 名称对不上，**不许拿它的评论图充数**。"""
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+    calls = _count_localize(monkeypatch)
+
+    photo, note = travel._spot_photo("深圳技术大学人工湖", "深圳")
+    assert photo is None
+    assert "与名称不符" in note
+    assert calls == [], "名称不匹配时不该下载任何图片"
+
+
+def test_amap_name_mismatch_falls_back_to_web_link(monkeypatch):
+    """名称不符 + 网页只找到多图帖 → 不发图，把原帖链接交出去。"""
+    from agent_harness.tools import _webimg
+
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+    monkeypatch.setattr(
+        _webimg,
+        "find_photos",
+        lambda *_a, **_k: (
+            [],
+            "图片搜索：同一篇帖子里有多张候选图，无法确定哪张是它",
+            {"url": _POST_LINK, "title": "深技大校园随手拍", "count": 3},
+        ),
+    )
+
+    photo, _note, link = travel._spot_photo_ex("深圳技术大学人工湖", "深圳")
+    assert photo is None
+    assert link["url"] == _POST_LINK
+    assert link["count"] == 3
+
+
+def test_spot_photos_returns_links_instead_of_ambiguous_photo(monkeypatch):
+    """``links[]`` 与 ``missing[]`` 是两回事：名字要落在 links 里，不能算"没找到"。"""
+    from agent_harness.tools import _webimg
+
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+    monkeypatch.setattr(
+        _webimg,
+        "find_photos",
+        lambda *_a, **_k: (
+            [],
+            "图片搜索：同一篇帖子里有多张候选图，无法确定哪张是它",
+            {"url": _POST_LINK, "title": "深技大校园随手拍", "count": 2},
+        ),
+    )
+
+    payload = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    assert payload["photos"] == []
+    assert payload["missing"] == []
+    assert payload["links"][0]["url"] == _POST_LINK
+    assert payload["links"][0]["candidates"] == 2
+    assert "深圳技术大学人工湖" in payload["notes"]
+
+
+def test_spot_photos_rejects_non_https_link(monkeypatch):
+    """http 链接在前端会被白名单丢掉，给出去就是死链 —— 宁可算"没找到"。"""
+    from agent_harness.tools import _webimg
+
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+    monkeypatch.setattr(
+        _webimg,
+        "find_photos",
+        lambda *_a, **_k: (
+            [],
+            "网页图片：这一页有 2 张合格大图，无法确定哪张是它",
+            {"url": "http://insecure.example.com/p/1", "title": "", "count": 2},
+        ),
+    )
+
+    payload = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    assert "links" not in payload
+    assert payload["missing"] == ["深圳技术大学人工湖"]
+
+
+def test_spot_photos_links_are_not_deduped(monkeypatch):
+    """链接不参与 30 分钟去重：第二次问还要给，不能被说成"刚给你看过"。"""
+    from agent_harness.tools import _webimg
+
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+    monkeypatch.setattr(
+        _webimg,
+        "find_photos",
+        lambda *_a, **_k: (
+            [],
+            "图片搜索：同一篇帖子里有多张候选图，无法确定哪张是它",
+            {"url": _POST_LINK, "title": "深技大校园随手拍", "count": 2},
+        ),
+    )
+
+    first = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    second = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    assert first["links"][0]["url"] == _POST_LINK
+    assert second["links"][0]["url"] == _POST_LINK
+
+
+def test_spot_photos_reports_the_matched_poi_name(monkeypatch):
+    """返回里带 ``matched_name``：出了错，一眼能看出图来自哪个点位。"""
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳大学图书馆")
     _patch_images(monkeypatch, _ImgResp(JPEG))
 
-    def boom(*_args, **_kwargs):
-        raise AssertionError("方形照片不该被当成徽标去问高德")
+    payload = json.loads(travel.spot_photos("深圳大学图书馆", "深圳"))
+    assert payload["photos"][0]["matched_name"] == "深圳大学图书馆"
 
-    monkeypatch.setattr(_amap, "poi_search", boom)
-    photo, _note = travel._spot_photo("西湖", "杭州")
-    assert photo["source"] == "百度百科"
+
+def test_prompt_forbids_falling_back_to_a_broader_name():
+    """事故补丁（2026-11-10）：说"没找到"之后，模型又拿"深圳技术大学"顶了一张。
+
+    工具已经拒绝把「人工智能学院」的机房照当湖，但模型自己换个更宽的名字再问一次，
+    结果还是"拿别的凑"。提示词必须把这条也堵上，否则判据只在工具层生效。
+    """
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "换个更宽的名字" in prompt
+    assert "校门" in prompt
+
+
+def test_hint_tells_the_model_not_to_widen_the_query(monkeypatch):
+    """`missing` 的 hint 也要说清楚：别再拿上一级地名补图。"""
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+
+    payload = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    assert payload["photos"] == []
+    assert payload["missing"] == ["深圳技术大学人工湖"]
+    assert "broader name" in payload["hint"]
+
+
+def test_prompt_forbids_falling_back_to_a_broader_name():
+    """事故补丁（2026-11-10）：说"没找到"之后，模型又拿"深圳技术大学"顶了一张。
+
+    工具已经拒绝把「人工智能学院」的机房照当湖，但模型自己换个更宽的名字再问一次，
+    结果还是"拿别的凑"。提示词必须把这条也堵上，否则判据只在工具层生效。
+    """
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "换个更宽的名字" in prompt
+    assert "校门" in prompt
+
+
+def test_hint_tells_the_model_not_to_widen_the_query(monkeypatch):
+    """`missing` 的 hint 也要说清楚：别再拿上一级地名补图。"""
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+
+    payload = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    assert payload["photos"] == []
+    assert payload["missing"] == ["深圳技术大学人工湖"]
+    assert "broader name" in payload["hint"]

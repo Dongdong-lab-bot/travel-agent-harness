@@ -90,6 +90,12 @@
   }
   .msg.bot .bubble img:first-child{margin-top:2px}
 
+  /* 原帖链接：只在"帖里图太多、定不了是哪张"时出现，是气泡里唯一的可点元素，
+     得看得出来能点；word-break 防长链接把气泡撑破。 */
+  .msg.bot .bubble a{
+    color:var(--accent); text-decoration:underline; word-break:break-all;
+  }
+
   /* ---------- 输入区 ---------- */
   .composer{
     border-top:1px solid var(--border); padding:10px 14px; display:flex; gap:8px;

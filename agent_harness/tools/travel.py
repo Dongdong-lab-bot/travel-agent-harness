@@ -919,6 +919,10 @@ _INSTITUTION_HINTS = (
 _SQUARE_MIN_RATIO = 0.9
 _SQUARE_MAX_RATIO = 1.12
 
+#: 高德一次请求看几条 POI。加了名称硬校验以后只看第 1 条，会把"第 2 条才对"
+#: 的情况全丢成"没图"；同一份搜索额度，只是返回体大一点。
+_AMAP_PHOTO_POIS = 3
+
 
 def _looks_like_emblem(image: dict[str, Any], name: str = "") -> bool:
     """百科摘要图是不是**徽标**（校徽 / Logo / 印章）而非实景照。
@@ -943,15 +947,27 @@ def _looks_like_emblem(image: dict[str, Any], name: str = "") -> bool:
 
 
 def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
-    """尽力而为取**一张**景点图，返回 ``(图片信息, 说明)``。
+    """取一张图（旧签名，语义不变）。需要"没图但有原帖"时用 `_spot_photo_ex`。"""
+    photo, note, _link = _spot_photo_ex(name, city)
+    return photo, note
 
-    顺序：**百度百科摘要图 → 高德 POI 图片**。
+
+def _spot_photo_ex(
+    name: str, city: str = ""
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+    """尽力而为取**一张**景点图，返回 ``(图片, 说明, 原帖链接)``。
+
+    三者互斥：拿到图 → 链接为 None；只有"帖子对得上、但帖里图太多定不下来"
+    → 图片为 None 且链接有值；两样都没有 → 都是 None。
+
+    顺序：**百度百科摘要图 → 高德 POI 图片 → 公开网页**。
 
     为什么是这个顺序（不是随便排的）：
 
     - 百科那份是**词条摘要图**，编辑挑过、和景点对得上，而且**不吃任何地图额度**；
     - 高德要有 ``city`` 才能走 ``place/text``，一次 1 个搜索额度（个人 100 次/日，
-      很紧），所以只在前一条**没图**时才兜一次，并且必须带城市。
+      很紧），所以只在前一条**没图**时才兜一次，并且必须带城市；
+    - 网页兜底最慢（1~15 秒），只在前面都没结果时才走。
 
     **永不抛异常、永不把错误往上冒**：配图是附加信息，拿不到就返回一句原因，
     由调用方放进 ``images_note``。这与 ``_locate()`` 是同一套态度 ——
@@ -959,15 +975,22 @@ def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
 
     返回的 ``url`` **是同源绝对路径**（``/assets/spots/xxx.jpg``），
     不是外部图床地址。外链有防盗链和过期两个坑，见 ``_images`` 模块头。
+
+    ``link`` 形状 ``{"url": "https://…", "title": "...", "count": n}``，
+    url **只接受 https**：前端链接白名单只放行 https，给个 http 过去等于死链。
     """
     remote, source = "", ""
     note = ""
     baike_remote, baike_source, baike_emblem = "", "", False
+    baike_title = ""
+    poi_title = ""
+    link: dict[str, Any] | None = None
 
     try:
         info, lookup_error = _baike.lookup_best(name, city)
         if lookup_error:
             note = f"百科查询失败：{lookup_error}"
+        baike_title = str((info or {}).get("title") or "")
         image = (info or {}).get("image") or {}
         if isinstance(image, dict) and image.get("url"):
             baike_remote = str(image["url"])
@@ -981,20 +1004,37 @@ def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
 
     # 百科那张是徽标、或者压根没图 → 再问高德要用户实拍。
     # 只有带 city 才问：``place/text`` 一次吃 1 个搜索额度（个人 100 次/日）。
+    #
+    # **必须校验返回的 POI 名**（2026-11-10 事故）：``place/text`` 是模糊匹配，
+    # 查「深圳技术大学人工湖」时排序第一的是「深圳技术大学人工智能学院」，
+    # 它评论区的机房照会被当成"人工湖实拍"发出去。名称对不上就跳过，
+    # 一条都对不上就如实说该点位没有图 —— 宁可没图，不能给错图。
     if not remote and city:
         try:
             payload, map_error = _amap.poi_search(
-                name, f"region({city},0)", page_size=1
+                name, f"region({city},0)", page_size=_AMAP_PHOTO_POIS
             )
             if not map_error and payload and payload.get("status") == 0:
+                rejected: list[str] = []
                 for poi in payload.get("data") or []:
-                    photos = poi.get("photos") if isinstance(poi, dict) else None
-                    if photos:
-                        remote = str(photos[0])
-                        source = "高德地图"
-                        break
+                    if not isinstance(poi, dict):
+                        continue
+                    photos = poi.get("photos")
+                    if not photos:
+                        continue
+                    title = str(poi.get("title") or "")
+                    if not _webimg.name_matches(title, name):
+                        rejected.append(title or "(无名点位)")
+                        continue
+                    remote = str(photos[0])
+                    source = "高德地图"
+                    poi_title = title
+                    break
                 else:
-                    note = note or "两家都没有配图（百科无摘要图、高德该点位无图片）"
+                    if rejected:
+                        note = f"高德返回的点位「{rejected[0]}」与名称不符，已跳过"
+                    else:
+                        note = note or "两家都没有配图（百科无摘要图、高德该点位无图片）"
             elif map_error and not note:
                 note = f"百科无图，高德兜底失败：{map_error}"
         except Exception as exc:  # noqa: BLE001
@@ -1004,35 +1044,46 @@ def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
     # 这一步要搜一次 + 开一次浏览器（5~15 秒），所以只在"真没图"时才走。
     if not remote:
         try:
-            found, web_error = _webimg.find_photos(name, city, want=1)
+            result = _webimg.find_photos(name, city, want=1, with_link=True)
         except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
-            found, web_error = [], f"网页配图异常：{type(exc).__name__}"
+            result = ([], f"网页配图异常：{type(exc).__name__}")
+        found, web_error = result[0], result[1]
+        # 老桩（测试夹具里的）只返回二元组，不要因此炸掉
+        candidate = result[2] if len(result) > 2 else None
+        if isinstance(candidate, dict) and str(candidate.get("url") or "").startswith("https://"):
+            link = candidate
         if found:
             photo = dict(found[0])
             photo["markdown"] = _photo_markdown(photo)
-            return photo, ""
+            return photo, "", None
         if web_error and web_error not in note:
             note = f"{note}；{web_error}" if note else web_error
 
-    # 连网页都没有 → 退回百科那张；哪怕是徽标，也比没有强
-    if not remote and baike_remote:
+    # 连网页都没有 → 退回百科那张；哪怕是徽标，也比没有强。
+    # 但"有原帖可给"时**不再拿徽标充数**：徽标不是用户问的那个东西，
+    # 一句"帖里图太多分不清" + 链接，才是诚实的答案。
+    if not remote and baike_remote and not link:
         remote, source = baike_remote, baike_source
+        poi_title, baike_title = "", ""
 
     if not remote:
-        return None, note or "该景点没有可用的配图"
+        return None, note or "该景点没有可用的配图", link
 
     try:
         local_url, image_error = _images.localize(remote)
     except Exception as exc:  # noqa: BLE001 —— 下载层异常也不许冒泡
-        return None, f"图片下载异常：{type(exc).__name__}"
+        return None, f"图片下载异常：{type(exc).__name__}", link
     if local_url is None:
-        return None, f"图片下载失败：{image_error}"
+        return None, f"图片下载失败：{image_error}", link
 
     photo = {
         "url": local_url,
         "source": source,
         "origin": remote,
         "caption": name,
+        # 实际命中的词条/点位名。只用于排查"这张图到底来自哪儿"——
+        # 2026-11-10 的事故里，有这个字段一眼就能看出错在人工智能学院。
+        "matched_name": poi_title or baike_title or name,
         # 百科/高德的图都不是 CC0，显示时把出处带上，别让模型当成"自有素材"
         "credit": (
             f"图片来自{source}，仅用于行程参考"
@@ -1041,7 +1092,7 @@ def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
         ),
     }
     photo["markdown"] = _photo_markdown(photo)
-    return photo, ""
+    return photo, "", None
 
 
 def _photo_markdown(photo: dict[str, Any]) -> str:
@@ -1220,6 +1271,13 @@ _NAME_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
         "hotels, restaurants or transport. "
         "Never invent, guess or modify an image URL — if a name is missing from the "
         "result, that place simply has no photo, so leave it out. "
+        "`links[]` means a page was found that talks about this place but holds several "
+        "candidate pictures, so NO picture is attached: tell the user you cannot tell "
+        "which picture in that post is this place, and give the link as `[title](url)` "
+        "on its own line. `missing[]` means nothing was found at all — say so plainly. "
+        "`origin` and `credit` are provenance only: `origin` is a third-party image URL "
+        "that may be hotlink-protected or expired, so never render it as a markdown "
+        "image. Do not describe what a picture shows — you have not looked at it. "
         "A picture already shown in the last 30 minutes comes back under `skipped`: "
         "do NOT paste it again and do not describe it as a new picture. Only when the "
         "user explicitly asks to see that same picture again, call once more with "
@@ -1234,7 +1292,9 @@ _NAME_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
                     "place names separated by commas, e.g. '西湖,灵隐寺,雷峰塔'. "
                     f"At most {MAX_SPOT_PHOTOS} names per call. "
                     "Write the commonly used full name (e.g. '香港星光大道' rather "
-                    "than '星光大道'), otherwise you may get a namesake's logo."
+                    "than '星光大道'), otherwise you may get a namesake's logo. "
+                    "Map POI names are matched strictly — abbreviations like "
+                    "'深大图书馆' will not match '深圳大学图书馆', so spell it out."
                 ),
             },
             "city": {
@@ -1274,12 +1334,32 @@ def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
 
     city = (city or "").strip()
     photos: list[dict[str, Any]] = []
+    links: list[dict[str, Any]] = []
     missing: list[str] = []
     skipped: list[str] = []
+    notes: dict[str, str] = {}
     for name in wanted:
-        photo, _note = _spot_photo(name, city)
+        photo, note, link = _spot_photo_ex(name, city)
         if not photo:
-            missing.append(name)
+            if link:
+                # 找得到谈它的帖子，但帖里好几张图 → 不发图，把原帖交出去。
+                # 这一条**不参与** 30 分钟去重：``_shown_at`` 的键是图片地址，
+                # 语义是"这张图刚出现过"；链接重复给无害，塞进去反而会让下一次
+                # 被误判成"刚给你看过"，说错话。
+                links.append(
+                    {
+                        "name": name,
+                        "title": str(link.get("title") or ""),
+                        "url": str(link["url"]),
+                        "source": "网页",
+                        "reason": "multiple_images",
+                        "candidates": link.get("count"),
+                    }
+                )
+            else:
+                missing.append(name)
+            if note:
+                notes[name] = note
             continue
         if not repeat and _seen_recently(photo["origin"], _SAME_TURN_GRACE_S):
             # 同一张图刚展示过：这轮不再给，避免"来回就这一张"
@@ -1293,10 +1373,17 @@ def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
         "missing": missing,
         "note": (
             "Use each `markdown` string as-is, on its own line. "
-            "Names listed in `missing` have no photo — say nothing about them, "
-            "and never substitute a URL of your own."
+            "`links` are NOT pictures: a name in `links` has a page that mentions it "
+            "but holds several candidate pictures, so nothing was attached — give that "
+            "URL as a markdown link `[title](url)` on its own line instead. "
+            "Names listed in `missing` have no photo and no page — say plainly that no "
+            "picture was found, and never substitute a URL of your own."
         ),
     }
+    if links:
+        payload["links"] = links
+    if notes:
+        payload["notes"] = notes
     if skipped:
         payload["skipped"] = skipped
         payload["note"] += (
@@ -1304,15 +1391,25 @@ def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
             "that picture again, and do not present it as a new one."
         )
     if not photos:
-        payload["hint"] = (
-            "Pictures for these names were already shown in the last 30 minutes. "
-            "Answer with text only — do not repeat the image and do not describe a "
-            "different one. If the user explicitly asks to see it again, call "
-            "`spot_photos` again with `repeat=true`."
-            if skipped and not missing
-            else "None of these places has a usable photo. Answer with text only; "
-            "do not describe pictures you cannot show."
-        )
+        if links:
+            payload["hint"] = (
+                "For every name in `links`, say you found a page about it but could not "
+                "tell which picture in that page is it, so no picture is attached. Then "
+                "give the link as `[title](url)` on its own line. Do not attach any image."
+            )
+        else:
+            payload["hint"] = (
+                "Pictures for these names were already shown in the last 30 minutes. "
+                "Answer with text only — do not repeat the image and do not describe a "
+                "different one. If the user explicitly asks to see it again, call "
+                "`spot_photos` again with `repeat=true`."
+                if skipped and not missing
+                else "Nothing was found for these names: no photo and no page to link. "
+                "Answer with text only and say you could not find a picture; do not "
+                "describe pictures you cannot show. Do NOT retry with a broader name "
+                "(asking for a lake, do not fall back to the whole campus) — that is "
+                "still substituting a different place."
+            )
     return json.dumps(payload, ensure_ascii=False)
 
 

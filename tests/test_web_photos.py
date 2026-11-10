@@ -349,3 +349,144 @@ def test_localize_rejects_private_hosts_even_with_allow_any(url):
     local, error = _images.localize(url, allow_any=True)
     assert local is None
     assert "not allowed" in error
+
+
+# ----------------------------------------------------------------------
+# 5) 图必须"确定是它"：名称硬校验 + 同帖多图就降级给链接
+# ----------------------------------------------------------------------
+# 2026-11-10：高德把「深圳技术大学人工智能学院」的机房照当成了「人工湖」；
+# 用户同时定了一条尺度：帖子里好几张图时**别挑**，把原帖链接给出来。
+
+
+@pytest.mark.parametrize(
+    ("title", "name", "expected"),
+    [
+        # 事故本身：公共前缀 8 个字，但"人工湖"不在"人工智能学院"里
+        ("深圳技术大学人工智能学院", "深圳技术大学人工湖", False),
+        ("深圳大学图书馆(南馆)", "深圳大学图书馆", True),
+        ("西湖风景名胜区", "西湖", True),
+        ("星光大道", "香港星光大道", True),
+        ("陆佑堂", "陆佑堂", True),
+        ("深圳大学图书馆", "深大图书馆", False),  # 简称对不上全称，宁可退化成没图
+        ("香港大学本部大楼", "香港大学(本部)", True),  # 先去标点才对得上
+    ],
+)
+def test_name_matches_is_strict_about_poi_names(title, name, expected):
+    assert _webimg.name_matches(title, name) is expected
+
+
+def test_parse_bing_images_keeps_page_and_dedups_by_src():
+    """同一篇帖子里的两张图要各自保留（否则数不出"这帖有几张"）。"""
+    html = """
+    <a class="iusc" m='{"murl":"https://cdn.example.com/a.jpg","purl":"https://post.example.com/p/1","t":"陆佑堂 内景"}'></a>
+    <a class="iusc" m='{"murl":"https://cdn.example.com/b.jpg","purl":"https://post.example.com/p/1","t":"陆佑堂 舞台"}'></a>
+    <a class="iusc" m='{"murl":"https://cdn.example.com/a.jpg","purl":"https://post.example.com/p/1","t":"重复"}'></a>
+    """
+    items = _webimg.parse_bing_images(html)
+    assert [item["src"] for item in items] == [
+        "https://cdn.example.com/a.jpg",
+        "https://cdn.example.com/b.jpg",
+    ]
+    assert {item["page"] for item in items} == {"https://post.example.com/p/1"}
+
+
+def test_same_post_with_two_images_degrades_to_link(monkeypatch, real_find_photos):
+    """同一帖两张候选 → 不发图，返回原帖链接，而且**一张都不下载**。"""
+    page = "https://post.example.com/p/1"
+    monkeypatch.setattr(
+        _webimg,
+        "_bing_images",
+        lambda query: [
+            _bing_item("https://cdn.example.com/a.jpg", "陆佑堂 内景照", page=page),
+            _bing_item("https://cdn.example.com/b.jpg", "陆佑堂 舞台照", page=page),
+        ],
+    )
+    calls: list = []
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda *args, **_k: (calls.append(args), ("/assets/spots/web.jpg", None))[1],
+    )
+
+    photos, note, link = _webimg.find_photos("陆佑堂", "香港", with_link=True)
+    assert photos == []
+    assert link["url"] == page
+    assert link["count"] == 2
+    assert "无法确定" in note
+    assert calls == []
+
+
+def test_single_image_post_still_sends_photo(monkeypatch, real_find_photos):
+    """只有一张候选就照常发 —— 别把"能确定"的情况也一起降级了。"""
+    monkeypatch.setattr(
+        _webimg,
+        "_bing_images",
+        lambda query: [_bing_item("https://cdn.example.com/only.jpg", "陆佑堂 内景照")],
+    )
+    monkeypatch.setattr(
+        _images, "localize", lambda *_a, **_k: ("/assets/spots/web.jpg", None)
+    )
+
+    photos, error, link = _webimg.find_photos("陆佑堂", "香港", with_link=True)
+    assert error == ""
+    assert link is None
+    assert photos[0]["origin"] == "https://cdn.example.com/only.jpg"
+
+
+def test_ambiguous_head_post_wins_over_a_later_single_post(monkeypatch, real_find_photos):
+    """头名是多图帖就降级，不许"换个帖子猜"——要的是确定，不是尽量给一张。"""
+    head = "https://post.example.com/multi"
+    monkeypatch.setattr(
+        _webimg,
+        "_bing_images",
+        lambda query: [
+            _bing_item("https://cdn.example.com/a.jpg", "陆佑堂 图集", page=head),
+            _bing_item("https://cdn.example.com/b.jpg", "陆佑堂 图集", page=head),
+            _bing_item("https://cdn.example.com/c.jpg", "陆佑堂", page="https://other.example.com/one"),
+        ],
+    )
+    monkeypatch.setattr(
+        _images, "localize", lambda *_a, **_k: ("/assets/spots/web.jpg", None)
+    )
+
+    photos, _note, link = _webimg.find_photos("陆佑堂", "香港", with_link=True)
+    assert photos == []
+    assert link["url"] == head
+
+
+def test_page_with_two_big_images_degrades_to_link(monkeypatch, real_find_photos):
+    """抓帖子兜底同理：页里两张合格大图 → 只给链接。"""
+    page = "https://travel.example.com/hku"
+    monkeypatch.setattr(_webimg, "_bing_images", lambda query: [])
+    monkeypatch.setattr(
+        _webimg,
+        "search",
+        lambda *_a, **_k: json.dumps(
+            {"results": [{"title": "陆佑堂游记", "url": page}]}
+        ),
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "page_images",
+        lambda url, **_k: (
+            [
+                {"src": "https://cdn.example.com/1.jpg", "w": 1600, "h": 900},
+                {"src": "https://cdn.example.com/2.jpg", "w": 1600, "h": 900},
+            ],
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        _images, "localize", lambda *_a, **_k: ("/assets/spots/web.jpg", None)
+    )
+
+    photos, _note, link = _webimg.find_photos("陆佑堂", "香港", with_link=True)
+    assert photos == []
+    assert link["url"] == page
+
+
+def test_find_photos_default_still_returns_two_tuple(monkeypatch, real_find_photos):
+    """老调用方（含测试夹具的桩）只解包两项 —— 默认签名不能变。"""
+    monkeypatch.setattr(_webimg, "_bing_images", lambda query: [])
+    monkeypatch.setattr(_webimg, "search", lambda *_a, **_k: json.dumps({"results": []}))
+    assert len(_webimg.find_photos("某个不存在的地方")) == 2

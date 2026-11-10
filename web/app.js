@@ -81,11 +81,12 @@
   })();
 
   /* ---------------- 对话气泡 ----------------
-     只认**一种** markdown：图片 `![说明](地址)`，而且地址必须是同源 /assets/
-     或 https。别的一律当纯文本（加粗、列表、链接都不解析）——理由很简单：
+     只认**两种** markdown：图片 `![说明](地址)` 与链接 `[文字](https://地址)`；
+     图片地址必须是同源 /assets/ 或 https，链接地址只允许 https。
+     别的一律当纯文本（加粗、列表、裸 URL 都不解析）——理由很简单：
      解析得越多，越容易把模型输出的 HTML 当代码执行。
 
-     顺序必须是「先整体转义、再替换图片」：
+     顺序必须是「先整体转义 → 再换图片 → 最后换链接」：
      反过来（直接 innerHTML = text）等于把模型的输出当 HTML 跑，一个 <script>
      就能执行。先转义再替换，危险字符在这之前就已经变成实体了。 */
   function escapeHtml(text) {
@@ -98,13 +99,31 @@
 
   /* 只认两种地址：本站 /assets/... 与 https://...（原型 http 不放行） */
   var IMG_RE = /!\[([^\]]*)\]\(((?:\/assets\/|https:\/\/)[^\s)]+)\)/g;
+  /* 普通链接 `[文字](https://…)`：只放行 https，http / javascript: / data: 一概不认。
+     只有"多图帖子降级"这一种场景会用到它 —— 图定不下来时，把原帖交给用户自己看。 */
+  var LINK_RE = /\[([^\]\n]{1,80})\]\((https:\/\/[^\s)]+)\)/g;
 
   function richHtml(text) {
-    return escapeHtml(text).replace(IMG_RE, function (_all, alt, src) {
-      return '<img src="' + src + '" alt="' + alt + '"' +
-        ' referrerpolicy="no-referrer" loading="lazy"' +
-        " onerror=\"this.style.display='none'\" />";
-    });
+    return escapeHtml(text)
+      /* 图片必须**先**替换：`![a](b)` 里也含 `[a](b)`，顺序反了链接会先把中括号吃掉，
+         图片语法就此失效。 */
+      .replace(IMG_RE, function (_all, alt, src) {
+        /* alt 里可能出现 `[x](https://…)`（模型把 markdown 写进了标题），那样替换出来
+           的 <a> 会落进 alt="…" 属性里，引号一撑就破出标签。方括号圆括号在这里本来
+           也没有意义，直接去掉最省事。 */
+        var cap = String(alt).replace(/[[\]()]/g, "");
+        return '<img src="' + src + '" alt="' + cap + '"' +
+          ' referrerpolicy="no-referrer" loading="lazy"' +
+          " onerror=\"this.style.display='none'\" />";
+      })
+      .replace(LINK_RE, function (_all, label, href) {
+        /* href 来自**已转义**的字符串：`"` 已经变成 `&quot;`，而 HTML 解析器只在遇到
+           字面量引号时才结束属性值，实体不会截断它 —— 所以放进 href="…" 出不来。
+           再挡一层实体与尖括号，属于纵深防御。 */
+        if (/&quot;|&#|<|>/.test(href)) return _all;
+        return '<a href="' + href + '" target="_blank"' +
+          ' rel="noopener noreferrer nofollow">' + label + "</a>";
+      });
   }
 
   function addMsg(who, text, cls) {

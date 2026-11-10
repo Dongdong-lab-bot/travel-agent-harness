@@ -47,7 +47,10 @@ from agent_harness.tools.fetch_js import page_images
 from agent_harness.tools.web_search import search
 
 __all__ = [
+    "decide_from_search",
     "find_photos",
+    "group_by_page",
+    "name_matches",
     "parse_bing_images",
     "pick_images",
     "pick_search_results",
@@ -191,6 +194,51 @@ def _relevant(text: str, name: str) -> bool:
     return _name_hits(text, name) >= min(4, len(name))
 
 
+#: 比对名字时要先去掉的标点。高德 POI 名里括号、中点是常态：
+#: 「深圳大学图书馆(南馆)」「维多利亚港(香港)」。不先去标点，尾串比对会误杀
+#: —— ``香港大学(本部)`` 的尾串会变成 ``本部）``，永远对不上任何 POI。
+_NAME_PUNCT = "()（）[]【】〔〕{}<>《》〈〉·.,，。、;；:：!！?？\"'‘’“”-_—–/\\| \t"
+
+#: 同一个帖子出现这么多张"合格候选图"，就认为没人能确定哪张才是那个地点。
+#: 2026-11-10 用户定的尺度：**≥2 即降级** —— 不发图，给原帖链接自己看。
+_MAX_IMAGES_PER_POST = 2
+
+
+def _norm_name(text: str) -> str:
+    """去掉标点与空白，只留下能用来比对的字。"""
+    return "".join(ch for ch in (text or "") if ch not in _NAME_PUNCT)
+
+
+def name_matches(text: str, name: str) -> bool:
+    """``text``（高德 POI 名）说的是不是用户要的那 ``name`` —— **硬校验**。
+
+    为什么 ``_relevant`` 不够（2026-11-10 真事故）：
+
+        用户问「深圳技术大学人工湖的图片」，高德 ``place/text`` 返回的点位是
+        「深圳技术大学人工智能学院」，它评论区的照片是**机房实验室**。
+        两者最长公共子串是「深圳技术大学人工」= 8 字，远超 4 字门槛，
+        旧判据全票通过 —— 于是图、配文、署名全错，用户在自己的高德里核实过
+        那张图跟"湖"毫无关系。
+
+    两条同时成立才算命中：
+
+    1. **尾部通名必须出现**。中文地名的区别信息几乎总在尾部（湖 / 塔 / 馆 /
+       楼 / 大道 / 公园 / 寺 / 港），「人工湖」不在「人工智能学院」里 → 一票否决；
+    2. **长名字还要求 4 字连续**。挡住"沾了城市/学校前缀就当年"的结果。
+
+    代价（已知、刻意接受）：简称与繁体/英文名会被拒 —— ``深大图书馆`` 对不上
+    ``深圳大学图书馆``，``West Lake`` 对不上 ``西湖``。宁可退化成"给链接 /
+    说没找到"，也不能再出一张错图。提示词里已要求模型写全称。
+    """
+    t, n = _norm_name(text), _norm_name(name)
+    if not t or not n:
+        return False
+    tail = n[-min(3, len(n)) :]
+    if tail not in t:
+        return False
+    return len(n) <= 3 or _name_hits(t, n) >= 4
+
+
 # --------------------------------------------------------------------------- #
 # 第一步：图片搜索（纯解析部分可离线测）
 # --------------------------------------------------------------------------- #
@@ -273,6 +321,60 @@ def pick_search_results(
 
     scored.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
     return [item for _city, _hits, _density, _order, item in scored[:limit]]
+
+
+def group_by_page(
+    items: list[dict[str, str]],
+) -> list[tuple[str, list[dict[str, str]]]]:
+    """把候选按"图片所在页面"归组，组序 = 组内最强那条在 ``items`` 里的名次。
+
+    ``items`` 必须是 ``pick_search_results`` 的输出（已按相关度排好），
+    所以第一组就是"最像这个地点的那个帖子"。
+
+    为什么要归组：一个帖子/图集里往往有七八张图，"湖"只是其中一张。
+    它们全都通过了标题相关性（标题确实提到了湖），但**没人能指出哪张是湖**
+    —— 这正是用户 2026-11-10 说的第二种情况。归组才数得出"这一帖有几张"。
+
+    ``page`` 缺失时用 ``src`` 当组键：不会把不同站点的图误并成一组。
+    """
+    groups: dict[str, list[dict[str, str]]] = {}
+    for item in items:
+        key = str(item.get("page") or item.get("src") or "")
+        groups.setdefault(key, []).append(item)
+    return list(groups.items())
+
+
+def decide_from_search(
+    items: list[dict[str, str]],
+    name: str = "",
+    city: str = "",
+    limit: int = _SEARCH_LIMIT,
+) -> tuple[dict[str, str] | None, dict[str, Any] | None, str]:
+    """``(可以发的单张图, 无法定夺的原帖, 说明)`` —— 最多一个非空。
+
+    - 头名帖子只有一张合格图 → 发它（``(item, None, "")``）；
+    - 头名帖子有 ≥2 张 → **不发图**，返回该帖 ``{url,title,count}`` 交上层给链接；
+    - 一条都不沾边 → ``(None, None, 原因)``。
+
+    **头名帖是多图时不往后找一个"单图帖"顶上**：那等于换一个帖子猜。
+    用户要的是"确定"，不是"尽量给一张"。
+    """
+    picked = pick_search_results(items, name, city, limit=limit)
+    if not picked:
+        return None, None, "图片搜索：结果与地点名不沾边"
+    page, group = group_by_page(picked)[0]
+    if len(group) >= _MAX_IMAGES_PER_POST:
+        head = group[0]
+        return (
+            None,
+            {
+                "url": str(head.get("page") or ""),
+                "title": str(head.get("title") or ""),
+                "count": len(group),
+            },
+            "图片搜索：同一篇帖子里有多张候选图，无法确定哪张是它",
+        )
+    return group[0], None, ""
 
 
 def _bing_images(query: str) -> list[dict[str, str]]:
@@ -392,13 +494,20 @@ def _photo_from_url(
     )
 
 
-def _from_search(base: str, name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
+def _from_search(
+    base: str, name: str, city: str = ""
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
     """图片搜索：先按"城市+地名"问，问不出来再退回"地名"单独问。
+
+    返回 ``(照片, 说明, 无法定夺的原帖)``，后两者最多一个非空。
 
     为什么要退这一步：带城市不是万能药。``香港陆佑堂`` 几乎没人这么写，
     加了前缀反而把 Bing 带偏（实测 0 条可用）；而 ``陆佑堂`` 单独问就能拿到
     百度百科的图集。反过来 ``星光大道`` 单独问会命中央视同名节目 —— 所以
     **带城市的查询永远排在前面**，退到地名只是补救，不是等价替换。
+
+    头名帖子是多图时**直接返回链接**，不再换查询试：换个查询只会换来另一个
+    图集，多花的几秒换不到"确定"。
     """
     queries: list[str] = []
     for query in (f"{base} 实景", f"{name} 实景"):
@@ -411,37 +520,53 @@ def _from_search(base: str, name: str, city: str = "") -> tuple[dict[str, Any] |
         if not items:
             last_error = "图片搜索：没有结果"
             continue
-        picked = pick_search_results(items, name, city, limit=3)
-        if not picked:
-            last_error = "图片搜索：结果与地点名不沾边"
+        item, ambiguous, note = decide_from_search(items, name, city)
+        if ambiguous:
+            return None, note, ambiguous
+        if not item:
+            last_error = note or "图片搜索：结果与地点名不沾边"
             continue
-        for item in picked:
-            photo, error = _photo_from_url(
-                item["src"], name, item.get("page", ""), item.get("thumb", "")
-            )
-            if photo:
-                return photo, ""
-            last_error = f"图片搜索：候选都下载失败（{error}）"
-    return None, last_error or "图片搜索：没有结果"
+        photo, error = _photo_from_url(
+            item["src"], name, item.get("page", ""), item.get("thumb", "")
+        )
+        if photo:
+            return photo, "", None
+        last_error = f"图片搜索：候选都下载失败（{error}）"
+    return None, last_error or "图片搜索：没有结果", None
 
 
-def _from_pages(base: str, name: str) -> tuple[dict[str, Any] | None, str]:
+def _from_pages(
+    base: str, name: str
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+    """抓帖子兜底；页里合格大图 ≥2 张时**不挑图**，只把链接交上去。
+
+    ``pick_images(limit=3)`` 会把"这一页到底有几张"抹平，所以这里传
+    ``len(images)`` —— 数出来的数量就是"能不能确定"的依据。
+    """
     pages = _candidate_pages(base, name)
     if not pages:
-        return None, "网页图片：没搜到可读的页面"
+        return None, "网页图片：没搜到可读的页面", None
     last_error = ""
     for page in pages:
         images, error = page_images(page)
         if error or not images:
             continue
-        for src in pick_images(images, limit=3):
-            photo, image_error = _photo_from_url(src, name, page)
-            if photo:
-                return photo, ""
-            last_error = image_error
+        picked = pick_images(images, limit=len(images))
+        if len(picked) >= _MAX_IMAGES_PER_POST:
+            return (
+                None,
+                f"网页图片：这一页有 {len(picked)} 张合格大图，无法确定哪张是它",
+                {"url": page, "title": "", "count": len(picked)},
+            )
+        if not picked:
+            continue
+        photo, image_error = _photo_from_url(picked[0], name, page)
+        if photo:
+            return photo, "", None
+        last_error = image_error
     if last_error:
-        return None, f"网页图片：候选都下载失败（{last_error}）"
-    return None, "网页图片：页面里没有可用的实拍大图"
+        return None, f"网页图片：候选都下载失败（{last_error}）", None
+    return None, "网页图片：页面里没有可用的实拍大图", None
 
 
 def find_photos(
@@ -449,26 +574,39 @@ def find_photos(
     city: str = "",
     *,
     want: int = 1,
-) -> tuple[list[dict[str, Any]], str]:
-    """给一个"内部/细节"场景找实拍图，返回 ``(照片列表, 说明)``。
+    with_link: bool = False,
+) -> tuple[list[dict[str, Any]], str] | tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
+    """给一个"内部/细节"场景找实拍图。
+
+    默认返回 ``(照片列表, 说明)``；``with_link=True`` 时多给一项
+    ``{url, title, count}`` —— 那是"找到了谈它的帖子，但帖里图太多、定不了
+    是哪张"时唯一能给的东西（2026-11-10 用户要的第二种情况）。
+
+    为什么用开关而不是新开一个 ``find_photos_ex``：``tests/conftest.py`` 的
+    autouse 夹具和多个用例都 monkeypatch 了 ``find_photos`` 这个名字，改名会让
+    离线护栏失效（测试会真的连外网）。开关方式下老桩照样生效 —— 它们只返回
+    二元组，调用方按长度兼容。
 
     照片形状与 ``_images`` 那条链一致：``url`` 是**同源路径**，
     ``source`` 标明来自哪个站点，``origin`` 只用于追溯。
-
-    先走图片搜索，再兜底抓帖子 —— 顺序见模块头（第 2 步的坑）。
     """
     name = (name or "").strip()
     if not name:
-        return [], "WebImageError: empty name"
+        empty = ("", "WebImageError: empty name")
+        return ([], *empty, None) if with_link else ([], *empty)
 
     base = f"{city}{name}" if city and city not in name else name
 
-    photo, search_error = _from_search(base, name, city)
+    photo, search_error, ambiguous = _from_search(base, name, city)
     if photo:
-        return [photo], ""
+        return ([photo], "", None) if with_link else ([photo], "")
+    if ambiguous:
+        # 图片搜索已经给出"帖里有好几张"的结论，就不必再开浏览器抓一遍
+        return ([], search_error, ambiguous) if with_link else ([], search_error)
 
-    photo, page_error = _from_pages(base, name)
+    photo, page_error, page_link = _from_pages(base, name)
     if photo:
-        return [photo], ""
+        return ([photo], "", None) if with_link else ([photo], "")
 
-    return [], f"{search_error}；{page_error}"
+    note = f"{search_error}；{page_error}"
+    return ([], note, page_link) if with_link else ([], note)
