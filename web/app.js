@@ -251,9 +251,28 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: text })
-    }).then(function (r) { return r.json(); }).then(function (d) {
+    }).then(function (r) {
+      if (!r.ok) throw new Error("服务返回 HTTP " + r.status);
+      return r.json();
+    }).then(function (d) {
       if (!d.ok) finishWith("[请求失败] " + (d.error || "未知错误"));
-    }).catch(function (e) { finishWith("[网络错误] " + e); });
+    }).catch(function (e) {
+      /* 这里的报错原本直接是 "TypeError: Failed to fetch"，用户看了无从下手。
+         它只有两种来源，分开说清楚：
+         1) 请求根本没发出去（断网 / 后台服务已经退出）—— 本地演示最常见就是
+            启动脚本那个黑窗口被关了，服务随之结束；
+         2) 服务在，但返回的不是正常 JSON（崩了 / 被代理拦截）。 */
+      console.error("[ask] 请求失败", e);
+      var offline = e && e.name === "TypeError";
+      finishWith(
+        offline
+          ? "[连接不上后台服务] 页面本身还开着，但处理问题的服务已经停了。" +
+            "请确认「启动网页演示.bat」那个黑窗口还在运行（关掉窗口服务就停），" +
+            "重新启动后再刷新本页重问一次。"
+          : "[这次没问出去] " + (e && e.message ? e.message : e) +
+            " 服务可能刚重启或出现异常，刷新页面后重试。"
+      );
+    });
   }
 
   send.addEventListener("click", ask);
