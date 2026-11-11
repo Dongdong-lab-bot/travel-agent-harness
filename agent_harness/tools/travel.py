@@ -1349,10 +1349,12 @@ def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
                 links.append(
                     {
                         "name": name,
-                        "title": str(link.get("title") or ""),
+                        # 标题为空时也得给点可读的东西：前端要把 `[标题](url)`
+                        # 渲染成链接文字，空标题会变成一个点不动的空白。
+                        "title": str(link.get("title") or f"{name}（相关网页）"),
                         "url": str(link["url"]),
                         "source": "网页",
-                        "reason": "multiple_images",
+                        "reason": str(link.get("reason") or "multiple_images"),
                         "candidates": link.get("count"),
                     }
                 )
@@ -1373,9 +1375,10 @@ def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
         "missing": missing,
         "note": (
             "Use each `markdown` string as-is, on its own line. "
-            "`links` are NOT pictures: a name in `links` has a page that mentions it "
-            "but holds several candidate pictures, so nothing was attached — give that "
-            "URL as a markdown link `[title](url)` on its own line instead. "
+            "`links` are NOT pictures: a name in `links` has a page about it, but that "
+            "page's pictures cannot be pinned to the exact spot (several candidates, or "
+            "one stitched collage), so nothing was attached — give that URL as a markdown "
+            "link `[title](url)` on its own line instead. "
             "Names listed in `missing` have no photo and no page — say plainly that no "
             "picture was found, and never substitute a URL of your own."
         ),

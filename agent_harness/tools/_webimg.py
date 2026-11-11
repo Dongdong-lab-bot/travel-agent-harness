@@ -51,6 +51,7 @@ __all__ = [
     "find_photos",
     "group_by_page",
     "name_matches",
+    "page_title",
     "parse_bing_images",
     "pick_images",
     "pick_search_results",
@@ -62,9 +63,10 @@ _BING_IMG_HOSTS = ("https://cn.bing.com", "https://www.bing.com")
 #: 一次拿多少条候选。Bing 一页给 35 条，取前 N 条足够 —— 再多只是多几次下载。
 _SEARCH_LIMIT = 12
 
-#: 最多翻一个页面。实测开一次浏览器的代价是 4~8 秒，而第二页的命中率很低 ——
-#: 用户宁可听到"没有图"，也不想盯着"正在找图"十几秒。
-MAX_PAGES = 1
+#: 最多翻两个页面：**官网优先**，第二篇留给游记兜底。
+#: 开一次浏览器的代价是 4~8 秒，两页是"宁可多等一下，也别把官网那篇漏掉"与
+#: "别让用户盯着'正在找图'十几秒"的折中 —— 只有前面几层全都没图时才会走到这儿。
+MAX_PAGES = 2
 
 #: 小图不入围。480x300 是"缩略图"与"正文配图"的分界线。
 MIN_WIDTH = 480
@@ -433,34 +435,267 @@ def pick_images(raw: list[dict[str, Any]], limit: int = 3) -> list[str]:
     return [src for _area, src in picked[:limit]]
 
 
+#: 机构类后缀。用来把「深圳技术大学人工湖」切成「深圳技术大学」+「人工湖」：
+#: 官网做站内搜索时，用"机构 对象"分开问比把整串塞进去准得多。
+_INSTITUTION_WORDS = (
+    "大学",
+    "学院",
+    "中学",
+    "小学",
+    "学校",
+    "医院",
+    "图书馆",
+    "博物馆",
+    "美术馆",
+    "体育馆",
+    "科技馆",
+    "公园",
+    "景区",
+    "车站",
+    "机场",
+)
+
+#: 机构官网的后缀。官网对"这个地方长什么样"最有发言权，而且几乎不发图库水印图；
+#: 唯一的问题是它们**很少出现在"游记/图片"这类查询里** —— 2026-11-11 用户拿
+#: 深圳技术大学新材料学院官网的文章页来问"为什么找不到"，就是这条缺口。
+_OFFICIAL_SUFFIXES = (".edu.cn", ".gov.cn", ".org.cn", ".ac.cn")
+
+#: 地名与建筑的"通名"几乎总落在最后一个字（湖 / 塔 / 馆 / 楼 / 堂 / 桥 / 港…）。
+#: 官网文章标题常常不写全称 —— 「2021年4月30日 湖畔」里没有"深圳技术大学人工湖"，
+#: 只按全名比对会把**最好的那篇**挡在外面；所以官方站点额外放行"标题含通名"。
+_HEAD_NOUNS = set("湖塔桥馆楼堂园寺港湾山岛门场站宫陵碑亭阁池泉溪河江滩堤道街巷")
+
+
+def _split_place(name: str) -> tuple[str, str]:
+    """把地名切成 ``(机构, 对象)``；切不开就返回 ``("", name)``。
+
+    ``深圳技术大学人工湖`` → ``("深圳技术大学", "人工湖")``
+    ``深圳大学图书馆``     → ``("深圳大学", "图书馆")`` —— 机构词取**最靠右且
+    不是结尾**的那个，否则"图书馆"会被当成机构、对象留空。
+    """
+    text = _norm_name(name)
+    cut = 0
+    for word in _INSTITUTION_WORDS:
+        idx = text.rfind(word)
+        end = idx + len(word)
+        if idx >= 0 and end < len(text) and end > cut:
+            cut = end
+    return (text[:cut], text[cut:]) if cut else ("", text)
+
+
+def _is_official(url: str) -> bool:
+    host = _host(url)
+    return any(host.endswith(suffix) for suffix in _OFFICIAL_SUFFIXES)
+
+
+def _root_domain(url: str) -> str:
+    """``nmne.sztu.edu.cn`` → ``sztu.edu.cn``；站内搜索要用机构根域。"""
+    host = _host(url)
+    for suffix in _OFFICIAL_SUFFIXES:
+        if host.endswith(suffix):
+            head = host[: -len(suffix)]
+            return f"{head.split('.')[-1]}{suffix}"
+    return host
+
+
+def _org_in(text: str, org: str) -> bool:
+    """``text`` 里出现的是不是**这个**机构（``深圳技术大学`` 不是 ``南宁师范大学``）。"""
+    if not org:
+        return True
+    return org in text or _name_hits(text, org) >= min(4, len(org))
+
+
+def _page_matches(text: str, name: str) -> bool:
+    """候选页（尤其是官网文章）与目标地点的关系够不够硬。
+
+    只按 ``_relevant``（4 字连续）判会把官网一堆同站文章放进来：``深圳技术大学
+    人工智能学院`` 事故之后这里再松一次，就会变成"标题带校名就算"。所以顺序是：
+
+    1. **对象词整串出现**（``人工湖`` / ``本部大楼``）—— 最强证据，直接放行；
+    2. **对象词的尾字（通名）出现**（``湖畔`` 里的"湖"）—— 官网文章标题的写法
+       就是「日期 + 湖畔」，不放宽这一档，最好的那篇反而进不来；
+    3. 两档都不成立就否掉 —— "投放一批锦鲤""英语角预告"这类同站文章不含通名，
+       正是被这一条挡住的。
+    """
+    if not text or not name:
+        return False
+    org, obj = _split_place(name)
+    if not obj:
+        return _relevant(text, name)
+    # 有机构就必须连机构一起对上：否则「南宁师范大学师园学院」那篇《人工湖》
+    # 会因为"对象词出现"被当成深技大的湖 —— 与高德那次事故是同一类错。
+    if org and org not in text and _name_hits(text, org) < min(4, len(org)):
+        return False
+    if obj in text:
+        return True
+    noun = obj[-1:]
+    return noun in _HEAD_NOUNS and noun in text
+
+
+def _search_items(query: str, max_results: int = 8) -> list[dict[str, Any]]:
+    """调一次网页搜索，失败当没结果（配图是附加功能，不冒泡）。"""
+    try:
+        payload = json.loads(search(query, max_results=max_results))
+    except Exception:  # noqa: BLE001
+        return []
+    results = payload.get("results") if isinstance(payload, dict) else None
+    return [item for item in (results or []) if isinstance(item, dict)]
+
+
+#: 官网里"讲这件事本身"的文章与"行政公文"混在一起。采购公示、招标、通知、讲座
+#: 预告同样会带校名和地名（「湖景餐厅完善工程设计服务-采购与招投标」），但配图
+#: 是设计图或表格 —— 这一类直接不进候选。
+_ADMIN_TITLE_HINTS = (
+    "采购",
+    "招标",
+    "中标",
+    "公示",
+    "通知",
+    "招聘",
+    "询价",
+    "会议",
+    "讲座",
+    "预告",
+    "简章",
+    "招生",
+)
+
+
+def _usable_page(url: str) -> bool:
+    if not url.startswith(("http://", "https://")):
+        return False
+    if _skipped_url(url):
+        return False
+    return not url.lower().endswith((".pdf", ".mp4", ".zip"))
+
+
+#: 候选页的标题。链接降级时要把 `[标题](url)` 交给模型，没有标题就只能写个
+#: 干巴巴的地址；而标题只在"搜索"那一步拿得到（后面 `page_images` 只给图）。
+#: 用一个有上限的小字典缓存，避免长跑进程里无限增长。
+_PAGE_TITLES: dict[str, str] = {}
+_MAX_PAGE_TITLES = 200
+
+
+def _remember_title(url: str, title: str) -> None:
+    """记下候选页标题，压成"给人看的一行"（去掉站点后缀）。"""
+    text = (title or "").strip()
+    if not url or not text:
+        return
+    short = text.split("_")[0].split(" - ")[0].split("|")[0].strip() or text
+    short = short.split("-")[0].strip() or short
+    _PAGE_TITLES[url] = short[:40]
+    while len(_PAGE_TITLES) > _MAX_PAGE_TITLES:
+        _PAGE_TITLES.pop(next(iter(_PAGE_TITLES)))
+
+
+def page_title(url: str) -> str:
+    return _PAGE_TITLES.get(url, "")
+
+
+def _collect_pages(items: list[dict[str, Any]], name: str, *, official_only: bool) -> list[str]:
+    pages: list[str] = []
+    for item in items:
+        url = str(item.get("url") or "")
+        title = str(item.get("title") or "")
+        if not _usable_page(url):
+            continue
+        if official_only and not _is_official(url):
+            continue
+        if any(hint in title for hint in _ADMIN_TITLE_HINTS):
+            continue
+        if not _page_matches(f"{title} {url}", name):
+            continue
+        _remember_title(url, title)
+        if url not in pages:
+            pages.append(url)
+    return pages
+
+
+def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
+    """去**机构官网**找。分三层，前一层空才走下一层：
+
+    1. ``机构 对象 官网`` —— 直接问，命中率不高但最准；
+    2. ``机构 官网`` —— 只为拿到根域（``sztu.edu.cn``），从结果里的官网域名推；
+    3. ``site:<根域> <对象>`` / ``site:<根域> <通名>`` —— 官网文章标题常写成
+       「日期 + 湖畔」，用"人工湖"问不到、用"湖"才问得到（2026-11-11 实测）。
+
+    为什么值得多花这两三次搜索：高校、医院、机关这类地点，**官网才是最早、
+    最全的图片来源**，而它们几乎从不出现在"游记/图片"这类查询里。
+    """
+    org, obj = _split_place(name)
+    keyword = obj or name
+    noun = keyword[-1:] if keyword else ""
+
+    pages: list[str] = []
+    roots: list[str] = []
+    queries: list[str] = []
+    if org and obj:
+        queries.append(f"{org} {obj} 官网")
+    queries.append(f"{name} 官网")
+
+    for query in queries:
+        items = _search_items(query)
+        # **先收域名、再判内容**：结果里那些"标题不沾边"的官方页（后勤发锦鲤、
+        # 英语角预告）本身不能当候选，但它们把机构根域（``sztu.edu.cn``）暴露了
+        # 出来 —— 后面的站内搜索就靠这个域名。丢了它，官网那一层等于没走。
+        for item in items:
+            url = str(item.get("url") or "")
+            title = str(item.get("title") or "")
+            if not _is_official(url):
+                continue
+            # 域名也必须属于**这个**机构：问"深圳技术大学人工湖"时，第一条官方
+            # 结果常是「南宁师范大学师园学院·人工湖」，它的域名 gxsy.edu.cn 一旦
+            # 被当成根域，后面的站内搜索就全跑到别人学校去了（实测踩过）。
+            if org and not _org_in(title, org):
+                continue
+            root = _root_domain(url)
+            if root and root not in roots:
+                roots.append(root)
+        for url in _collect_pages(items, name, official_only=True):
+            if url not in pages:
+                pages.append(url)
+        if len(pages) >= limit:
+            return pages[:limit]
+    if not roots and org:
+        # 上面两条查询都没遇到官方域名时，才单独问一次"机构 官网"来发现根域。
+        for item in _search_items(f"{org} 官网"):
+            url = str(item.get("url") or "")
+            if not _is_official(url):
+                continue
+            root = _root_domain(url)
+            if root and root not in roots:
+                roots.append(root)
+    for root in roots[:1]:
+        # "对象 + 校园"：加这个词是为了压掉同站里**同名但不同地**的文章
+        # （``site:sztu.edu.cn 湖`` 会把「松山湖·网球赛」排上来 —— 那是东莞的湖）。
+        # 实测 ``site:sztu.edu.cn 人工湖 校园`` 的第一条正是「鱼跃润湖」。
+        probes = [f"site:{root} {keyword} 校园"]
+        if noun and noun != keyword:
+            probes.append(f"site:{root} {noun} 校园")
+        for query in probes:
+            for url in _collect_pages(_search_items(query), name, official_only=True):
+                if url not in pages:
+                    pages.append(url)
+            if len(pages) >= limit:
+                break
+    return pages[:limit]
+
+
 def _candidate_pages(query: str, name: str = "", limit: int = MAX_PAGES) -> list[str]:
     """搜索候选页，挑出值得开浏览器看的几个。
 
-    给了 ``name`` 就要求**标题沾边**才进候选：抓页面这一步最怕"打开一篇完全
-    不相干的稿子"，而标题是唯一在开浏览器之前就能看到的信号。
+    **官网排在前面**：官方站点讲的是这个地方本身，不是"顺手拍到的旅游照"；
+    游记类站点留给官网没结果时兜底。给了 ``name`` 就要求标题沾边才进候选 ——
+    抓页面这一步最怕"打开一篇完全不相干的稿子"，而标题是开浏览器之前唯一的信号。
     """
-    try:
-        payload = json.loads(search(f"{query} 游记 图片", max_results=8))
-    except Exception:  # noqa: BLE001 —— 搜索挂了就当没找到
-        return []
-    pages: list[str] = []
-    for item in (payload.get("results") or []) if isinstance(payload, dict) else []:
-        if not isinstance(item, dict):
-            continue
-        url = str(item.get("url") or "")
-        if not url.startswith(("http://", "https://")):
-            continue
-        if _skipped_url(url):
-            continue
-        if url.lower().endswith((".pdf", ".mp4", ".zip")):
-            continue
-        if not _relevant(f"{item.get('title') or ''} {url}", name):
-            continue
+    pages: list[str] = _official_pages(query, name, limit=limit)
+
+    for url in _collect_pages(_search_items(f"{query} 游记 图片"), name, official_only=False):
         if url not in pages:
             pages.append(url)
         if len(pages) >= limit:
             break
-    return pages
+    return pages[:limit]
 
 
 # --------------------------------------------------------------------------- #
@@ -547,6 +782,7 @@ def _from_pages(
     if not pages:
         return None, "网页图片：没搜到可读的页面", None
     last_error = ""
+    official_link: dict[str, Any] | None = None
     for page in pages:
         images, error = page_images(page)
         if error or not images:
@@ -556,14 +792,30 @@ def _from_pages(
             return (
                 None,
                 f"网页图片：这一页有 {len(picked)} 张合格大图，无法确定哪张是它",
-                {"url": page, "title": "", "count": len(picked)},
+                {"url": page, "title": page_title(page), "count": len(picked)},
             )
         if not picked:
+            # 官方文章里常见"多张照片拼成一条长图"（实测 1170×2532 的拼图），
+            # 尺寸判据把它排除在外 —— 这恰恰是**不能当某一张用**的图。
+            # 但页面本身值得给：机构官网讲这个地方，比"没找到"有用得多。
+            if official_link is None and _is_official(page):
+                official_link = {
+                    "url": page,
+                    "title": page_title(page),
+                    "count": 0,
+                    "reason": "official_page",
+                }
             continue
         photo, image_error = _photo_from_url(picked[0], name, page)
         if photo:
             return photo, "", None
         last_error = image_error
+    if official_link:
+        return (
+            None,
+            "网页图片：官网有这一页，但配图是一张拼图/无法对应到单个场景",
+            official_link,
+        )
     if last_error:
         return None, f"网页图片：候选都下载失败（{last_error}）", None
     return None, "网页图片：页面里没有可用的实拍大图", None

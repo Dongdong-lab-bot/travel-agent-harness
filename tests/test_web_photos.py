@@ -490,3 +490,257 @@ def test_find_photos_default_still_returns_two_tuple(monkeypatch, real_find_phot
     monkeypatch.setattr(_webimg, "_bing_images", lambda query: [])
     monkeypatch.setattr(_webimg, "search", lambda *_a, **_k: json.dumps({"results": []}))
     assert len(_webimg.find_photos("某个不存在的地方")) == 2
+
+
+# ----------------------------------------------------------------------
+# 6) 机构官网那一轮：官网才是最早、最全的图源
+# ----------------------------------------------------------------------
+# 2026-11-11 用户拿深圳技术大学新材料学院官网的《2021年4月30日 湖畔》来问
+# "是无法到达这个网页吗"。结论：**页面能抓，是我们从没去问过官网** ——
+# 候选页只搜过"游记 图片"，而官网文章几乎不出现在这类查询里。
+
+
+@pytest.mark.parametrize(
+    ("name", "org", "obj"),
+    [
+        ("深圳技术大学人工湖", "深圳技术大学", "人工湖"),
+        ("深圳大学图书馆", "深圳大学", "图书馆"),  # 机构词取"最右且非结尾"
+        ("西湖", "", "西湖"),
+        ("香港大学本部大楼", "香港大学", "本部大楼"),
+    ],
+)
+def test_split_place_separates_institution_from_the_thing(name, org, obj):
+    assert _webimg._split_place(name) == (org, obj)
+
+
+def test_page_from_another_school_is_rejected():
+    """「南宁师范大学师园学院·人工湖」不是深圳技术大学的人工湖。
+
+    实测踩过：只判"对象词出现"，这条会当成目标页，然后把别人学校的湖发出去 ——
+    与高德把「人工智能学院」当「人工湖」是同一类错。
+    """
+    assert not _webimg._page_matches("人工湖-南宁师范大学师园学院", "深圳技术大学人工湖")
+    assert _webimg._page_matches("2021年4月30日 湖畔-深圳技术大学-新材料与新能源", "深圳技术大学人工湖")
+
+
+def test_official_round_learns_the_domain_from_an_irrelevant_page(monkeypatch):
+    """官网那条"锦鲤"文章本身不能用，但它把 ``sztu.edu.cn`` 暴露了出来。
+
+    丢了这一步，站内搜索就没有域名可用，官网那一层等于白走。
+    """
+    target = "https://nmne.sztu.edu.cn/info/1261/3542.htm"
+
+    def fake_search(query, max_results=8):
+        if query.startswith("site:sztu.edu.cn"):
+            return json.dumps(
+                {
+                    "results": [
+                        {
+                            "title": "2024年1月1日鱼跃润湖-深圳技术大学-新材料与新能源",
+                            "url": target,
+                        }
+                    ]
+                }
+            )
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "title": "后勤保障部投放一批锦鲤-深圳技术大学后勤保障部",
+                        "url": "https://hq.sztu.edu.cn/info/1038/2225.htm",
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(_webimg, "search", fake_search)
+    pages = _webimg._candidate_pages("深圳技术大学人工湖", "深圳技术大学人工湖")
+    assert pages == [target]
+
+
+def test_official_page_with_a_collage_degrades_to_link(monkeypatch, real_find_photos):
+    """官网正文图是"多张照片拼成的长条"时，不给图，给这一页的链接。
+
+    实测那页的正文图是 1170×2532 的拼图：既不是单张实拍，也没法指出哪一块是湖。
+    按用户 2026-11-10 的约束，这种"分不清"就该给链接，而不是挑一张。
+    """
+    page = "https://nmne.sztu.edu.cn/info/1261/3542.htm"
+    monkeypatch.setattr(_webimg, "_bing_images", lambda query: [])
+    monkeypatch.setattr(
+        _webimg,
+        "search",
+        lambda *_a, **_k: json.dumps(
+            {
+                "results": [
+                    {
+                        "title": "2024年1月1日鱼跃润湖-深圳技术大学-新材料与新能源",
+                        "url": page,
+                    }
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "page_images",
+        lambda url, **_k: (
+            [{"src": "https://nmne.sztu.edu.cn/__local/x.jpg", "w": 1170, "h": 2532}],
+            "",
+        ),
+    )
+    calls: list = []
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda *args, **_k: (calls.append(args), ("/assets/spots/x.jpg", None))[1],
+    )
+
+    photos, note, link = _webimg.find_photos("深圳技术大学人工湖", "深圳", with_link=True)
+    assert photos == []
+    assert link["url"] == page
+    assert link["reason"] == "official_page"
+    assert link["title"] == "2024年1月1日鱼跃润湖"
+    assert "拼图" in note
+    assert calls == []
+
+
+def test_administrative_pages_are_not_candidates():
+    """采购公示、招标、通知也会带校名和地名，但配图是设计图/表格。"""
+    pages = _webimg._collect_pages(
+        [
+            {
+                "title": "湖景餐厅完善工程设计服务-SZTUDY2021020 -深圳技术大学采购与招投标",
+                "url": "https://bidding.sztu.edu.cn/info/1.htm",
+            }
+        ],
+        "深圳技术大学人工湖",
+        official_only=True,
+    )
+    assert pages == []
+
+
+# ----------------------------------------------------------------------
+# 6) 机构官网那一轮：官网才是最早、最全的图源
+# ----------------------------------------------------------------------
+# 2026-11-11 用户拿深圳技术大学新材料学院官网的《2021年4月30日 湖畔》来问
+# "是无法到达这个网页吗"。结论：**页面能抓，是我们从没去问过官网** ——
+# 候选页只搜过"游记 图片"，而官网文章几乎不出现在这类查询里。
+
+
+@pytest.mark.parametrize(
+    ("name", "org", "obj"),
+    [
+        ("深圳技术大学人工湖", "深圳技术大学", "人工湖"),
+        ("深圳大学图书馆", "深圳大学", "图书馆"),  # 机构词取"最右且非结尾"
+        ("西湖", "", "西湖"),
+        ("香港大学本部大楼", "香港大学", "本部大楼"),
+    ],
+)
+def test_split_place_separates_institution_from_the_thing(name, org, obj):
+    assert _webimg._split_place(name) == (org, obj)
+
+
+def test_page_from_another_school_is_rejected():
+    """「南宁师范大学师园学院·人工湖」不是深圳技术大学的人工湖。
+
+    实测踩过：只判"对象词出现"，这条会当成目标页，然后把别人学校的湖发出去 ——
+    与高德把「人工智能学院」当「人工湖」是同一类错。
+    """
+    assert not _webimg._page_matches("人工湖-南宁师范大学师园学院", "深圳技术大学人工湖")
+    assert _webimg._page_matches("2021年4月30日 湖畔-深圳技术大学-新材料与新能源", "深圳技术大学人工湖")
+
+
+def test_official_round_learns_the_domain_from_an_irrelevant_page(monkeypatch):
+    """官网那条"锦鲤"文章本身不能用，但它把 ``sztu.edu.cn`` 暴露了出来。
+
+    丢了这一步，站内搜索就没有域名可用，官网那一层等于白走。
+    """
+    target = "https://nmne.sztu.edu.cn/info/1261/3542.htm"
+
+    def fake_search(query, max_results=8):
+        if query.startswith("site:sztu.edu.cn"):
+            return json.dumps(
+                {
+                    "results": [
+                        {
+                            "title": "2024年1月1日鱼跃润湖-深圳技术大学-新材料与新能源",
+                            "url": target,
+                        }
+                    ]
+                }
+            )
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "title": "后勤保障部投放一批锦鲤-深圳技术大学后勤保障部",
+                        "url": "https://hq.sztu.edu.cn/info/1038/2225.htm",
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(_webimg, "search", fake_search)
+    pages = _webimg._candidate_pages("深圳技术大学人工湖", "深圳技术大学人工湖")
+    assert pages == [target]
+
+
+def test_official_page_with_a_collage_degrades_to_link(monkeypatch, real_find_photos):
+    """官网正文图是"多张照片拼成的长条"时，不给图，给这一页的链接。
+
+    实测那页的正文图是 1170×2532 的拼图：既不是单张实拍，也没法指出哪一块是湖。
+    按用户 2026-11-10 的约束，这种"分不清"就该给链接，而不是挑一张。
+    """
+    page = "https://nmne.sztu.edu.cn/info/1261/3542.htm"
+    monkeypatch.setattr(_webimg, "_bing_images", lambda query: [])
+    monkeypatch.setattr(
+        _webimg,
+        "search",
+        lambda *_a, **_k: json.dumps(
+            {
+                "results": [
+                    {
+                        "title": "2024年1月1日鱼跃润湖-深圳技术大学-新材料与新能源",
+                        "url": page,
+                    }
+                ]
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "page_images",
+        lambda url, **_k: (
+            [{"src": "https://nmne.sztu.edu.cn/__local/x.jpg", "w": 1170, "h": 2532}],
+            "",
+        ),
+    )
+    calls: list = []
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda *args, **_k: (calls.append(args), ("/assets/spots/x.jpg", None))[1],
+    )
+
+    photos, note, link = _webimg.find_photos("深圳技术大学人工湖", "深圳", with_link=True)
+    assert photos == []
+    assert link["url"] == page
+    assert link["reason"] == "official_page"
+    assert link["title"] == "2024年1月1日鱼跃润湖"
+    assert "拼图" in note
+    assert calls == []
+
+
+def test_administrative_pages_are_not_candidates():
+    """采购公示、招标、通知也会带校名和地名，但配图是设计图/表格。"""
+    pages = _webimg._collect_pages(
+        [
+            {
+                "title": "湖景餐厅完善工程设计服务-SZTUDY2021020 -深圳技术大学采购与招投标",
+                "url": "https://bidding.sztu.edu.cn/info/1.htm",
+            }
+        ],
+        "深圳技术大学人工湖",
+        official_only=True,
+    )
+    assert pages == []
