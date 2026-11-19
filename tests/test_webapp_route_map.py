@@ -269,3 +269,74 @@ def test_sheet_has_three_snaps():
 
 def test_script_order_loads_route_map_before_tabs():
     assert HTML.index("/route_map.js") < HTML.index("/tabs.js")
+
+
+# ---------------------------------------------------------------- 折线请求节流
+# 这两条对应一组"看起来像地图做得糙、其实是被限流降级"的问题。放在一起，
+# 因为它们是恶性循环：限速缺失造成直线，状态条覆盖又把这个证据藏起来。
+
+
+def test_path_requests_are_throttled():
+    """串行 ≠ 限速：段与段之间必须有间隔。
+
+    百度路线规划限 3 QPS。上一段 200ms 就返回时，一秒照样能打五六发，
+    第四发被拒，那一段就**永久**停在直线示意上 —— 失败不进缓存，
+    而同一批数据不会再走一遍 `upgradePaths`。
+    """
+    gap = int(re.search(r"PATH_GAP_MS = (\d+)", RM).group(1))
+    assert gap >= 300, f"间隔 {gap}ms 压不住 3 QPS"
+    assert "setTimeout(function () { step(k + 1); }, PATH_GAP_MS)" in RM
+
+
+def test_rate_limited_is_retried_once():
+    """限流/断网重试有用；没 Key、没路可走重试只是白烧配额。"""
+    assert re.search(r"PATH_RETRYABLE = \{[^}]*rate_limited", RM)
+    assert "fetchPathWithRetry" in RM
+    assert "PATH_RETRY_DELAY" in RM, "立刻重试等于在同一个时间窗里再撞一次"
+
+
+def test_failure_reasons_cover_rate_limit():
+    """只报"真实路线没取到"等于没说：限流和没配 Key 的处理方式完全不同。"""
+    block = RM.split("function reasonText", 1)[1][:900]
+    for reason in ("rate_limited", "config_error", "quota_exhausted"):
+        assert reason in block, f"缺 {reason} 的说明"
+
+
+def test_failures_are_reported_once_per_batch():
+    """每段喊一句会把状态条刷成瀑布，用户也看不出影响范围。"""
+    block = RM.split("function reportPathFailures", 1)[1][:700]
+    assert "items.length" in block and "段路只能画直线" in block
+
+
+# ---------------------------------------------------------------- 状态条多消息
+
+
+def test_status_shows_most_severe_not_latest():
+    """状态条按级别取，不是「最后到的那条」。
+
+    否则"某段只能画直线"会被几十毫秒后的"已显示深圳"冲掉，
+    用户看不到真原因，排查也会被带偏。
+    """
+    assert "LEVEL_RANK" in RM
+    block = RM.split("function pickStatus", 1)[1][:700]
+    assert "LEVEL_RANK" in block
+    assert "more:" in block and "all:" in block, "剩下的提示要能被展开看到"
+
+
+def test_status_can_retract_one_kind():
+    """定位成功只撤定位提示，不能顺手清空 —— 那会抹掉同时发生的折线失败。"""
+    assert "function retract" in RM
+    assert 'retract("locate")' in RM
+    assert 'emit("", "")' not in RM, "空文本通道已废弃，改成按 key 撤销"
+
+
+def test_status_list_is_rendered_not_overwritten():
+    block = TABS.split("function routeStatus", 1)[1][:1800]
+    assert "route-status-list" in block
+    assert "st.all" in block
+    assert "el.textContent = text;" not in block, "又退回单槽覆盖了"
+
+
+def test_status_list_has_style():
+    assert ".route-status-list" in CSS
+    assert ".route-status-more" in CSS

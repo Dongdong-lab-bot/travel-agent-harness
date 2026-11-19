@@ -454,6 +454,11 @@
     if (window.RouteMap) window.RouteMap.focusSegment(i);
   }
 
+  /** 状态条：主槽显示**级别最高**的那一条，其余收进 `+N`，点开看全部。
+   *
+   *  之前是 `el.textContent = text` 直接覆盖，只有一个槽 —— 一次加载里
+   *  "某段路只能画直线"会被几十毫秒后回来的"未拿到精确定位，已显示深圳"
+   *  冲掉，用户永远看不到真正的原因，排查也会被带偏。 */
   function routeStatus(st) {
     if (!st) return;
     // 地图上点线 -> 高亮对应卡片
@@ -461,10 +466,47 @@
 
     var el = $("#route-status");
     if (!el) return;
+
     var text = st.text || "";
     el.hidden = !text;
-    el.textContent = text;
     el.className = "route-status" + (st.level ? " " + st.level : "");
+    el.innerHTML = "";
+    if (!text) return;
+
+    var row = document.createElement("div");
+    row.className = "route-status-row";
+
+    var span = document.createElement("span");
+    span.className = "route-status-text";
+    span.textContent = text;
+    row.appendChild(span);
+
+    var list = document.createElement("ul");
+    list.className = "route-status-list";
+    list.hidden = true;
+
+    if (st.more > 0) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "route-status-more";
+      btn.textContent = "+" + st.more;
+      btn.title = "查看本轮全部 " + (st.all ? st.all.length : st.more + 1) + " 条提示";
+      btn.setAttribute("aria-expanded", "false");
+      btn.addEventListener("click", function () {
+        list.hidden = !list.hidden;
+        btn.setAttribute("aria-expanded", list.hidden ? "false" : "true");
+      });
+      row.appendChild(btn);
+    }
+    el.appendChild(row);
+
+    (st.all || []).forEach(function (m) {
+      var item = document.createElement("li");
+      item.className = m.level || "";
+      item.textContent = m.text;
+      list.appendChild(item);
+    });
+    el.appendChild(list);
   }
 
   /**

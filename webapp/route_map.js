@@ -28,6 +28,17 @@
      超出的段保持虚线示意 —— "少画几段"比"把当天配额磨光"划算。 */
   var MAX_PATH_FETCH = 12;
 
+  /* 段与段之间至少隔这么久。百度路线规划限 3 QPS —— **串行不等于限速**：
+   * 上一段 200ms 就返回时，一秒照样能塞五六发，第四发被拒，那一段就永久
+   * 停在直线示意上（失败不进缓存，而同一批数据不会再走一遍）。350ms ≈ 2.8 QPS。 */
+  var PATH_GAP_MS = 350;
+
+  /* 只有这两类失败**重试有用**：限流等一会儿就好，网络抖一下会自己恢复。
+   * 其余（没 Key、没这条路、不支持）重试只是白烧配额。 */
+  var PATH_RETRYABLE = { rate_limited: 1, network_error: 1 };
+  var PATH_RETRY = 1;
+  var PATH_RETRY_DELAY = 900;      // 百度按秒计窗口，立刻重试等于再撞一次
+
   var MODE = {
     driving: { color: "#1f7aec", weight: 5 },
     walking: { color: "#12a065", weight: 4 },
@@ -50,7 +61,8 @@
     stops: [],
     active: -1,
     seq: 0,
-    pending: null
+    pending: null,
+    msgs: []          // 本轮加载的提示流水，见 pickStatus()
   };
   var me = { bd: null, el: null, circle: null, accuracy: 0, tried: false, precise: false };
 
@@ -83,8 +95,60 @@
     return Number(v).toFixed(5);
   }
 
-  function emit(level, text) {
-    if (typeof statusCb === "function") statusCb({ level: level || "", text: text || "" });
+  var LEVEL_RANK = { error: 3, warn: 2, info: 1, "": 0 };
+
+  function emit(level, text, key) {
+    var lv = level || "";
+    var msg = String(text || "");
+    if (!msg) return;
+
+    // `pick` 是"高亮第几张卡片"的内部信号，不进状态栏流水
+    if (lv === "pick") {
+      if (typeof statusCb === "function") statusCb({ level: lv, text: msg });
+      return;
+    }
+
+    var last = st.msgs[st.msgs.length - 1];
+    if (last && last.level === lv && last.text === msg) return;   // 重画时别重复刷
+
+    st.msgs.push({ level: lv, text: msg, key: key || "" });
+    if (st.msgs.length > 6) st.msgs.shift();
+
+    if (typeof statusCb === "function") statusCb(pickStatus());
+  }
+
+  /** 撤掉某一类提示（按 `key`）。
+   *
+   *  定位成功时只该撤"定位不可用"，**不能顺手清空** —— 那会把同时发生的
+   *  "折线没取到"一起抹掉，而那才是真正需要修的。 */
+  function retract(key) {
+    if (!key) return;
+    var before = st.msgs.length;
+    st.msgs = st.msgs.filter(function (m) { return m.key !== key; });
+    if (st.msgs.length !== before && typeof statusCb === "function") statusCb(pickStatus());
+  }
+
+  /** 状态条该显示哪一条。
+   *
+   *  **不是"最后到的那条"** —— 一次加载里"折线没取到"会被几十毫秒之后回来的
+   *  "未拿到精确定位，已显示深圳"冲掉，用户永远看不到真正的原因，排查也会被
+   *  带偏（真事：绿色步行段退成直线，被读成"定位降级而已"）。
+   *
+   *  规则：error > warn > info，同级取最新；其余条目留在 `all` 里供展开。 */
+  function pickStatus() {
+    var best = null;
+    for (var i = st.msgs.length - 1; i >= 0; i--) {
+      var m = st.msgs[i];
+      if (!best || (LEVEL_RANK[m.level] || 0) > (LEVEL_RANK[best.level] || 0)) best = m;
+    }
+    if (!best) return { level: "", text: "" };
+
+    return {
+      level: best.level,
+      text: best.text,
+      more: st.msgs.length - 1,
+      all: st.msgs.slice()
+    };
   }
 
   function container() {
@@ -490,7 +554,7 @@
         me.precise = false;
         placeMe();
         if (!st.segs.length) { try { map.centerAndZoom(me.bd, 12); } catch (e) { /* ignore */ } }
-        emit("info", "未拿到精确定位，已按「所在城市」显示");
+        emit("info", "未拿到精确定位，已按「所在城市」显示", "locate");
         return me.bd;
       }
 
@@ -501,7 +565,7 @@
         me.precise = false;
         placeMe();
         if (!st.segs.length) { try { map.centerAndZoom(me.bd, 11); } catch (e) { /* ignore */ } }
-        emit("info", "未拿到精确定位，已显示「" + cityName + "」");
+        emit("info", "未拿到精确定位，已显示「" + cityName + "」", "locate");
         return me.bd;
       });
     });
@@ -540,7 +604,7 @@
           me.precise = true;
           placeMe();
           if (!st.segs.length) { try { map.centerAndZoom(me.bd, 15); } catch (e) { /* ignore */ } }
-          emit("", "");
+          retract("locate");
           resolve(me.bd);
         },
         function () {
@@ -732,6 +796,9 @@
   /* 真实折线                                                            */
   /* ------------------------------------------------------------------ */
 
+  /** 取一段折线。返回 `{points, reason}`。
+   *  失败也把 `reason` 带出来 —— 外层既要知道"重试有没有用"，也要能把真实
+   *  原因报给用户；只返回 `null` 的话这两件事都做不到。 */
   function fetchPath(seg) {
     var url =
       "/api/route_path?mode=" + encodeURIComponent(seg.mode) +
@@ -739,24 +806,64 @@
       "&to=" + encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng));
 
     return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
-      .then(function (res) { return res.ok ? res.json() : null; })
-      .then(function (data) {
-        if (!data || !data.ok || !Array.isArray(data.points) || data.points.length < 2) {
-          if (data && data.reason) emit("info", reasonText(data.reason, data.error));
-          return null;
-        }
-        return data.points;
+      .then(function (res) {
+        if (!res.ok) return { points: null, reason: "http_" + res.status };
+        return res.json();
       })
-      .catch(function () { return null; });
+      .then(function (data) {
+        if (!data) return { points: null, reason: "unexpected_response" };
+        if (data.ok && Array.isArray(data.points) && data.points.length >= 2) {
+          return { points: data.points, reason: "" };
+        }
+        return {
+          points: null,
+          reason: data.reason || "unexpected_response",
+          error: data.error
+        };
+      })
+      .catch(function () { return { points: null, reason: "network_error" }; });
+  }
+
+  /** 取一段折线，限流/断网时补一次。
+   *  退避 900ms 是因为百度按秒计窗口 —— 立刻重试等于在同一个窗口里再撞一次。 */
+  function fetchPathWithRetry(seg, left) {
+    return fetchPath(seg).then(function (out) {
+      if (out.points || !left || !PATH_RETRYABLE[out.reason]) return out;
+      return new Promise(function (resolve) {
+        setTimeout(function () {
+          resolve(fetchPathWithRetry(seg, left - 1));
+        }, PATH_RETRY_DELAY);
+      });
+    });
   }
 
   function reasonText(reason, message) {
     if (reason === "no_key") return "折线源未配置，地图显示的是示意连线";
-    if (reason === "no_geometry") return "有一段没有可通行道路，已用直线示意";
+    if (reason === "rate_limited") return "请求太密被地图服务限流，稍等会自动恢复";
     if (reason === "quota_exhausted") return "地图配额用尽，今天只能显示示意连线";
+    if (reason === "config_error") return "地图 AK 配置有问题（服务未开通或白名单不符）";
+    if (reason === "rejected") return "地图服务拒绝了这两个坐标";
     if (reason === "unsupported") return message || "这种出行方式没有折线，已用直线示意";
     if (reason === "network_error") return "路线服务暂时连不上，已用直线示意";
+    if (reason === "no_geometry") return "有一段没有可通行道路，已用直线示意";
     return message || "真实路线没取到，已用直线示意";
+  }
+
+  /** 一批段全取完再汇总报**一次** —— 每段喊一句会把状态条刷成瀑布，
+   *  而且用户真正需要知道的是"哪一类原因、影响几段"。 */
+  function reportPathFailures(items) {
+    var count = {};
+    items.forEach(function (it) {
+      count[it.reason] = (count[it.reason] || 0) + 1;
+    });
+
+    var reasons = Object.keys(count);
+    var detail =
+      reasons.length === 1
+        ? reasonText(reasons[0], items[0].error)
+        : reasons.map(function (r) { return reasonText(r); }).join(" / ");
+
+    emit("warn", items.length + " 段路只能画直线：" + detail);
   }
 
   function upgradePaths(seq) {
@@ -769,16 +876,33 @@
     todo = todo.slice(0, MAX_PATH_FETCH);
     if (!todo.length) return;
 
-    // 串行：先画出来的段先显示，且不会撞百度的 QPS 上限
+    var failed = [];
+
+    // 串行 **+ 定间隔**：先画出来的段先显示，且真的压住百度的 3 QPS。
+    // 只串行不限速的话，上一段 200ms 返回，一秒照样能打五六发。
     (function step(k) {
-      if (st.seq !== seq || k >= todo.length) return;
-      fetchPath(todo[k]).then(function (points) {
-        if (st.seq !== seq) return;            // 数据已经换了，这批作废
-        if (points && points.length >= 2) {
-          pathCache[todo[k].key] = points;
-          drawAll();                           // 只重画，**不重新定位**
+      if (st.seq !== seq) return;                   // 数据已经换了，这批作废
+      if (k >= todo.length) {
+        if (failed.length) reportPathFailures(failed);
+        return;
+      }
+
+      var seg = todo[k];
+      fetchPathWithRetry(seg, PATH_RETRY).then(function (out) {
+        if (st.seq !== seq) return;
+
+        if (out.points) {
+          pathCache[seg.key] = out.points;
+          drawAll();                                // 只重画，**不重新定位**
+        } else {
+          failed.push({ reason: out.reason, error: out.error });
         }
-        step(k + 1);
+
+        if (k + 1 >= todo.length) {
+          if (failed.length) reportPathFailures(failed);
+          return;
+        }
+        setTimeout(function () { step(k + 1); }, PATH_GAP_MS);
       });
     })(0);
   }
@@ -831,6 +955,10 @@
           return { ok: true, reused: true };
         }
 
+        // 新数据 = 新一轮提示。上一批的"折线没取到"不能挂在新路线上
+        st.msgs = [];
+        if (typeof statusCb === "function") statusCb(pickStatus());
+
         st.dataKey = dataKey;
         st.segs = segs;
         st.active = -1;
@@ -842,7 +970,7 @@
         // 蓝点在后台补，不抢视野；两级别都失败才提示
         locate(false).then(function (p) {
           if (!p && !segs.length) {
-            emit("info", "定位不可用：允许浏览器定位后，点左上角「定位」可重试");
+            emit("info", "定位不可用：允许浏览器定位后，点左上角「定位」可重试", "locate");
           }
         });
         watchTiles();
@@ -928,7 +1056,8 @@
       me.bd = null;
       me.tried = false;
       me.precise = false;
-      emit("", "");
+      st.msgs = [];
+      if (typeof statusCb === "function") statusCb({ level: "", text: "" });
     },
 
     tilesLoaded: function () { return tilesOk; },
