@@ -202,22 +202,85 @@
   /** 底图弱化：网约车应用的底图都是低饱和的，POI 标注少、道路像纸。
    *  样式接口需要合法 styleJson 与对应权限，失败就走默认底图 ——
    *  **绝不能因为"样式没设上"而影响画线**。 */
+  /* 底图样式（V2）。三条硬约束，踩过一次都得重来：
+   *   1. 颜色必须 8 位 `#RRGGBBAA` —— 6 位会被**静默忽略**，规则等于没写；
+   *   2. V2 没有 `poi` 这个要素，只有 `poilabel`；
+   *   3. 道路按等级拆开（highway / arterial / local …），一个 `road` 管不了全城。
+   *
+   * 取舍是"半开"：POI 图标和文字**都留着**（认路全靠它），只把彩色气泡压成灰字、
+   * 底图提亮，让三条路线仍然是视野里最跳的那一层。 */
   function applyStyle() {
     if (!map) return;
     var json = [
-      { featureType: "background", elementType: "geometry", stylers: { color: "#f4f6f9" } },
-      { featureType: "road", elementType: "geometry.fill", stylers: { color: "#ffffff" } },
-      { featureType: "road", elementType: "geometry.stroke", stylers: { color: "#e3e8f0" } },
-      { featureType: "water", elementType: "geometry", stylers: { color: "#dbe7f4" } },
-      { featureType: "green", elementType: "geometry", stylers: { color: "#e9f2e9" } },
-      // 关掉百度自带的 POI 图标与文字：路线图上看不清自己的标注，
-      // 而且和我们画的地名标签会叠在一起
-      { featureType: "poi", elementType: "all", stylers: { visibility: "off" } },
-      { featureType: "poilabel", elementType: "all", stylers: { visibility: "off" } }
+      // 面：提亮，给彩色路线留对比
+      { featureType: "background", elementType: "geometry", stylers: { color: "#f5f7faff" } },
+      { featureType: "land", elementType: "geometry", stylers: { color: "#f8fafcff" } },
+      { featureType: "water", elementType: "geometry", stylers: { color: "#d9e8f7ff" } },
+      { featureType: "green", elementType: "geometry", stylers: { color: "#e8f1e6ff" } },
+      { featureType: "scenicspots", elementType: "geometry", stylers: { color: "#e4f0e7ff" } },
+      { featureType: "education", elementType: "geometry", stylers: { color: "#eff4faff" } },
+      { featureType: "medical", elementType: "geometry", stylers: { color: "#fbededff" } },
+
+      // 建筑：z≥15 才出现，但正是"看得出这是一条街"的关键
+      { featureType: "building", elementType: "geometry.fill", stylers: { color: "#ecf0f6ff" } },
+      { featureType: "building", elementType: "geometry.stroke", stylers: { color: "#dde4edff" } },
+
+      // 道路分等级，才有主次，不再是一坨白
+      { featureType: "highway", elementType: "geometry.fill", stylers: { color: "#ffe6a8ff" } },
+      { featureType: "highway", elementType: "geometry.stroke", stylers: { color: "#f0cf82ff" } },
+      { featureType: "cityhighway", elementType: "geometry.fill", stylers: { color: "#ffeec6ff" } },
+      { featureType: "nationalway", elementType: "geometry.fill", stylers: { color: "#ffeec6ff" } },
+      { featureType: "provincialway", elementType: "geometry.fill", stylers: { color: "#fff3d8ff" } },
+      { featureType: "arterial", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
+      { featureType: "arterial", elementType: "geometry.stroke", stylers: { color: "#e6ebf3ff" } },
+      { featureType: "tertiaryway", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
+      { featureType: "fourlevelway", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
+      { featureType: "local", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
+
+      // 轨道：地铁线是"我在哪一站"最直观的参照
+      { featureType: "railway", elementType: "geometry", stylers: { color: "#ccd4dfff", weight: "2" } },
+      { featureType: "subway", elementType: "geometry", stylers: { color: "#c4d2e6ff", weight: "2" } },
+      { featureType: "subwaystation", elementType: "geometry", stylers: { color: "#b7c7ddff" } },
+
+      // 文字统一带白描边，压在彩色路线上也认得出
+      { featureType: "city", elementType: "labels.text.fill", stylers: { color: "#2f3a48ff" } },
+      { featureType: "districtlabel", elementType: "labels.text.fill", stylers: { color: "#4a5563ff" } },
+      { featureType: "districtlabel", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
+      { featureType: "town", elementType: "labels.text.fill", stylers: { color: "#5c6773ff" } },
+      { featureType: "road", elementType: "labels.text.fill", stylers: { color: "#8a94a3ff" } },
+      { featureType: "road", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
+
+      // POI：**放回来，但压色**。图标保留（一眼认出是商场还是公园），
+      // 文字统一成灰，免得比我们画的站点名还抢眼
+      { featureType: "poilabel", elementType: "labels.icon", stylers: { visibility: "on" } },
+      { featureType: "poilabel", elementType: "labels.text.fill", stylers: { color: "#667182ff" } },
+      { featureType: "poilabel", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
+      { featureType: "scenicspotslabel", elementType: "labels.text.fill", stylers: { color: "#2f7a4dff" } },
+      { featureType: "scenicspotslabel", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
+      { featureType: "businesstowerlabel", elementType: "labels.text.fill", stylers: { color: "#7c8595ff" } },
+      { featureType: "companylabel", elementType: "labels.text.fill", stylers: { color: "#8b93a1ff" } },
+      { featureType: "airportlabel", elementType: "all", stylers: { visibility: "on" } },
+      { featureType: "transportationlabel", elementType: "all", stylers: { visibility: "on" } }
     ];
     try {
       map.setMapStyleV2({ styleJson: json });
     } catch (e) { /* 默认底图 */ }
+  }
+
+  /* POI / 楼块的**内容开关**。它和样式表是两套独立面板：
+   * 样式表管"长什么样"，这里管"展不展出来"。之前 POI 全关，
+   * 底图就只剩路网，用户认不出"这是哪"——所以两边都得开。 */
+  function applyDisplay() {
+    if (!map || !map.setDisplayOptions) return;
+    try {
+      map.setDisplayOptions({
+        poi: true,
+        poiIcon: true,
+        poiText: true,
+        building: true,
+        labelMargin: 6        // 标注间距，防止文字挤成一团
+      });
+    } catch (e) { /* 老版本没有这个接口，靠样式表兜着 */ }
   }
 
   function ensureMap() {
@@ -251,6 +314,7 @@
     } catch (e) { /* 个别版本没有这个事件：退化成"不告警" */ }
 
     applyStyle();
+    applyDisplay();
     observe();
     window.addEventListener("resize", function () { resize(); });
     return map;
@@ -551,14 +615,19 @@
         new BMapGL.Size(-11, -11),
         { border: "0", background: "transparent", padding: "0" }
       );
+      // 名字放到序号圆点**右侧**，不放在正下方：百度自己的 POI 文字
+      // 一律压在点位正下方，放同一个位置必然撞字（景点/商场尤其密）。
       addLabel(
         esc(p.name || ""),
         toPoint(p.lat, p.lng),
-        new BMapGL.Size(-45, 12),
+        new BMapGL.Size(4, -8),
         {
           border: "0", background: "transparent", padding: "0",
-          color: "#4a5666", fontSize: "11px", whiteSpace: "nowrap",
-          textShadow: "0 1px 2px #fff, 0 0 5px #fff", textAlign: "center", width: "90px"
+          // 比 POI（#667182 常规字重）再深一号、再厚一层白描边，
+          // 让"路线上的这个点"和"底图上的那个地方"在视觉上分得开。
+          color: "#33404f", fontSize: "11px", fontWeight: "600",
+          whiteSpace: "nowrap", textAlign: "left", width: "140px",
+          textShadow: "0 0 2px #fff, 0 1px 2px #fff, 0 -1px 2px #fff, 0 0 6px #fff"
         }
       );
     });

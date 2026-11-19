@@ -181,10 +181,35 @@ def test_caps_and_serialises_path_requests():
 
 
 def test_basemap_style_is_optional():
-    """底图弱化要走 try/catch：样式接口没权限也不能影响画线。"""
-    block = RM.split("function applyStyle", 1)[1][:900]
+    """样式接口没权限（或 AK 没开个性化地图）不能连画线一起崩掉。"""
+    block = RM.split("function applyStyle", 1)[1].split("function applyDisplay", 1)[0]
     assert "try {" in block and "setMapStyleV2" in block
     assert "catch (e) { /* 默认底图 */ }" in block
+
+
+def test_basemap_style_uses_v2_grammar():
+    """V2 的三条坑：8 位色、没有 ``poi``、道路按等级拆开。"""
+    block = RM.split("function applyStyle", 1)[1].split("function applyDisplay", 1)[0]
+    colors = re.findall(r'color: "(#[0-9a-fA-F]+)"', block)
+    assert colors, "样式表里总得有颜色"
+    assert all(len(c) == 9 for c in colors), (
+        f"V2 只认 #RRGGBBAA，6 位会被静默忽略：{sorted(set(c for c in colors if len(c) != 9))}"
+    )
+    assert 'featureType: "poi"' not in block, "V2 没有 poi 要素，写了也不生效"
+    for name in ("highway", "arterial", "local"):
+        assert f'featureType: "{name}"' in block, f"道路没按等级拆：缺 {name}"
+
+
+def test_poi_stays_visible():
+    """POI 是"认得出这是哪"的主要信息源 —— 只压色，不隐藏。"""
+    block = RM.split("function applyStyle", 1)[1].split("function applyDisplay", 1)[0]
+    assert 'featureType: "poilabel"' in block
+    assert not re.search(r'poilabel[\s\S]{0,120}visibility: "off"', block), (
+        "POI 又被关了，底图会退回只剩路网"
+    )
+    assert "setDisplayOptions" in RM, "内容开关没调，样式表管不到 POI 的显隐"
+    assert re.search(r"poi:\s*true", RM)
+    assert re.search(r"labelMargin:\s*\d+", RM), "不设标注间距，POI 文字会挤成一团"
 
 
 def test_explains_blank_tiles():
