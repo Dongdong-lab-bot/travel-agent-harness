@@ -89,16 +89,37 @@ def _disable_spot_images(monkeypatch, tmp_path):
     需要验证配图的用例，自己把 ``_baike.build_session`` 换成假 Session、
     把 ``_images.ASSET_DIR`` 指到临时目录 —— 不碰真网络，也不写仓库目录。
     """
-    from agent_harness.tools import _baike, _images, _webimg, travel
+    from agent_harness.tools import _baike, _images, _vision, _webimg, travel
 
     def _offline(*_args, **_kwargs):
         raise RuntimeError("offline test: network disabled")
 
     monkeypatch.setattr(_baike, "build_session", _offline)
     monkeypatch.setattr(_images, "build_session", _offline)
+    # 视觉判定会真发一次多模态请求（1~3 秒 + 花钱）。离线测试一律返回"未判定"，
+    # 也就是 ``fits`` 放行 —— 那正好是改造前的行为，老用例不受影响。
+    # 需要验证判否逻辑的用例自己把 ``describe`` 换成固定标签。
+    monkeypatch.setattr(_vision, "describe", lambda *_a, **_k: {})
+    monkeypatch.setattr(_vision, "describe_many", lambda items, *a, **k: [{} for _ in items])
     # "网页抓图"这条路是最后兜底：一开浏览器就是好几秒，还会真连外网。
     # 离线测试一律掐掉，需要验证它的用例自己换回来。
     monkeypatch.setattr(_webimg, "find_photos", lambda *_a, **_k: ([], "offline test"))
+    # 「一个地点要多张」（多机位）是另一条联网路径：搜页面 + 下载图，一并掐掉。
+    monkeypatch.setattr(
+        _webimg, "find_more_photos", lambda *_a, **_k: ([], "offline test", None)
+    )
+    # "只要链接"那条路同样要联网搜页面（只是不下载图），一并掐掉。
+    monkeypatch.setattr(_webimg, "find_page", lambda *_a, **_k: None)
+    # ``page_images`` 失败时 ``_photo_from_page`` 会退回读静态 HTML（不依赖浏览器）。
+    # 那也是真连外网，离线测试里一并掐掉。
+    monkeypatch.setattr(
+        _webimg, "_static_page_images", lambda *_a, **_k: ([], "offline test")
+    )
+    # **浏览器图搜**（2026-11-13 新增）：机构/校园场景会先开 Edge 搜图片。
+    # 不加这条，只要哪条用例的查询词里带"大学""图书馆"，pytest 就会真起一个
+    # 浏览器 —— 每次 2~5 秒，本机有没有装 Edge 还会让结果不一样。
+    # 需要验证它的用例自己把 ``_browser_images`` 换成假的。
+    monkeypatch.setattr(_webimg, "_BROWSER_SEARCH", False)
     # "最近展示过"是进程级缓存，用例之间必须清干净，否则先跑的用例会把后跑的挤掉
     travel.reset_shown_cache()
     # 下载目录也换掉：万一哪条用例真的走到了写文件，也只写在 tmp 里

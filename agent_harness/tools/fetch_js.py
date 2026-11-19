@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from agent_harness.registry import tool
 from agent_harness.tools._http import USER_AGENT, err
@@ -37,7 +37,13 @@ from agent_harness.tools.web_fetch import (
     detect_block_page,
 )
 
-__all__ = ["fetch_js", "page_images", "playwright_available", "chromium_available"]
+__all__ = [
+    "fetch_js",
+    "page_images",
+    "search_images",
+    "playwright_available",
+    "chromium_available",
+]
 
 DEFAULT_MAX_CHARS = 8000
 MIN_MAX_CHARS = 500
@@ -48,6 +54,16 @@ DEFAULT_TIMEOUT_MS = 20000
 
 #: 导航完成后再等一会儿，给异步渲染留时间（毫秒）。
 _SETTLE_MS = 900
+
+#: 收集图片时**先把页面滚到底再等一会儿**（毫秒）。中文内容站（搜狐、头条、
+#: 本地宝）的正文图几乎都是懒加载：没进过可视区的图，``src`` 只有
+#: ``statics.itc.cn/.../preload.png`` 这类占位符，``naturalWidth`` 是 0。
+#: 不滚一遍，收回来的是三十二个占位图，正文图一张都拿不到（2026-11-11 实测）。
+_LAZY_SCROLL_MS = 700
+
+#: 懒加载往下翻几次。一次滚到底只能触发首屏到页尾那一屏 —— 中间那些
+#: 视口高度之外的图片要分几次滚过去才会加载。
+_LAZY_SCROLL_STEPS = 3
 
 #: 正文短于这个长度就认为"抽取失败"，尝试降级方案
 _MIN_USEFUL_LEN = 120
@@ -81,14 +97,53 @@ def playwright_available() -> bool:
     return True
 
 
-def chromium_available() -> bool:
-    """浏览器内核是否已下载（``playwright install chromium`` 是否跑过）。
+def _system_browser() -> str:
+    """本机装了的 Chrome / Edge 的可执行文件路径（没有就空串）。
 
-    只做**轻量探测**：不真的启动浏览器，避免每次调用都付几秒启动代价。
+    为什么要找系统浏览器：``playwright install chromium`` 要额外下 ~130MB，而
+    绝大多数 Windows / macOS 机器上本来就有 Chrome 或 Edge。复用它能省掉那一步，
+    也让"只装了包、没跑过 install"的机器不至于整条取图链失效 —— 2026-11-11 实测：
+    搜狐、头条的文章页是 JS 渲染，静态 HTML 里一张正文图都没有。
+    """
+    import os
+
+    if os.name != "nt":
+        return ""
+    roots = [
+        os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+        os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+        os.environ.get("LOCALAPPDATA", ""),
+    ]
+    relative = [
+        ("Google", "Chrome", "Application", "chrome.exe"),
+        ("Microsoft", "Edge", "Application", "msedge.exe"),
+    ]
+    for root in roots:
+        if not root:
+            continue
+        for parts in relative:
+            path = os.path.join(root, *parts)
+            if os.path.isfile(path):
+                return path
+    return ""
+
+
+def chromium_available() -> bool:
+    """能不能开浏览器渲染页面。
+
+    两条路，有其一即可：
+
+    1. **系统 Chrome / Edge** —— 不用下载任何东西，直接拿来用；
+    2. ``playwright install chromium`` 下载过的内核。
+
+    **只做轻量探测**：不真的启动浏览器，避免每次调用都付几秒启动代价。
     真正的失败兜底在 ``_render_html`` 里 —— 启动不了会返回结构化错误。
     """
     import glob
     import os
+
+    if _system_browser():
+        return True
 
     candidates: list[str] = []
     env_path = os.getenv("PLAYWRIGHT_BROWSERS_PATH")
@@ -108,6 +163,33 @@ def chromium_available() -> bool:
         if base and glob.glob(os.path.join(base, "chromium*")):
             return True
     return False
+
+
+def _launch(driver: Any) -> Any:
+    """开一个无头浏览器：系统 Chrome → 系统 Edge → playwright 自带内核。
+
+    顺序是刻意的：前两个不用下载、启动也快；只有都没有时才落到 bundled chromium
+    （没跑过 ``playwright install`` 时它会抛"Executable doesn't exist"，那才是
+    真正该报给调用方的错）。
+    """
+    errors: list[str] = []
+    attempts: list[dict[str, Any]] = []
+    system = _system_browser()
+    if system:
+        # 用 ``channel`` 而不是 ``executable_path``：channel 会让 playwright 按
+        # 该浏览器的默认配置启动（含内置的 UA 与版本适配），路径方式要自己兜这些。
+        attempts.append(
+            {"channel": "chrome" if "chrome" in system.lower() else "msedge"}
+        )
+    attempts.append({})
+    for kwargs in attempts:
+        try:
+            return driver.chromium.launch(
+                headless=True, args=list(_LAUNCH_ARGS), **kwargs
+            )
+        except Exception as exc:  # noqa: BLE001 —— 换下一个候选
+            errors.append(f"{kwargs.get('channel') or 'bundled'}: {type(exc).__name__}")
+    raise RuntimeError("browser launch failed: " + ", ".join(errors))
 
 
 def _clamp(value: Any, low: int, high: int, default: int) -> int:
@@ -173,6 +255,8 @@ def _render(
     timeout_ms: int,
     *,
     collect_images: bool = False,
+    scroll: bool = False,
+    script: str = "",
 ) -> dict[str, Any]:
     """启动无头浏览器渲染页面，返回一个 ``box``（html / final_url / title / images）。
 
@@ -202,7 +286,7 @@ def _render(
         browser = None
         try:
             driver = sync_playwright().start()
-            browser = driver.chromium.launch(headless=True, args=list(_LAUNCH_ARGS))
+            browser = _launch(driver)
             context = browser.new_context(
                 user_agent=USER_AGENT,
                 locale="zh-CN",
@@ -216,6 +300,18 @@ def _render(
             box["html"] = page.content()
             box["final_url"] = page.url
             box["title"] = page.title()
+            if collect_images or scroll:
+                # 先把页面滚下去：中文内容站的正文图几乎都是懒加载，没进过可视区
+                # 的图 ``src`` 还是 preload 占位符、``naturalWidth`` 是 0。
+                # 图片搜索结果页同理 —— 不滚就只有第一屏那十几条。
+                try:
+                    for _step in range(_LAZY_SCROLL_STEPS):
+                        page.evaluate(
+                            "() => window.scrollBy(0, Math.max(window.innerHeight, 600))"
+                        )
+                        page.wait_for_timeout(_LAZY_SCROLL_MS // _LAZY_SCROLL_STEPS)
+                except Exception:  # noqa: BLE001 —— 滚不动就按当前状态收
+                    pass
             if collect_images:
                 # ``currentSrc`` 才是浏览器最终加载的那个（``src`` 可能是占位图）；
                 # ``naturalWidth/Height`` 是真实像素，用来筛掉图标与 1x1 追踪像素。
@@ -230,6 +326,11 @@ def _render(
                     )
                 except Exception:  # noqa: BLE001 —— 取不到图不影响取正文
                     box["images"] = []
+            if script:
+                try:
+                    box["script_result"] = page.evaluate(script)
+                except Exception:  # noqa: BLE001 —— 取不到就当空列表
+                    box["script_result"] = []
             _close_quietly(context)  # 毫秒级：释放页面与渲染进程资源
         except BaseException as exc:  # noqa: BLE001 —— 交给主线程决定怎么报
             box["error"] = exc
@@ -275,6 +376,89 @@ def page_images(
     if not isinstance(images, list):
         return [], "NoImages"
     return [item for item in images if isinstance(item, dict)], ""
+
+
+#: 图片搜索结果页。``form=HDRSC2`` 是"图片"频道的稳定入口，``first=1`` 从第一屏开始。
+_BING_IMAGE_PAGE = "https://cn.bing.com/images/search?q={query}&form=HDRSC2&first=1"
+
+#: 结果页里每条结果都是一个 ``<a class="iusc" m='{"murl":…,"purl":…,"t":…}'>``。
+#: 渲染完直接读 DOM 里的 ``m`` —— 浏览器已经解过 HTML 实体，不用再解一遍。
+_GRAB_IMAGE_ITEMS_JS = (
+    "() => Array.from(document.querySelectorAll('a.iusc'))"
+    ".map(a => a.getAttribute('m')).filter(Boolean)"
+)
+
+
+def search_images(
+    query: str,
+    *,
+    limit: int = 40,
+    timeout_ms: int = DEFAULT_TIMEOUT_MS,
+) -> tuple[list[dict[str, Any]], str]:
+    """用**真浏览器**搜一次图片，按页面顺序返回候选。
+
+    返回 ``(items, error)``，``items`` 是 ``[{src, title, page, thumb}]``，
+    顺序就是结果页上的顺序（也就是用户在 Edge 里看到的那一屏），
+    ``src`` 是原图、``thumb`` 是搜索引擎自己的缩略图。
+
+    **为什么不用 HTTP 直接打 ``/images/async``**：那个端点在无 JS 时偶尔退回
+    "热门图片"兜底块 —— 实测「深圳大学文山湖」返回 35 条泛深圳城市图，而浏览器
+    里同一个查询第一屏就是搜狐的湖景图集。用户的原话是"Edge 浏览器明明有那么多
+    图"，那就在同一个浏览器里搜，差别从根上消失。
+
+    **代价**：起一次浏览器 2~5 秒。所以调用方（``_webimg``）只在两种情况用：
+    机构/校园这类"官网和文字搜索都容易跑偏"的地方优先走它；普通地名先走
+    HTTP，HTTP 给不出可用候选时才用它兜底。
+
+    失败不抛异常：没装 playwright、浏览器起不来、页面没渲染出结果，都返回空
+    列表加一句原因，让调用方退回 HTTP 那条路。
+    """
+    query = (query or "").strip()
+    if not query:
+        return [], "EmptyQuery"
+    if not playwright_available():
+        return [], "NoPlaywright"
+    if not chromium_available():
+        return [], "NoBrowser"
+
+    url = _BING_IMAGE_PAGE.format(query=quote(query))
+    try:
+        box = _render(url, timeout_ms, scroll=True, script=_GRAB_IMAGE_ITEMS_JS)
+    except Exception as exc:  # noqa: BLE001 —— 搜不到图要能降级，不能中断
+        return [], f"{type(exc).__name__}"
+    if "error" in box:
+        return [], f"{type(box['error']).__name__}"
+
+    raw = box.get("script_result")
+    if not isinstance(raw, list):
+        return [], "NoResults"
+
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        try:
+            meta = json.loads(item)
+        except ValueError:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        src = str(meta.get("murl") or "").strip()
+        if not src.startswith(("http://", "https://")) or src in seen:
+            continue
+        seen.add(src)
+        rows.append(
+            {
+                "src": src,
+                "title": str(meta.get("t") or "").strip(),
+                "page": str(meta.get("purl") or "").strip(),
+                "thumb": str(meta.get("turl") or "").strip(),
+            }
+        )
+        if len(rows) >= limit:
+            break
+    return rows, ("" if rows else "NoResults")
 
 
 @tool(

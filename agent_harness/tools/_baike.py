@@ -234,7 +234,32 @@ def _aspect_penalty(info: dict[str, Any]) -> float:
     return 0.0
 
 
-def _place_score(info: dict[str, Any], name: str, city: str, order: int) -> float:
+def _scenic_stem(name: str) -> str:
+    """把"景名式"观光点还原成它真正的地名：``断桥残雪`` → ``断桥``。
+
+    "西湖十景"这类命名法是个固定套路：**两字地名 + 两字意境**（断桥残雪、
+    雷峰夕照、苏堤春晓、曲院风荷、柳浪闻莺、花港观鱼、三潭印月、平湖秋月、
+    南屏晚钟、双峰插云）。百科词条往往只收地名那半截 —— "苏堤春晓"查不到，
+    "苏堤"有；"断桥残雪"有，但"苏堤春晓"没有。
+
+    只在**带了 ``parent``（所属景区）时**才用它降级查询：脱离景区上下文去剥
+    尾字太危险（"黄鹤楼"没有尾字，"橘子洲头"剥成"橘子洲"还算对，但"东方明珠"
+    剥成"东方明"就废了）。所以 ``_SCENIC_TAILS`` 只收这些对仗的意境词。
+    """
+    text = (name or "").strip()
+    for tail in _SCENIC_TAILS:
+        if len(text) > len(tail) and text.endswith(tail):
+            return text[: -len(tail)]
+    return ""
+
+
+def _place_score(
+    info: dict[str, Any],
+    name: str,
+    city: str,
+    order: int,
+    parent: str = "",
+) -> float:
     """给一条候选打分：越像"用户说的那个地方"分越高。"""
     title = str(info.get("title") or "")
     score = 0.0
@@ -244,6 +269,10 @@ def _place_score(info: dict[str, Any], name: str, city: str, order: int) -> floa
         score += 2.5  # "香港星光大道" 含 "星光大道"，比精确命中更说明问题
     if city and city in title:
         score += 3.0  # 带城市的那条几乎不会错
+    # 景区里的观光点："断桥残雪"词条不写"杭州"，但正文/别名常带"西湖"。
+    # 权重低于城市：景区名可能只是词条里提了一句，城市则是归属硬证据。
+    if parent and parent in title:
+        score += 1.5
     if any(hint in title for hint in _NON_PLACE_HINTS):
         score -= 6.0
     if not (info.get("image") or {}).get("url"):

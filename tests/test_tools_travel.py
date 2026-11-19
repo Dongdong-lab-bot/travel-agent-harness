@@ -327,6 +327,21 @@ def test_build_plan_assigns_must_see_in_order():
     assert day["evening"] == ["宋城"]
 
 
+def test_build_plan_spreads_must_see_across_days():
+    """3 个点 / 2 天：不能把三个全堆在第一天、让第二天整天空着。
+
+    用户看到"第二天全是自由安排"就等于没排 —— 所以按剩余天数均分。
+    """
+    plan = travel.build_plan("深圳", 2, ["海滨"], "balanced", ["深圳湾公园", "海上世界", "莲花山公园"])
+    per_day = [
+        [n for slot in day["slots"].values() for n in slot if "自由安排" not in n]
+        for day in plan["itinerary"]
+    ]
+    assert all(per_day), per_day  # 每天都至少排进一个真实地点
+    assert sorted(n for names in per_day for n in names) == ["海上世界", "深圳湾公园", "莲花山公园"]
+    assert per_day[0] == ["深圳湾公园", "海上世界"]  # 顺序仍然是用户给的优先级
+
+
 def test_build_plan_reports_unplaced_places():
     """排不下的地点不能悄悄丢掉，要交回给模型去和用户确认。"""
     plan = travel.build_plan("杭州", 1, None, "relaxed", ["A", "B", "C", "D", "E"])

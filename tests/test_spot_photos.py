@@ -21,6 +21,8 @@ from agent_harness.tools import _baike, _images, travel
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 200
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
 WEBP = b"RIFF" + b"\x00\x00\x00\x00" + b"WEBP" + b"\x00" * 100
+#: 只需要魔数够 ``sniff_ext`` 认出来 —— 动图是不收的，不必真造一帧画面
+GIF = b"GIF89a" + b"\x00" * 100
 
 
 class _ImgResp:
@@ -204,6 +206,32 @@ def test_localize_rejects_non_image_body(monkeypatch):
     assert url is None and "not a recognised image" in error
 
 
+def test_localize_rejects_a_gif(monkeypatch):
+    """GIF 动图不是实景照片：会在聊天里自己播起来，画质也只有 256 色。
+
+    关键是**在 ``_shrink`` 之前判**：超过 3MB 的 GIF 会被 ``_shrink`` 按首帧
+    转成 JPEG，之后 ``sniff_ext`` 只看到 ``.jpg``，这条闸就失效了。
+    """
+    _patch_images(monkeypatch, _ImgResp(GIF))
+    url, error = _images.localize("https://bkimg.cdn.bcebos.com/pic/moving", shrink=True)
+    assert url is None
+    assert "gif" in error.lower()
+
+
+def test_a_cached_gif_is_not_served(monkeypatch):
+    """只堵下载不堵缓存，历史落盘的 gif 会从 ``_existing`` 原样发出去。"""
+    stem = _images.served_name("https://bkimg.cdn.bcebos.com/pic/old-gif")
+    _images.ASSET_DIR.mkdir(parents=True, exist_ok=True)
+    (_images.ASSET_DIR / f"{stem}.gif").write_bytes(GIF)
+    session = _patch_images(monkeypatch, _ImgResp(JPEG))
+
+    url, error = _images.localize("https://bkimg.cdn.bcebos.com/pic/old-gif")
+
+    assert url is None
+    assert "gif" in error.lower()
+    assert session.calls == [], "命中缓存就不该再下载"
+
+
 # ----------------------------------------------------------------------
 # 4) 工具层：_spot_photo / poi_info / spot_photos
 # ----------------------------------------------------------------------
@@ -315,7 +343,7 @@ def test_poi_info_survives_photo_failure(monkeypatch):
     assert payload["pages"][0]["facts"]
 
 
-def test_spot_photos_caps_at_four_and_lists_missing(monkeypatch):
+def test_spot_photos_caps_names_and_lists_missing(monkeypatch):
     def lookup(keyword, **_kw):
         if keyword == "没有图的点":
             return None, None
@@ -328,7 +356,7 @@ def test_spot_photos_caps_at_four_and_lists_missing(monkeypatch):
     _patch_images(monkeypatch, _ImgResp(JPEG))
 
     payload = json.loads(
-        travel.spot_photos("西湖,没有图的点,雷峰塔,断桥,苏堤", "杭州")
+        travel.spot_photos("西湖,没有图的点,雷峰塔,断桥,苏堤,河坊街,六和塔", "杭州")
     )
     assert len(payload["photos"]) + len(payload["missing"]) == travel.MAX_SPOT_PHOTOS
     assert payload["missing"] == ["没有图的点"]
@@ -339,7 +367,7 @@ def test_spot_photos_urls_are_all_local(monkeypatch):
     _patch_baike(monkeypatch, _baike.parse_payload(_baike_payload(image=IMAGE_URL), "西湖"))
     _patch_images(monkeypatch, _ImgResp(JPEG))
 
-    payload = json.loads(travel.spot_photos("西湖"))
+    payload = json.loads(travel.spot_photos("西湖", "杭州"))
     for photo in payload["photos"]:
         assert photo["url"].startswith("/assets/spots/")
         assert photo["markdown"] == f"![西湖]({photo['url']})"
@@ -347,10 +375,16 @@ def test_spot_photos_urls_are_all_local(monkeypatch):
 
 def test_spot_photos_with_no_image_does_not_invent(monkeypatch):
     _patch_baike(monkeypatch, None)
-    payload = json.loads(travel.spot_photos("查不到的点"))
+    payload = json.loads(travel.spot_photos("查不到的点", "杭州"))
     assert payload["photos"] == []
     assert payload["missing"] == ["查不到的点"]
     assert "hint" in payload
+
+
+def test_spot_photos_refuses_a_point_without_region():
+    """缺 region 一个都不查：那是同名景点漏进来的口子。"""
+    payload = json.loads(travel.spot_photos(points=[{"spot": "星光大道"}]))
+    assert "星光大道" in payload["error"] and "region" in payload["error"]
 
 
 def test_spot_photos_rejects_empty_names():
@@ -405,9 +439,92 @@ def test_spot_photo_reports_amap_failure(monkeypatch):
 
 
 # ----------------------------------------------------------------------
-# 5) 前端与服务端：图能真的被发出去、被画出来
+# 4b) 二级 point：父景点必须同现，否则就是"另一座塔的地宫"
 # ----------------------------------------------------------------------
 
+
+def test_point_matches_requires_the_parent_in_the_title():
+    """一级 point 只看点位名；二级 point 还要求父景点出现在名字里。"""
+    assert travel._point_matches("杭州西湖风景名胜区-断桥残雪", "断桥残雪", "西湖")
+    # 2026-11-13 实测的那张错图：名字里有"地宫"，但和雷峰塔毫无关系
+    assert not travel._point_matches("东方文化园-万佛金塔地宫", "地宫", "雷峰塔")
+    # 一级 point（推荐"地宫"这个泛名时没有父景点可查）行为不变
+    assert travel._point_matches("东方文化园-万佛金塔地宫", "地宫")
+
+
+def test_sub_point_rejects_a_namesake_from_another_scenic_area(monkeypatch):
+    """问「雷峰塔 · 地宫」，高德回「东方文化园-万佛金塔地宫」→ 一张都不发。"""
+    from agent_harness.tools import _amap, _webimg
+
+    _patch_baike(monkeypatch, None)
+    # 网页层也钉死：这条用例守的是"高德那张错图不许出现"，不该被真实搜索干扰
+    monkeypatch.setattr(_webimg, "find_photos", lambda *_a, **_k: ([], "", None))
+    monkeypatch.setattr(
+        _amap,
+        "poi_search",
+        lambda *_a, **_k: (
+            {
+                "status": 0,
+                "data": [
+                    {
+                        "title": "东方文化园-万佛金塔地宫",
+                        "photos": ["https://store.is.autonavi.com/showpic/wrong"],
+                    }
+                ],
+            },
+            None,
+        ),
+    )
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+
+    payload = json.loads(
+        travel.spot_photos(
+            points=[{"region": "杭州", "spot": "地宫", "parent": "雷峰塔"}]
+        )
+    )
+
+    assert payload["photos"] == []
+    assert payload["missing"] == ["地宫"]
+    # 二级 point 的 note 键是「父景点 · 点位」，模型据此知道是哪一座塔的地宫没图
+    assert "东方文化园" in payload["notes"]["雷峰塔 · 地宫"]
+
+
+def test_sub_point_keeps_the_photo_when_the_parent_is_in_the_poi_name(monkeypatch):
+    """名字里既有父景点又有点位 → 正常发图；锚点不能严到把对的也挡掉。"""
+    from agent_harness.tools import _amap
+
+    _patch_baike(monkeypatch, None)
+    monkeypatch.setattr(
+        _amap,
+        "poi_search",
+        lambda *_a, **_k: (
+            {
+                "status": 0,
+                "data": [
+                    {
+                        "title": "杭州西湖风景名胜区-断桥残雪",
+                        "photos": ["https://store.is.autonavi.com/showpic/right"],
+                    }
+                ],
+            },
+            None,
+        ),
+    )
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+
+    payload = json.loads(
+        travel.spot_photos(
+            points=[{"region": "杭州", "spot": "断桥残雪", "parent": "西湖"}]
+        )
+    )
+
+    assert len(payload["photos"]) == 1
+    assert payload["photos"][0]["source"] == "高德地图"
+
+
+# ----------------------------------------------------------------------
+# 5) 前端与服务端：图能真的被发出去、被画出来
+# ----------------------------------------------------------------------
 
 def test_jpg_is_a_servable_suffix():
     """``resolve_static`` 的第二道闸是后缀白名单 —— 少了 .jpg 就是"文件在、发不出"。"""
@@ -482,6 +599,24 @@ def test_system_prompt_tells_model_to_use_spot_photos():
     assert "大学" in prompt
     # 必须明确否掉"这个地址打不开"这种自我发挥
     assert "打不开" in prompt
+
+
+def test_system_prompt_says_bullet_points_are_not_photo_slots():
+    """分点是文字结构，不是配图位。
+
+    用户说"介绍一下深圳博物馆"时，回答会分成位置/时间/门票/看点/交通几条。
+    没有这条约束，模型有两个走法都会翻车：为每条各要一张（同一地点四五张同景图），
+    或者把"展厅""大厅"当成第二个 point（拿机位冒充地点）。
+    反过来也要说清：分点讲几个不同地点时，仍然是一地点一张。
+    """
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "分几点" in prompt
+    assert "不是五个配图位" in prompt
+    # 机位归 theme，不许当第二个 point
+    assert "机位，要它们就传 `theme`" in prompt
+    # 多个地点时的口径不能被这段带偏
+    assert "五个 point 五张图" in prompt
 
 
 def test_tool_description_explains_same_origin_path_is_displayable():
@@ -862,3 +997,596 @@ def test_hint_tells_the_model_not_to_widen_the_query(monkeypatch):
     assert payload["photos"] == []
     assert payload["missing"] == ["深圳技术大学人工湖"]
     assert "broader name" in payload["hint"]
+
+
+# ----------------------------------------------------------------------
+# 公众场所（学校 / 博物馆 / 图书馆…）先问官网
+# ----------------------------------------------------------------------
+# 2026-11-11 用户的要求：直接询问博物馆、学校这类公众场所的信息与图片时，
+# 应当**优先查官网**。官网是唯一一手图源，百科摘要图可能是徽标，高德是 UGC。
+
+
+OFFICIAL_PAGE = {
+    "url": "https://zs.sztu.edu.cn/info/1086/4169.htm",
+    "title": "润园湖",
+    "reason": "official_page",
+}
+
+
+def test_public_site_hands_over_the_link_at_once_when_the_official_page_has_several_pictures(
+    monkeypatch,
+):
+    """官网说"这一页好几张，分不清哪张是它" —— 这就是结论，别再换地方猜。"""
+    monkeypatch.setattr(
+        travel,
+        "_official_photo",
+        lambda name, city="": (
+            None,
+            "网页图片：这一页有 3 张合格大图，无法确定哪张是它",
+            {**OFFICIAL_PAGE, "count": 3},
+        ),
+    )
+    called: list[str] = []
+    monkeypatch.setattr(
+        _baike, "lookup_best", lambda *a, **_k: (called.append("baike"), (None, ""))[1]
+    )
+
+    photo, note, link = travel._spot_photo_ex("深圳大学图书馆", "深圳")
+    assert photo is None
+    assert link["count"] == 3
+    assert "无法确定" in note
+    assert called == []  # 官网已经给出结论，不该再去问百科
+
+
+def test_public_site_keeps_a_collage_page_as_fallback_not_as_the_answer(monkeypatch):
+    """官网"有页、但配图是拼图"只是兜底 —— 还要接着问百科，别把好图挡在外面。
+
+    实测踩过：「深圳大学图书馆」的官网先命中一页"使用指南视频"，图是播放器缩略图；
+    当场就把这页当答案，结果百科/高德里明明有实景图，用户却只拿到一个链接。
+    """
+    monkeypatch.setattr(
+        travel,
+        "_official_photo",
+        lambda name, city="": (None, "官网有这一页，但配图是一张拼图", {**OFFICIAL_PAGE, "count": 0}),
+    )
+    called: list[str] = []
+    monkeypatch.setattr(
+        _baike, "lookup_best", lambda *a, **_k: (called.append("baike"), (None, "no entry"))[1]
+    )
+
+    photo, note, link = travel._spot_photo_ex("深圳技术大学人工湖", "深圳")
+    assert called == ["baike"]  # 继续问了百科
+    assert photo is None
+    assert link["url"] == OFFICIAL_PAGE["url"]
+    assert "拼图" in note
+
+
+def test_a_plain_scenic_spot_is_not_routed_to_the_official_site(monkeypatch):
+    """西湖没有"官网"，别为它白跑一趟官网搜索。"""
+    asked: list[str] = []
+    monkeypatch.setattr(
+        travel, "_official_photo", lambda name, city="": (asked.append(name), (None, "", None))[1]
+    )
+    monkeypatch.setattr(_baike, "lookup_best", lambda *_a, **_k: (None, "no entry"))
+
+    travel._spot_photo_ex("西湖", "杭州")
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("深圳技术大学人工湖", True),
+        ("深圳博物馆", True),
+        ("深圳大学图书馆", True),
+        ("深圳湾公园", False),  # 公园只有横幅图，图片搜索本来就更准
+        ("西湖", False),
+    ],
+)
+def test_which_names_count_as_public_sites(name, expected):
+    assert travel._is_public_site(name) is expected
+
+
+def test_blocked_link_keeps_its_own_reason_and_wording(monkeypatch):
+    """打不开的页面：链接照给，但话术不能混成「图分不清」。
+
+    模型同时看得到 `note` 和 `hint`，而 `hint` 更短、更容易照做。只写一种说法，
+    模型就会对着一页它根本没看见的网页编内容。
+    """
+    from agent_harness.tools import _webimg
+
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+    monkeypatch.setattr(
+        _webimg,
+        "find_photos",
+        lambda *_a, **_k: (
+            [],
+            "网页图片：搜到了这一页，但打不开（登录墙/反爬），没有取到图",
+            {
+                "url": _POST_LINK,
+                "title": "深技大人工湖怎么走 - 知乎",
+                "count": None,
+                "reason": "blocked",
+            },
+        ),
+    )
+
+    payload = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    assert payload["photos"] == []
+    assert payload["links"][0]["reason"] == "blocked"
+    assert payload["links"][0]["candidates"] is None
+    hint = payload["hint"]
+    assert "could not open" in hint
+    assert "could not tell which picture" not in hint
+
+
+def test_hint_covers_both_reasons_when_links_are_mixed(monkeypatch):
+    """一条链接定不下、另一条打不开时，两种说法都得给出来。"""
+    from agent_harness.tools import _webimg
+
+    _patch_baike(monkeypatch, None)
+    _patch_amap_poi(monkeypatch, "深圳技术大学人工智能学院")
+    monkeypatch.setattr(
+        _webimg,
+        "find_photos",
+        lambda *_a, **_k: (
+            [],
+            "网页图片：一页定不下、一页打不开",
+            {
+                "url": _POST_LINK,
+                "title": "深技大校园随手拍",
+                "count": 2,
+                "reason": "multiple_images",
+            },
+        ),
+    )
+
+    payload = json.loads(travel.spot_photos("深圳技术大学人工湖", "深圳"))
+    hint = payload["hint"]
+    assert "could not tell which picture" in hint
+
+
+# ----------------------------------------------------------------------
+# 8) 冷却按图片内容算，不按地址（2026-11-11 用户："取过的图要有冷却"）
+# ----------------------------------------------------------------------
+# 原先 `_shown_at` 记的是 `photo["origin"]`。同一张图从百科、高德、帖子三个
+# 入口进来是三个地址，图床再加个签名参数又变一次 —— 按地址记等于没记。
+
+
+def test_photo_key_follows_content_not_address(tmp_path, monkeypatch):
+    """两个不同地址、同样的字节 → 同一个键。"""
+    monkeypatch.setattr(_images, "ASSET_DIR", tmp_path)
+    (tmp_path / "from-baike.jpg").write_bytes(JPEG)
+    (tmp_path / "from-amap.jpg").write_bytes(JPEG)
+
+    a = travel._photo_key({"url": "/assets/spots/from-baike.jpg", "origin": "https://a/1.jpg"})
+    b = travel._photo_key({"url": "/assets/spots/from-amap.jpg", "origin": "https://b/2.jpg"})
+
+    assert a == b, "同一张图换了地址也要认出来"
+    assert a.startswith("sha1:")
+
+
+def test_photo_key_differs_for_different_content(tmp_path, monkeypatch):
+    monkeypatch.setattr(_images, "ASSET_DIR", tmp_path)
+    (tmp_path / "a.jpg").write_bytes(JPEG)
+    (tmp_path / "b.png").write_bytes(PNG)
+
+    a = travel._photo_key({"url": "/assets/spots/a.jpg", "origin": "https://a/1.jpg"})
+    b = travel._photo_key({"url": "/assets/spots/b.png", "origin": "https://b/2.png"})
+
+    assert a != b
+
+
+def test_photo_key_falls_back_to_origin_when_file_is_gone(tmp_path, monkeypatch):
+    """文件被清理时退回地址：宁可少拦一次，也不能抛。"""
+    monkeypatch.setattr(_images, "ASSET_DIR", tmp_path)
+
+    key = travel._photo_key({"url": "/assets/spots/gone.jpg", "origin": "https://a/1.jpg"})
+
+    assert key == "https://a/1.jpg"
+
+
+def test_same_picture_from_two_sources_is_shown_once(tmp_path, monkeypatch):
+    """百科给的和帖子给的是同一张照片时，第二次不该再出现。"""
+    monkeypatch.setattr(_images, "ASSET_DIR", tmp_path)
+    (tmp_path / "x.jpg").write_bytes(JPEG)
+    (tmp_path / "y.jpg").write_bytes(JPEG)
+
+    def _once(name, city="", theme="", want=1, parent=""):
+        photo = {
+            "url": f"/assets/spots/{'x.jpg' if name == '第一次' else 'y.jpg'}",
+            "origin": f"https://{'baike' if name == '第一次' else 'post'}/p.jpg",
+            "source": "百度百科",
+            "markdown": "![]()",
+        }
+        return [photo], "", None
+
+    monkeypatch.setattr(travel, "_spot_photos_ex", _once)
+    # 同一轮内 15 秒的宽限是给"先 poi_info、再 spot_photos"那种连调用的；
+    # 这里验的是**跨轮**冷却，把宽限归零。
+    monkeypatch.setattr(travel, "_SAME_TURN_GRACE_S", 0.0)
+
+    first = json.loads(travel.spot_photos("第一次", "深圳"))
+    second = json.loads(travel.spot_photos("第二次", "深圳"))
+
+    assert len(first["photos"]) == 1
+    assert second["photos"] == []
+    assert second["skipped"] == ["第二次"]
+
+
+# ----------------------------------------------------------------------
+# 9) 用户只要链接时，直接给页面（2026-11-11 用户：'特别提出要链接时就直接给相关链接'）
+# ----------------------------------------------------------------------
+# 这一档以前不存在：要么给图，要么报"没找到"。可是用户没要图时，
+# 下载失败、视觉判否都不该让一个**确实存在**的页面消失。
+
+
+def test_links_only_hands_over_pages_and_no_pictures(monkeypatch):
+    from agent_harness.tools import _webimg
+
+    called: list[str] = []
+
+    def _page(name, city="", **k):
+        called.append(name)
+        return {
+            "url": "https://www.lib.szu.edu.cn/",
+            "title": "深圳大学图书馆",
+            "count": None,
+            "reason": "page",
+        }
+
+    monkeypatch.setattr(_webimg, "find_page", _page)
+    monkeypatch.setattr(
+        travel, "_spot_photos_ex", lambda *a, **k: pytest.fail("不该去取图")
+    )
+
+    payload = json.loads(travel.spot_photos("深圳大学图书馆", "深圳", links_only=True))
+
+    assert called == ["深圳大学图书馆"]
+    assert payload["photos"] == []
+    assert payload["links"][0]["url"] == "https://www.lib.szu.edu.cn/"
+    assert payload["links"][0]["reason"] == "page"
+    # 没打开过页面，就不知道里面有几张图 —— 必须是 None，不是 0
+    assert payload["links"][0]["candidates"] is None
+    assert "links" in payload["hint"].lower() and "image" in payload["hint"].lower()
+
+
+def test_links_only_says_so_when_no_page_exists(monkeypatch):
+    from agent_harness.tools import _webimg
+
+    monkeypatch.setattr(_webimg, "find_page", lambda *a, **k: None)
+
+    payload = json.loads(travel.spot_photos("某不存在的地方", "深圳", links_only=True))
+
+    assert payload["photos"] == [] and "links" not in payload
+    assert payload["missing"] == ["某不存在的地方"]
+    assert "never invent" in payload["hint"]
+
+
+def test_page_kind_and_reason_stay_distinct_for_link_only():
+    """`page` 和 `blocked` 必须分开：一个是"没去取图"，一个是"取不到图"。"""
+    from agent_harness.tools import _webimg
+
+    assert _webimg._page_kind("https://zhuanlan.zhihu.com/p/1") == "link"
+    assert _webimg._site_root("https://www.lib.szu.edu.cn/help/guide/x") == (
+        "https://www.lib.szu.edu.cn/"
+    )
+
+
+def test_guide_page_sinks_below_a_real_article():
+    from agent_harness.tools import _webimg
+
+    ordered = _webimg._prefer_readable_pages(
+        [
+            "https://www.lib.szu.edu.cn/help/guide/videos/02",
+            "https://www.lib.szu.edu.cn/news/reading-room",
+        ]
+    )
+
+    assert ordered[0].endswith("/news/reading-room"), "教程页要沉底，不是删掉"
+
+
+def test_student_essay_page_is_not_a_usable_link():
+    """《游深圳博物馆》小学作文：标题里有完整地名，但正文是学生习作。"""
+    from agent_harness.tools import _webimg
+
+    items = [
+        {
+            "title": "游深圳博物馆小学作文",
+            "url": "https://www.kxl100.com/zuowen/show/x.html",
+        }
+    ]
+    pool: list[str] = []
+    pages = _webimg._collect_pages(
+        items, "深圳博物馆", official_only=False, link_pool=pool
+    )
+
+    assert pages == [] and pool == []
+
+
+def test_note_counts_what_is_actually_delivered(tmp_path, monkeypatch):
+    """冷却挡掉一张之后，`notes` 不能还写着"凑到 2 张"却只贴 1 张。
+
+    2026-11-12 实测：区域图集第二次提问返回 1 张，`notes` 却写"凑到 2 张（要 5 张）"。
+    模型会照抄这句话，然后贴出一张 —— 数字对不上就是自相矛盾。
+    """
+    monkeypatch.setattr(_images, "ASSET_DIR", tmp_path)
+    for name in ("a.jpg", "b.jpg", "c.png"):
+        (tmp_path / name).write_bytes(JPEG if name.endswith(".jpg") else PNG)
+
+    def _two(name, city="", theme="", want=1, parent=""):
+        files = ["a.jpg", "b.jpg"] if name == "第一次" else ["a.jpg", "c.png"]
+        photos = [
+            {
+                "url": f"/assets/spots/{f}",
+                "origin": f"https://x/{f}",
+                "source": "网页（sz.bendibao.com）",
+                "markdown": "![]()",
+            }
+            for f in files
+        ]
+        return photos, "网页图片：凑到 2 张符合的实拍图（要 5 张）", None
+
+    monkeypatch.setattr(travel, "_spot_photos_ex", _two)
+    monkeypatch.setattr(travel, "_SAME_TURN_GRACE_S", 0.0)
+
+    travel.spot_photos("第一次", "深圳", count=5)
+    second = json.loads(travel.spot_photos("第二次", "深圳", count=5))
+
+    assert len(second["photos"]) == 1, "a.jpg 刚给过、c.png 是新的"
+    note = second["notes"]["第二次"]
+    assert "1 张刚给你看过" in note, note
+
+
+# --------------------------------------------------------------------------- #
+# point 契约：一个地点 = 一个 point，(region, spot) 必填
+# --------------------------------------------------------------------------- #
+
+
+def _record_points(monkeypatch, calls):
+    """替身：记录每个 point 拿到的 (spot, region, parent, want)，回一张图。"""
+
+    def _ex(name, city="", theme="", want=1, parent=""):
+        calls.append((name, city, parent, want))
+        url = f"/assets/spots/{name}.jpg"
+        return (
+            [
+                {
+                    "url": url,
+                    "origin": f"https://x/{name}.jpg",
+                    "source": "百度百科",
+                    "markdown": f"![{name}]({url})",
+                }
+            ],
+            "",
+            None,
+        )
+
+    monkeypatch.setattr(travel, "_spot_photos_ex", _ex)
+
+
+def test_points_carry_their_own_region_and_get_one_picture_each(monkeypatch):
+    """一条回复横跨两个城市时，每个 point 带自己的 region —— 全局 city 表达不了。"""
+    calls: list[tuple] = []
+    _record_points(monkeypatch, calls)
+
+    payload = json.loads(
+        travel.spot_photos(
+            points=[
+                {"region": "北京", "spot": "故宫太和殿"},
+                {"region": "香港", "spot": "星光大道"},
+            ]
+        )
+    )
+
+    assert calls == [("故宫太和殿", "北京", "", 1), ("星光大道", "香港", "", 1)]
+    assert [p["name"] for p in payload["photos"]] == ["故宫太和殿", "星光大道"]
+    assert [p["region"] for p in payload["photos"]] == ["北京", "香港"]
+
+
+def test_viewpoints_of_a_scenic_area_are_separate_points(monkeypatch):
+    """景区内的观光点各自走一遍 point，parent 指回景区，各出一张。"""
+    calls: list[tuple] = []
+    _record_points(monkeypatch, calls)
+
+    payload = json.loads(
+        travel.spot_photos(
+            points=[
+                {"region": "杭州", "spot": "断桥残雪", "parent": "西湖"},
+                {"region": "杭州", "spot": "苏堤春晓", "parent": "西湖"},
+                {"region": "杭州", "spot": "雷峰塔", "parent": "西湖"},
+            ]
+        )
+    )
+
+    assert calls == [
+        ("断桥残雪", "杭州", "西湖", 1),
+        ("苏堤春晓", "杭州", "西湖", 1),
+        ("雷峰塔", "杭州", "西湖", 1),
+    ]
+    assert len(payload["photos"]) == 3
+    assert {p["parent"] for p in payload["photos"]} == {"西湖"}
+
+
+def test_count_cannot_multiply_across_points(monkeypatch):
+    """多个 point 时 count 必须失效：否则 3 个点 × 5 张 = 15 张。"""
+    calls: list[tuple] = []
+    _record_points(monkeypatch, calls)
+
+    travel.spot_photos(
+        points=[
+            {"region": "杭州", "spot": "断桥残雪", "parent": "西湖"},
+            {"region": "杭州", "spot": "苏堤春晓", "parent": "西湖"},
+            {"region": "杭州", "spot": "雷峰塔", "parent": "西湖"},
+        ],
+        count=5,
+    )
+
+    assert [call[3] for call in calls] == [1, 1, 1]
+
+
+def test_a_single_viewpoint_does_not_take_count(monkeypatch):
+    """景区里的**一个**点位也不是"多机位"：count 同样不生效。"""
+    calls: list[tuple] = []
+    _record_points(monkeypatch, calls)
+
+    travel.spot_photos(
+        points=[{"region": "杭州", "spot": "断桥残雪", "parent": "西湖"}], count=5
+    )
+
+    assert calls == [("断桥残雪", "杭州", "西湖", 1)]
+
+
+def test_an_image_on_the_same_site_is_allowed_even_on_a_private_ip(monkeypatch):
+    """校园网里官网常解析到 10.x —— 页面已经打开了，它的图就不该被"公网"判死。
+
+    2026-11-13 实测：``www.sztu.edu.cn`` → ``10.11.154.80``，
+    ``public_host`` 判私有，4 张候选全部 "host not allowed"，用户看到的是
+    "找到了但下载失败"。同站放行的前提是**这个页面本身已经抓过**，不扩大访问面。
+    """
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+    monkeypatch.setattr(_images, "public_host", lambda host: False)
+
+    url, error = _images.localize(
+        "https://zs.sztu.edu.cn/__local/a.jpg",
+        allow_any=True,
+        trusted_host="zs.sztu.edu.cn",
+    )
+    assert error is None and url and url.startswith("/assets/spots/")
+
+    # 换了站在同样条件下仍然拒绝：放行只对"同一个站"有效
+    url, error = _images.localize(
+        "https://evil.example/a.jpg",
+        allow_any=True,
+        trusted_host="zs.sztu.edu.cn",
+    )
+    assert url is None and "host not allowed" in error
+
+
+def test_an_image_on_the_same_site_is_allowed_even_on_a_private_ip(monkeypatch):
+    """校园网里官网常解析到 10.x —— 页面已经打开了，它的图就不该被"公网"判死。
+
+    2026-11-13 实测：``www.sztu.edu.cn`` → ``10.11.154.80``，
+    ``public_host`` 判私有，4 张候选全部 "host not allowed"，用户看到的是
+    "找到了但下载失败"。同站放行的前提是**这个页面本身已经抓过**，不扩大访问面。
+    """
+    _patch_images(monkeypatch, _ImgResp(JPEG))
+    monkeypatch.setattr(_images, "public_host", lambda host: False)
+
+    url, error = _images.localize(
+        "https://zs.sztu.edu.cn/__local/a.jpg",
+        allow_any=True,
+        trusted_host="zs.sztu.edu.cn",
+    )
+    assert error is None and url and url.startswith("/assets/spots/")
+
+    # 换了站在同样条件下仍然拒绝：放行只对"同一个站"有效
+    url, error = _images.localize(
+        "https://evil.example/a.jpg",
+        allow_any=True,
+        trusted_host="zs.sztu.edu.cn",
+    )
+    assert url is None and "host not allowed" in error
+
+
+# --------------------------------------------------------------------------- #
+# 说话方式：内部规矩与技术细节不许出现在用户面前
+# --------------------------------------------------------------------------- #
+
+
+def test_the_assistant_has_a_name_and_a_warm_voice():
+    """用户 2026-11-13 定的：应用叫「旅小游」，语气要天真可爱、有"人味"。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "旅小游" in prompt
+    assert "语气词" in prompt
+    # 示例要有，否则模型只会"亲切地"说套话
+    assert "你好呀" in prompt
+    assert "找到啦" in prompt
+
+
+def test_internal_rules_are_marked_as_not_for_the_user():
+    """张数上限、图源名、反爬这类内部信息，只给模型看，不许说给用户。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "永远不要出现在回答里" in prompt
+    assert "不要对用户说" in prompt  # 5 张上限那一条
+    # 图源与画面标签不许出现在回答里
+    assert "不要报图片来源" in prompt
+    assert "第二张是夜景" in prompt
+    # 没图时用软话，不解释技术原因
+    assert "这次没找到合适的图呀" in prompt
+    assert "不要解释为什么没图" in prompt
+
+
+def test_asking_for_more_just_reruns_the_chain():
+    """用户说"再来些"时直接重跑，不绕弯、不先解释"上次发过了"。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "再来些" in prompt
+    assert "直接照做" in prompt
+    # 2026-11-16：再来一张走 repeat=true，由工具优先换角度；复用时必须如实说
+    assert "repeat=true" in prompt
+    assert "没有新的角度" in prompt or "没有新角度" in prompt
+
+
+# ----------------------------------------------------------------------
+# city 不再必填（2026-11-16：只传 points 时被注册表 0 秒拒绝）
+# ----------------------------------------------------------------------
+
+
+def test_schema_does_not_require_city():
+    from agent_harness.tools import build_default_registry
+
+    spec = build_default_registry().get("spot_photos")
+    assert spec.parameters.get("required") == []
+
+
+def test_points_pass_the_registry_gate_without_city(monkeypatch):
+    """推荐写法 `points` 自带 region，不该再被 `MissingArguments: ['city']` 秒拒。
+
+    这是用户实测「× 找图片 · 0s」的直接回归锚点 —— 必须走 registry，
+    直调函数绕过了那道校验，测不出这个 bug。
+    """
+    from agent_harness.tools import build_default_registry
+
+    monkeypatch.setattr(
+        travel,
+        "_spot_photos_ex",
+        lambda name, city="", theme="", want=1, parent="": (
+            [
+                {
+                    "url": "/assets/spots/ok.jpg",
+                    "origin": "https://x/ok.jpg",
+                    "caption": name,
+                    "markdown": f"![{name}](/assets/spots/ok.jpg)",
+                }
+            ],
+            "",
+            None,
+        ),
+    )
+
+    out = json.loads(
+        build_default_registry().execute(
+            "spot_photos",
+            json.dumps({"points": [{"region": "深圳", "spot": "深圳湾公园"}]}),
+        )
+    )
+    assert "error" not in out
+    assert len(out["photos"]) == 1
+
+
+def test_names_without_city_tell_the_model_to_add_region():
+    """旧写法只给 names 时，给的是可自纠的错误，不是"缺参数"的死胡同。"""
+    from agent_harness.tools import build_default_registry
+
+    out = json.loads(
+        build_default_registry().execute(
+            "spot_photos", json.dumps({"names": "西湖"})
+        )
+    )
+    assert "error" in out
+    assert "region" in out["error"]
+

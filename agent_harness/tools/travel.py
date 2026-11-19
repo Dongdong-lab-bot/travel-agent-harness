@@ -31,16 +31,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
-import threading
 import time
 from datetime import datetime
 from typing import Any
 
+from agent_harness import photo_budget, photo_gate, photo_shown
 from agent_harness.registry import tool
-from agent_harness.tools import _amap, _baike, _geo, _images, _webimg
+from agent_harness.tools import _amap, _baike, _geo, _images, _vision, _webimg
 from agent_harness.tools._http import err
 from agent_harness.tools._http import TIMEOUT
 from agent_harness.tools._http import build_session
@@ -829,53 +830,114 @@ def _locate(name: str, city: str) -> tuple[dict[str, Any] | None, str, str]:
 #:
 #: 背景（2026-11-08）：先问"香港有哪些景点"、再单独问"维多利亚港"，
 #: 同一张图连着出现两次 —— 观感上像"你只有这一张图"。
-#: 按**原始图床地址**记，因为同一张图换个标题还是同一个 URL。
+#:
+#: 记的是**图片内容摘要**（``_photo_key``），不是地址：同一张图从百科、高德、
+#: 帖子进来有三个地址，图床换个签名参数又是第四个，按地址记等于没记。
+#:
+#: **2026-11-16 起，记录本身交给 ``photo_shown``**：它按"一轮回复"作用域，
+#: 每轮从历史正文重建 —— 工具返回过但模型没贴进回答的图不算看过，会话之间
+#: 也不互相压制。这里的三个名字只是 fallback 别名（脚本/单测没有 begin() 时
+#: 才用到），既有测试直接改 ``_shown_at`` 仍然有效。
 _SHOWN_TTL_S = 30 * 60
 
-_shown_at: dict[str, float] = {}
-_shown_lock = threading.Lock()
+_shown_at = photo_shown.FALLBACK_SHOWN
+#: 已展示过的**原图地址**（``origin``）。只用于选图阶段的"跳过"，见
+#: ``_recent_origins`` —— 冷却用的是内容摘要，这里解决的是"还没下载就得知情"。
+_shown_origins = photo_shown.FALLBACK_ORIGINS
+_shown_lock = photo_shown.FALLBACK_LOCK
+
+#: 本地文件 → 内容摘要。同一张图会被反复问"是不是刚发过"，摘要只算一次。
+_content_keys: dict[str, str] = {}
 
 
 #: 同一轮对话里"刚记上"的图不算重复（详见 ``_seen_recently``）。
 _SAME_TURN_GRACE_S = 15.0
 
 
-def _seen_recently(url: str, min_age: float = 0.0) -> bool:
-    """这张图在最近 ``_SHOWN_TTL_S`` 秒内展示过吗。
+def _photo_key(photo: dict[str, Any]) -> str:
+    """这张图的去重键：按**图片内容**算，不按地址。
+
+    ``_shown_at`` 原先键的是 ``photo["origin"]``（原始图床地址）。同一张图从百科、
+    高德、帖子三个入口进来是三个地址；图床再加个签名参数，地址又变一次 ——
+    冷却形同虚设。（2026-11-11 用户："取过的图要有冷却，短时间内不可重复出现"。）
+
+    本地文件名是 ``sha1(地址)[:16]``（``_images._cache_name``），所以它按**地址**
+    区分、不按内容。要真去重只能读文件算摘要 —— 这时图已经落盘，读一次 200KB
+    是毫秒级，且摘要会缓存，同一文件不会算第二遍。
+
+    文件读不到（被清理、或形状来自别处）就退回地址：**宁可少拦一次，不能崩**。
+    """
+    url = str(photo.get("url") or "")
+    origin = str(photo.get("origin") or "")
+    if not url:
+        return origin
+    cached = _content_keys.get(url)
+    if cached:
+        return cached
+    digest = ""
+    if url.startswith("/assets/spots/"):
+        path = _images.ASSET_DIR / url.rsplit("/", 1)[-1]
+        try:
+            if path.is_file():
+                digest = "sha1:" + hashlib.sha1(path.read_bytes()).hexdigest()[:16]
+        except OSError:  # 磁盘抖动不该让配图整条链崩掉
+            digest = ""
+    key = digest or origin or url
+    _content_keys[url] = key
+    return key
+
+
+def _asset_name(photo: dict[str, Any]) -> str:
+    """``/assets/spots/x.jpg`` → ``x.jpg``；不是本地图就给空串。
+
+    历史正文里只能看到文件名，所以"已展示"要同时按文件名查一份 —— 内容摘要
+    需要读盘，``photo_shown`` 不该依赖图片模块。
+    """
+    url = str(photo.get("url") or "")
+    if not url.startswith("/assets/spots/"):
+        return ""
+    return url.rsplit("/", 1)[-1]
+
+
+def _seen_recently(url: str, min_age: float = 0.0, file: str = "") -> bool:
+    """这张图在最近 ``_SHOWN_TTL_S`` 秒内**真的出现在回答里**过吗。
 
     ``min_age`` 用来放过"同一轮对话里刚记上的那一条"：模型常常先调 ``poi_info``
     拿到图、紧接着再调 ``spot_photos``，两次调用相隔不到几秒。若不加这个宽限，
     第二轮就会把自己上一秒记的图当成"刚展示过"，结果是整轮一张图都没有。
+
+    ``file`` 是文件名（``_asset_name``）。历史正文只能种文件名，内容摘要只能
+    在本轮算出来，两边都查才不会漏。
     """
-    if not url:
+    if not url and not file:
         return False
-    now = time.time()
-    with _shown_lock:
-        stamp = _shown_at.get(url)
-        if stamp is None:
-            return False
-        age = now - stamp
-        if age > _SHOWN_TTL_S:
-            _shown_at.pop(url, None)
-            return False
-        return age >= min_age
+    # 原图地址也算一条：同一张图换了本地文件名时，内容摘要对不上，但地址没变。
+    # （生产链路已改走 ``photo_gate``，这里保留给排查与既有用例。）
+    if url and photo_shown.origin_seen(url, _SHOWN_TTL_S, min_age):
+        return True
+    return photo_shown.seen(
+        photo_shown.tokens(url, file), min_age=min_age, ttl=_SHOWN_TTL_S
+    )
 
 
-def _remember_shown(url: str) -> None:
-    if not url:
-        return
-    now = time.time()
-    with _shown_lock:
-        _shown_at[url] = now
-        for key, stamp in list(_shown_at.items()):
-            if now - stamp > _SHOWN_TTL_S:
-                _shown_at.pop(key, None)
+def _remember_shown(url: str, origin: str = "", file: str = "") -> None:
+    """记下"本轮工具返回了这张图"。
+
+    有 ``begin()`` 时只进 ``claimed``（给"换角度"跳过用），**不**算已展示 ——
+    用户看到的是回答正文，工具返回只是准备。
+    """
+    photo_shown.mark(url, origin, file)
+
+
+def _recent_origins() -> set[str]:
+    """最近展示过的**原图地址**（冷却期内）。给选图阶段做"跳过"用。"""
+    return photo_shown.origins(_SHOWN_TTL_S)
 
 
 def reset_shown_cache() -> None:
     """清空"最近展示过"的记录（测试与"新会话"用）。"""
-    with _shown_lock:
-        _shown_at.clear()
+    photo_shown.reset()
+    _content_keys.clear()
 
 
 #: 百科摘要图"宽/高"低于这个值，就先当成**徽标**而不是实景照。
@@ -919,6 +981,82 @@ _INSTITUTION_HINTS = (
 _SQUARE_MIN_RATIO = 0.9
 _SQUARE_MAX_RATIO = 1.12
 
+#: "有官网的公众场所"：学校、博物馆、图书馆、场馆、医院、机关。
+#:
+#: 2026-11-11 用户的要求：**公众场所的直接信息与图片应当优先查询官网**。
+#: 这类地方有三个共同点 —— 有官方站点、官网会发它自己的图、而游记/点评里的
+#: 图多半是"门口打卡"或别人家的同名地方。对它们来说，官网是唯一一手图源。
+#:
+#: 与 ``_INSTITUTION_HINTS``（判徽标用，含"集团/公司"）刻意分开：那份是"名字像
+#: 机构就可能用徽标当摘要图"，这份是"值得为它多走一趟官网"。公园、景区没有列
+#: 进来 —— 它们官网往往只有一张横幅，而图片搜索对它们本来就很准，白多花两三次
+#: 搜索不划算。
+_PUBLIC_SITE_HINTS = (
+    "大学",
+    "学院",
+    "学校",
+    "中学",
+    "小学",
+    "幼儿园",
+    "图书馆",
+    "博物馆",
+    "美术馆",
+    "纪念馆",
+    "展览馆",
+    "科技馆",
+    "档案馆",
+    "文化馆",
+    "体育馆",
+    "体育场",
+    "剧院",
+    "音乐厅",
+    "医院",
+    "政府",
+    "法院",
+    "车站",
+    "机场",
+)
+
+
+def _is_public_site(name: str) -> bool:
+    """这个名字指向的东西是不是"有官网的公众场所"。"""
+    return any(hint in (name or "") for hint in _PUBLIC_SITE_HINTS)
+
+
+#: "一栋楼/一个馆"这类场景的尾字。判据是**对象词**（``深圳技术大学图书馆``
+#: 里的"图书馆"），不是整串名字。
+#:
+#: 为什么要把它们和"湖、草坪、广场"分开（2026-11-13 用户的原话是"细到具体的
+#: 校内场景时，直接带上具体场景重新走 public，重新去浏览器找"）：
+#:
+#: - 馆/楼/厅/院 有**自己的站点或栏目**：图书馆有 lib.xxx.edu.cn，博物馆有
+#:   自己的官网。官网里那些图才是"这个馆"，去全网搜只会搜到别的馆、以及本校
+#:   首页横幅。
+#: - 湖、草坪、广场是**校园里的景物**，没有独立站点。官网检索只会命中
+#:   「湖畔新楼」这类同名楼宇（实测：深技大「湖畔」返回的是新材料学院的
+#:   「湖畔新楼」），反而不如图片搜索准。
+_BUILDING_TAILS = (
+    "馆",
+    "楼",
+    "厅",
+    "院",
+    "殿",
+    "塔",
+    "阁",
+    "堂",
+    "中心",
+    "基地",
+    "校区",
+    "车站",
+    "机场",
+)
+
+
+def _is_building_scene(name: str) -> bool:
+    """这个名字是不是"一个馆/一栋楼"（→ 该去它自己的官网站点取图）。"""
+    obj = _webimg._split_place(name)[1] or (name or "")
+    return obj.endswith(_BUILDING_TAILS)
+
 #: 高德一次请求看几条 POI。加了名称硬校验以后只看第 1 条，会把"第 2 条才对"
 #: 的情况全丢成"没图"；同一份搜索额度，只是返回体大一点。
 _AMAP_PHOTO_POIS = 3
@@ -946,6 +1084,122 @@ def _looks_like_emblem(image: dict[str, Any], name: str = "") -> bool:
     return any(hint in (name or "") for hint in _INSTITUTION_HINTS)
 
 
+def _visual_ok(
+    remote: str, demand: dict[str, Any] | None = None
+) -> tuple[bool, str, str | None, dict[str, Any]]:
+    """下载看一眼：这张图配不配得上需求。``(可用, 原因, 本地路径, 标签)``。
+
+    **为什么必须下载之后才能判**：视觉能力吃的是像素，不是 URL。而"是不是实景
+    照片、有没有水、白天还是夜里"恰恰是 URL 和标题都给不出的信息 —— 官网那张
+    校园导览图的文件名是 ``1B1251.jpg``，它一个字都没透露自己是张地图。
+
+    下载失败/判定不可用时返回 ``True``：真正的下载错误留给后面统一报，
+    判定服务抖动更不该让配图功能瘫掉（最坏退化成改造前的行为）。
+
+    第四项是标签本身，调用方把它写进 ``photo["tags"]`` —— 排查"这张为什么
+    被留下"时，没有它只能靠猜。
+    """
+    if not remote:
+        return False, "", None, {}
+    try:
+        # ``shrink=True``：百科/高德的图也常有 4~5MB 的原图（实测 4.6MB），
+        # 3MB 硬闸会把它们直接拒掉，用户看到的是"找到了但太大拿不到"。
+        # 缩到 1920px 对聊天卡片毫无损失，还省一半流量。
+        local, _error = _images.localize(remote, shrink=True)
+    except Exception:  # noqa: BLE001 —— 下载层异常交给正式下载去报
+        return True, "", None, {}
+    if not local:
+        return True, "", None, {}
+    tags = _vision.describe(local)
+    ok, why = _vision.fits(tags, demand)
+    return ok, why, local, tags
+
+
+#: 高德一个点位最多试几张图。photos[] 通常 5~8 张，第一张大多是门脸/招牌，
+#: 第二张才轮到用户拍的环境 —— 只取 ``[0]`` 是"福田夜景给白天图"的一半原因。
+_AMAP_PHOTO_CHOICES = 2
+
+#: 用户要多张（多机位）时，**同一个来源**最多给几张。2026-11-12 定的规则：
+#: 每个节点最多两张，防止一层把五张全占满 —— 用户要的是"这个地点长什么样"，
+#: 不是"高德的图库里有什么"。
+_MAX_PHOTOS_PER_SOURCE = 2
+
+
+def _official_photo(
+    name: str,
+    city: str = "",
+    demand: dict[str, Any] | None = None,
+    browser: bool = False,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+    """**只问官网**要一张图：``(照片, 说明, 原页链接)``。
+
+    抽成独立函数有两个原因：一是 ``_spot_photo_ex`` 里要用它把官网提到最前面，
+    二是这段"调 webimg、拆 2/3 元组、包 markdown"的样板代码本来就有两份。
+    """
+    try:
+        result = _webimg.find_photos(
+            name,
+            city,
+            want=1,
+            with_link=True,
+            official_first=True,
+            demand=demand,
+            browser_fallback=browser,
+        )
+    except TypeError:
+        # 测试桩可能是旧的 ``find_photos(name, city, ...)`` 签名，不带新开关
+        try:
+            result = _webimg.find_photos(
+                name, city, want=1, with_link=True, demand=demand
+            )
+        except Exception as exc:  # noqa: BLE001
+            return None, f"官网配图异常：{type(exc).__name__}", None
+    except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
+        return None, f"官网配图异常：{type(exc).__name__}", None
+
+    found = result[0] if result else []
+    note = str(result[1]) if len(result) > 1 else ""
+    candidate = result[2] if len(result) > 2 else None
+    link = None
+    if isinstance(candidate, dict) and str(candidate.get("url") or "").startswith(
+        "https://"
+    ):
+        link = candidate
+    if found:
+        photo = dict(found[0])
+        photo["markdown"] = _photo_markdown(photo)
+        return photo, "", None
+    return None, note, link
+
+
+def _point_matches(title: str, subject: str, parent: str = "") -> bool:
+    """``title`` 是否**确定**是「``parent`` 里的 ``subject``」。
+
+    只校验 ``subject`` 不够（2026-11-13 实测）：问「雷峰塔 · 地宫」时，高德
+    ``place/text`` 排序第一是「东方文化园-万佛金塔地宫」—— 那是萧山另一个
+    景点，名字里确实有"地宫"，旧判据一路放行，用户看到的是一座他没问的塔。
+
+    所以二级 point 多一条铁律：**父景点必须同时出现在名字里**。
+    一级 point（没有 parent）不受影响，行为与以前一致。
+
+    仍然只是"名字层面"的证据，不做语义推理：名字对不上就跳过，宁可没图。
+    """
+    if not _webimg.name_matches(title, subject):
+        return False
+    # 机构前缀必须对上（2026-11-13 实测）：问「深圳技术大学湖畔」，高德排序
+    # 第一是「南方科技大学湖畔书院」—— 名字里"科技大学湖畔"六个字连着对得上，
+    # 尾串「湖畔」也对得上，两道旧判据全票通过，于是另一个学校的湖被当成深技大的。
+    # 只要 subject 能切成「机构 + 对象」，机构名就必须出现。
+    org, obj = _webimg._split_place(subject)
+    if org and obj and not _webimg._org_in(title, org):
+        return False
+    if not parent:
+        return True
+    norm_title = _webimg._norm_name(title)
+    norm_parent = _webimg._norm_name(parent)
+    return bool(norm_parent) and norm_parent in norm_title
+
+
 def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
     """取一张图（旧签名，语义不变）。需要"没图但有原帖"时用 `_spot_photo_ex`。"""
     photo, note, _link = _spot_photo_ex(name, city)
@@ -953,9 +1207,17 @@ def _spot_photo(name: str, city: str = "") -> tuple[dict[str, Any] | None, str]:
 
 
 def _spot_photo_ex(
-    name: str, city: str = ""
+    name: str, city: str = "", theme: str = "", parent: str = ""
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
     """尽力而为取**一张**景点图，返回 ``(图片, 说明, 原帖链接)``。
+
+    ``parent`` 是**父景点**（2026-11-12 新增）：问「西湖的断桥残雪」时，
+    ``name="断桥残雪"``、``parent="西湖"``。它不参与取名，只做两件事：
+
+    1. 让检索词带上父景点（``杭州西湖断桥残雪``），把"外地那座断桥"挤下去；
+    2. 给网页那一层一个**硬锚点** —— 标题/正文里没有"西湖"的页面一律不采纳。
+       同名观光点（断桥、观景台、玻璃栈道）各地都有，视觉模型又核不了
+       "这是不是同一座"，只能靠地名同现来担保。
 
     三者互斥：拿到图 → 链接为 None；只有"帖子对得上、但帖里图太多定不下来"
     → 图片为 None 且链接有值；两样都没有 → 都是 None。
@@ -968,6 +1230,10 @@ def _spot_photo_ex(
     - 高德要有 ``city`` 才能走 ``place/text``，一次 1 个搜索额度（个人 100 次/日，
       很紧），所以只在前一条**没图**时才兜一次，并且必须带城市；
     - 网页兜底最慢（1~15 秒），只在前面都没结果时才走。
+
+    **机构类例外**（学校 / 博物馆 / 图书馆 / 场馆…）：官网提到最前面，见
+    ``_is_public_site``。这类地方官网是一手图源，百科那层最容易给成校徽/馆徽。
+    排序变成 **官网 → 百科 → 高德 → 游记**，代价是多 2~3 次搜索、1~4 秒。
 
     **永不抛异常、永不把错误往上冒**：配图是附加信息，拿不到就返回一句原因，
     由调用方放进 ``images_note``。这与 ``_locate()`` 是同一套态度 ——
@@ -985,12 +1251,106 @@ def _spot_photo_ex(
     baike_title = ""
     poi_title = ""
     link: dict[str, Any] | None = None
+    # 这个名字要求什么样的图：问"人工湖"就要看见水，问"夜景"就不能是白天。
+    # 推断不出就是空 dict —— 只做形态闸，不额外挑刺。
+    #
+    # ``theme`` 是模型**显式**传下来的需求词，必须拼进来：用户问"福田区夜景"时，
+    # 模型会把它拆成"市民中心、平安金融中心…"几个地标，拆分那一刻"夜景"两个字
+    # 就蒸发在工作记忆里了 —— 实测四张白天的地标图全被放行，模型还在回答里
+    # 编了一句"工具已经把白天的图拦下来了"。名字猜不出的，只能靠参数带下来。
+    demand = _vision.demand_from_name(f"{name} {theme}".strip() if theme else name)
+    # **需求词要从事问卷里剥掉**：问"深圳福田区夜景"，该去搜的是"深圳福田区"。
+    # 整串丢进百科/高德/图片搜索只会零结果（现实中没人给照片起名叫"福田区夜景"，
+    # 人家写的是"CBD 夜色""市民中心灯光"）。
+    subject = _vision.strip_demand_words(name) or name
+    photo_tags: dict[str, Any] = {}
+    baike_tags: dict[str, Any] = {}
+    #: 百科那张被视觉判否了吗 —— 判否之后不许在"兜底退回百科"那一步复活
+    baike_rejected = False
+    # 官网"有页面、但配图是拼图/挑不出那张"时的链接。它是**兜底**，不是结论：
+    # 官网页质量参差不齐（实测「深圳大学图书馆」先命中的是"使用指南视频"页，
+    # 图是播放器缩略图），一上来就把链接当答案，会把百科、高德的好图挡在外面。
+    official_fallback: dict[str, Any] | None = None
+
+    # 区域/主题（"福田区夜景"）：**不进百科、不进高德**，直接去专题文章。
+    #
+    # 为什么这两层在这里没有意义：行政区词条给的是区划图，高德搜"福田区"命中的
+    # 是行政区 POI —— 两层都答不了"这片区的夜景"，只会抢先交出一张白天的图
+    # （2026-11-11 实测：问福田区夜景，回的是市民中心大晴天照片）。它们不仅没用，
+    # 还占着"先到先得"的位置把后面的好图挡住。
+    #
+    # 另一个理由是高德额度：``place/text`` 一次吃 1 个搜索额度（个人 100 次/日），
+    # 花在一个必然答错的查询上最亏。
+    if _webimg.need_shape(name) == "region" and not _is_public_site(name):
+        try:
+            result = _webimg.find_photos(
+                subject,
+                city,
+                want=1,
+                with_link=True,
+                demand=demand,
+                theme=theme,
+                shape="region",
+            )
+        except TypeError:
+            # 测试桩是旧的 ``find_photos(name, city, want=, with_link=, demand=)``
+            # 签名，不接受 theme/shape —— 当作没有区域通道，落回普通路径。
+            result = None
+        except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
+            result = ([], f"区域配图异常：{type(exc).__name__}")
+        if result is not None:
+            got = result[0] if result else []
+            region_note = str(result[1]) if len(result) > 1 else ""
+            candidate = result[2] if len(result) > 2 else None
+            if got:
+                photo = dict(got[0])
+                photo["markdown"] = _photo_markdown(photo)
+                return photo, "", None
+            return (
+                None,
+                region_note,
+                candidate if isinstance(candidate, dict) else None,
+            )
+
+    # 机构类（学校 / 博物馆 / 图书馆 / 场馆…）：**官网优先**。
+    # 2026-11-11 用户定的规矩：公众场所的直接信息与图片先查官网。
+    # 官网拿到图就发；官网说"这一页好几张，分不清哪张是它"就直接交链接
+    # （官方都定不下来的，二手更糟）；官网只是"有页没图"，继续往下问。
+    if _is_public_site(name):
+        try:
+            # ``browser_spots`` 只对"一个馆/一栋楼"开：那些站点多是 JS 渲染，
+            # 静态 HTML 里没有正文图（见 ``_is_building_scene``）。
+            official, official_note, official_link = _official_photo(
+                subject, city, demand, browser=_is_building_scene(name)
+            )
+        except TypeError:
+            # 测试桩可能是旧的 ``_official_photo(name, city)`` 两参数签名
+            official, official_note, official_link = _official_photo(subject, city)
+        if official:
+            return official, "", None
+        if official_link:
+            if int(official_link.get("count") or 0) >= 2:
+                return None, official_note, official_link
+            official_fallback = official_link
+        elif official_note:
+            note = official_note
 
     try:
-        info, lookup_error = _baike.lookup_best(name, city)
+        # 二级 point 用「父景点 + 点位」去问词条：单问"断桥残雪"通常也对，
+        # 但"观景台""玻璃栈道"这类泛名必须带上父景点才问得到正确的那一个。
+        query = f"{parent} {subject}".strip() if parent else subject
+        info, lookup_error = _baike.lookup_best(query, city)
         if lookup_error:
             note = f"百科查询失败：{lookup_error}"
         baike_title = str((info or {}).get("title") or "")
+        # 带父景点去问时，回来的词条**必须还是这个点位**：百科的模糊搜索会把
+        # "西湖 断桥残雪"匹配到"西湖"本身，再拿西湖的图冒充断桥。同时父景点也
+        # 得在词条名里 —— "太和殿"在北京故宫，也在沈阳故宫，少了这半条会把
+        # 另一座宫殿的图当成这一座（2026-11-13 同批修正）。
+        if parent and baike_title and not _point_matches(baike_title, subject, parent):
+            note = f"百科命中的是「{baike_title}」，与「{name}」不符，已跳过"
+            baike_title = ""
+            info = None
         image = (info or {}).get("image") or {}
         if isinstance(image, dict) and image.get("url"):
             baike_remote = str(image["url"])
@@ -1000,7 +1360,16 @@ def _spot_photo_ex(
         note = f"百科查询异常：{type(exc).__name__}"
 
     if baike_remote and not baike_emblem:
-        remote, source = baike_remote, baike_source
+        # 百科摘要图是"词条代表图"，不是"这个需求的图"：问福田夜景时它给的是
+        # 市民中心的大晴天照片（2026-11-11 截图）。所以这里也要过一遍视觉闸，
+        # 不通过就留给高德/网页层，而不是把白天的图顶上。
+        baike_ok, baike_why, _baike_local, baike_tags = _visual_ok(baike_remote, demand)
+        if baike_ok:
+            remote, source = baike_remote, baike_source
+            photo_tags = baike_tags
+        elif baike_why:
+            note = f"百科那张没采用（{baike_why}）"
+            baike_rejected = True
 
     # 百科那张是徽标、或者压根没图 → 再问高德要用户实拍。
     # 只有带 city 才问：``place/text`` 一次吃 1 个搜索额度（个人 100 次/日）。
@@ -1012,10 +1381,11 @@ def _spot_photo_ex(
     if not remote and city:
         try:
             payload, map_error = _amap.poi_search(
-                name, f"region({city},0)", page_size=_AMAP_PHOTO_POIS
+                subject, f"region({city},0)", page_size=_AMAP_PHOTO_POIS
             )
             if not map_error and payload and payload.get("status") == 0:
                 rejected: list[str] = []
+                rejected_visual: list[str] = []
                 for poi in payload.get("data") or []:
                     if not isinstance(poi, dict):
                         continue
@@ -1023,16 +1393,33 @@ def _spot_photo_ex(
                     if not photos:
                         continue
                     title = str(poi.get("title") or "")
-                    if not _webimg.name_matches(title, name):
+                    if not _point_matches(title, subject, parent):
                         rejected.append(title or "(无名点位)")
                         continue
-                    remote = str(photos[0])
+                    # photos[] 里第一张通常是门脸/招牌，用户拍的环境图在后面。
+                    # 逐张过视觉闸，取第一张对得上需求的 —— 只取 [0] 会让
+                    # "福田夜景"拿到白天的正面照。
+                    chosen = ""
+                    for shot in photos[:_AMAP_PHOTO_CHOICES]:
+                        shot_ok, _shot_why, _shot_local, shot_tags = _visual_ok(
+                            str(shot), demand
+                        )
+                        if shot_ok:
+                            chosen = str(shot)
+                            photo_tags = shot_tags
+                            break
+                    if not chosen:
+                        rejected_visual.append(title or "(无名点位)")
+                        continue
+                    remote = chosen
                     source = "高德地图"
                     poi_title = title
                     break
                 else:
                     if rejected:
                         note = f"高德返回的点位「{rejected[0]}」与名称不符，已跳过"
+                    elif rejected_visual:
+                        note = note or "高德该点位的图对不上需求（不是夜景/没水面），已跳过"
                     else:
                         note = note or "两家都没有配图（百科无摘要图、高德该点位无图片）"
             elif map_error and not note:
@@ -1044,7 +1431,18 @@ def _spot_photo_ex(
     # 这一步要搜一次 + 开一次浏览器（5~15 秒），所以只在"真没图"时才走。
     if not remote:
         try:
-            result = _webimg.find_photos(name, city, want=1, with_link=True)
+            # 锚点是 **[城市, 父景点]**，不是只有父景点：一级 point（只给城市）也
+            # 要求"城市 + 景点"同现。2026-11-12 的规矩是"没有地名绝不采纳"，
+            # 而 `find_photos` 内部会逐个校验，任一缺失即否决。城市为空时只剩
+            # 父景点，等价于旧行为。
+            result = _webimg.find_photos(
+                subject,
+                city,
+                want=1,
+                with_link=True,
+                demand=demand,
+                anchor=[city, parent],
+            )
         except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
             result = ([], f"网页配图异常：{type(exc).__name__}")
         found, web_error = result[0], result[1]
@@ -1062,15 +1460,23 @@ def _spot_photo_ex(
     # 连网页都没有 → 退回百科那张；哪怕是徽标，也比没有强。
     # 但"有原帖可给"时**不再拿徽标充数**：徽标不是用户问的那个东西，
     # 一句"帖里图太多分不清" + 链接，才是诚实的答案。
-    if not remote and baike_remote and not link:
+    #
+    # **视觉已经判否的那张不许在这里复活**（2026-11-11）：当初这一行把"白天
+    # 的百科图"重新捡了回来，等于前面刚拦住、后面又放行。
+    if not remote and baike_remote and not link and not baike_rejected:
         remote, source = baike_remote, baike_source
+        photo_tags = baike_tags
         poi_title, baike_title = "", ""
 
     if not remote:
-        return None, note or "该景点没有可用的配图", link
+        fallback = link or official_fallback
+        if link is None and official_fallback is not None:
+            extra = "官网有这一页，但配图是一张拼图/无法对应到单个场景"
+            note = f"{note}；{extra}" if note else extra
+        return None, note or "该景点没有可用的配图", fallback
 
     try:
-        local_url, image_error = _images.localize(remote)
+        local_url, image_error = _images.localize(remote, shrink=True)
     except Exception as exc:  # noqa: BLE001 —— 下载层异常也不许冒泡
         return None, f"图片下载异常：{type(exc).__name__}", link
     if local_url is None:
@@ -1090,6 +1496,8 @@ def _spot_photo_ex(
             if source == "百度百科"
             else "图片来自高德地图用户实拍，仅用于行程参考"
         ),
+        # 视觉标签，只用于排查"这张为什么被留下"（不进前端、不发给模型）
+        "tags": photo_tags or None,
     }
     photo["markdown"] = _photo_markdown(photo)
     return photo, "", None
@@ -1106,6 +1514,281 @@ def _photo_markdown(photo: dict[str, Any]) -> str:
     # 方括号里出现 `]` 会把语法提前截断，去掉最省事
     caption = caption.replace("[", "").replace("]", "").strip() or "景点图片"
     return f"![{caption}]({url})"
+
+
+def _make_photo(
+    local_url: str,
+    remote: str,
+    source: str,
+    name: str,
+    matched_name: str = "",
+    tags: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """把「已经下到本地的一张图」包装成配图字典（形状与 ``_spot_photo_ex`` 一致）。
+
+    抽出来是因为多机位那条路（高德补图 / 网页补图）会反复造同一种字典 ——
+    三处各写一遍，``credit`` 这种字段迟早会漏一处。
+    """
+    photo: dict[str, Any] = {
+        "url": local_url,
+        "source": source,
+        "origin": remote,
+        "caption": name,
+        "matched_name": matched_name or name,
+        # 百科/高德的图都不是 CC0，显示时把出处带上，别让模型当成"自有素材"
+        "credit": (
+            f"图片来自{source}，仅用于行程参考"
+            if source == "百度百科"
+            else "图片来自高德地图用户实拍，仅用于行程参考"
+        ),
+        # 视觉标签，只用于排查"这张为什么被留下"（不进前端、不发给模型）
+        "tags": tags or None,
+    }
+    photo["markdown"] = _photo_markdown(photo)
+    return photo
+
+
+def _amap_more_photos(
+    subject: str,
+    city: str,
+    demand: dict[str, Any] | None,
+    *,
+    limit: int = _MAX_PHOTOS_PER_SOURCE,
+    skip: set[str] | None = None,
+    parent: str = "",
+) -> list[dict[str, Any]]:
+    """同一个高德点位的**其他**照片（多机位）。
+
+    为什么这一层是多机位的主力：``photos[]`` 是同一 POI 下不同用户拍的，天然
+    就是"同一个地方的不同角度/不同时段"；而文章页里的多张图常混着同行的别的
+    景点，得靠标题和形态一张张猜。
+
+    代价是 1 次 ``place/text`` 额度（个人 100 次/日）—— 所以**只在用户明确要
+    多张时走**，日常单图那条路一次都不多花。
+
+    ``limit`` 会被压到 ``_MAX_PHOTOS_PER_SOURCE``：节点上限是**函数的约束**，
+    不能靠调用方自觉 —— 谁传个 5 进来，"每层最多两张"就当场失效了。
+    """
+    photos: list[dict[str, Any]] = []
+    limit = min(int(limit or 0), _MAX_PHOTOS_PER_SOURCE)
+    if not city or limit <= 0:
+        return photos
+    seen = set(skip or ())
+    try:
+        payload, map_error = _amap.poi_search(
+            subject, f"region({city},0)", page_size=_AMAP_PHOTO_POIS
+        )
+    except Exception:  # noqa: BLE001 —— 补图是附加功能，不许冒泡
+        return photos
+    if map_error or not payload or payload.get("status") != 0:
+        return photos
+    for poi in payload.get("data") or []:
+        if not isinstance(poi, dict):
+            continue
+        title = str(poi.get("title") or "")
+        # 与首图那条路同一条铁律：POI 名对不上就跳过（「人工智能学院」事故）。
+        # 二级 point 还要求父景点同现 —— 否则「雷峰塔·地宫」会拿到萧山
+        # 「东方文化园-万佛金塔地宫」的照片（2026-11-13 实测）。
+        if not _point_matches(title, subject, parent):
+            continue
+        shots = poi.get("photos") or []
+        if not isinstance(shots, list):
+            continue
+        for shot in shots[: _MAX_PHOTOS_PER_SOURCE * 3]:
+            remote = str(shot or "")
+            if not remote or remote in seen:
+                continue
+            ok, _why, local, tags = _visual_ok(remote, demand)
+            if not ok or not local:
+                continue
+            photo = _make_photo(local, remote, "高德地图", subject, title, tags)
+            # 高德这条也是出图路径之一：以前只靠 ``skip`` 剪枝，跨轮时 ``skip``
+            # 是空的，同一张实拍能从这儿重新流进来。
+            if not photo_gate.check(photo)[0]:
+                continue
+            seen.add(remote)
+            photos.append(photo)
+            if len(photos) >= limit:
+                return photos
+    return photos
+
+
+def _spot_photos_at_point(
+    name: str, city: str = "", theme: str = "", want: int = 1, parent: str = ""
+) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
+    """**一个地点**要多张（多机位）：先用原链路拿首图，再补同一主体的其他角度。
+
+    顺序刻意如此：首图来自 ``_spot_photo_ex`` —— 百科/官网/图搜那整套判据都走过，
+    是"这个地点本身"最可靠的一张；补图只为"多看几个角度"，2026-11-13 起**先走
+    网页图搜**（用户要的是"Edge 里那些图"），高德实拍退成补位，每层最多
+    ``_MAX_PHOTOS_PER_SOURCE`` 张。
+
+    与原链路的**结论**不冲突：原链路判出"帖里多图分不清"或"页面打不开"时，
+    直接交链接 —— "用户要多几张"不能把"分不清"变成"随便挑几张凑数"。
+    """
+    want = max(1, int(want or 1))
+    # 上一轮已经贴过的原图地址：选图时直接跳过，链路才会往下找没见过的。
+    # “再来些”之所以以前会答“没有新的”，就是因为这一步不存在 —— 链路把同样
+    # 那五张又算了一遍，然后被冷却逐张丢掉，最后一张不剩。
+    skip = _recent_origins()
+    first, note, link = _spot_photo_ex(name, city, theme, parent)
+    if first and str(first.get("origin") or "") in skip:
+        # 首图刚好是刚给过的那张：当它不存在，把名额让给新图。
+        first = None
+    if not first and link:
+        return [], note, link
+    photos = [first] if first else []
+
+    demand = _vision.demand_from_name(f"{name} {theme}".strip() if theme else name)
+    subject = _vision.strip_demand_words(name) or name
+    # ``skip`` 是"上一轮给过的原图地址"，``seen`` 是"这一轮已经拿到的"：
+    # 两者合起来才是这一轮**不能再用**的集合。只传 ``seen`` 等于没做去重 ——
+    # 实测"再来些"会把同样五张原样再贴一遍。
+    seen = set(skip) | {str(photo.get("origin") or "") for photo in photos}
+
+    web_note = ""
+    # "一个馆/一栋楼"才只认官网；湖、草坪、广场这类校园景物仍走通用图搜 ——
+    # 官网里它们没有独立页面，检索只会命中「湖畔新楼」这种同名楼宇。
+    official_only = _is_public_site(subject) and _is_building_scene(subject)
+    if len(photos) < want and official_only:
+        # **机构/校园里的具体场景：只从它自己的官网取，而且要开浏览器**
+        # （2026-11-13 用户的原话："细到具体的校内场景时，直接带上具体场景重新
+        # 走 public，重新去浏览器找"）。高校与图书馆的站点多是 JS 渲染，静态
+        # HTML 里没有正文图；而全网图搜回来的是**别的学校、别处的同名场馆**，
+        # 或者本校首页的横幅与栏目图标 —— 实测「深圳技术大学图书馆」多给的
+        # 四张里，一张是"新闻中心"栏目图、三张是招生网横幅。
+        #
+        # 所以这一类**不再回落到通用网页层**：宁可少给几张，也不拿校园横幅
+        # 冒充图书馆。少给了会照实写在 ``notes`` 里。
+        try:
+            found, official_note, official_link = _webimg.find_official_photos(
+                subject, city, want=want - len(photos), demand=demand, skip=seen
+            )
+        except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
+            found, official_note, official_link = [], "", None
+        for photo in found:
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            photo = dict(photo)
+            photo.setdefault("caption", name)
+            photo["markdown"] = _photo_markdown(photo)
+            photos.append(photo)
+            if origin:
+                seen.add(origin)
+        if not photos and isinstance(official_link, dict):
+            return [], official_note or note, official_link
+        if found:
+            web_note = official_note or web_note
+        elif not photos:
+            web_note = official_note or "官网里没有可用的大图"
+
+    if len(photos) < want and not official_only:
+        # **网页图搜排在补图第一位**（2026-11-13 用户定的）：他要的是"Edge 里
+        # 那些图"。高德一层只有 POI 评论区那几张，馆/湖这类点位常常 0 张；
+        # 图搜一次能给出同一地点不同角度的好几张。高德退成补位。
+        try:
+            found, web_note, web_link = _webimg.find_more_photos(
+                subject,
+                city,
+                want=want - len(photos),
+                demand=demand,
+                anchor=[city, parent],
+                skip=seen,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
+            found, web_note, web_link = [], f"网页配图异常：{type(exc).__name__}", None
+        for photo in found:
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            photo = dict(photo)
+            # ``_webimg`` 那一侧不拼 markdown（它只管"图能不能用"），
+            # 这里必须补上 —— 少一行就是模型拿到一张没有 `markdown` 的图。
+            photo.setdefault("caption", name)
+            photo["markdown"] = _photo_markdown(photo)
+            photos.append(photo)
+            if origin:
+                seen.add(origin)
+        if not photos and isinstance(web_link, dict):
+            return [], web_note or note, web_link
+
+    if len(photos) < want:
+        # 首图本身就来自高德时，这一层已经用掉一个名额
+        used = 0
+        if photos and photos[0].get("source") == "高德地图":
+            used = 1
+        quota = max(0, _MAX_PHOTOS_PER_SOURCE - used)
+        if quota:
+            for photo in _amap_more_photos(
+                subject,
+                city,
+                demand,
+                limit=min(quota, want - len(photos)),
+                skip=seen,
+                parent=parent,
+            ):
+                photos.append(photo)
+                seen.add(str(photo.get("origin") or ""))
+
+    if photos:
+        # 少给了就明说。模型会照抄这句话，凑不满时不许写成"都在这儿了"。
+        if len(photos) < want:
+            short = f"只凑到 {len(photos)} 张符合的实拍图（要 {want} 张）"
+            note = f"{note}；{short}" if note else short
+        return photos, note, None
+    return [], web_note or note, None
+
+
+def _spot_photos_ex(
+    name: str, city: str = "", theme: str = "", want: int = 1, parent: str = ""
+) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
+    """尽力而为取 1~N 张图：``(照片列表, 说明, 原帖链接)``。
+
+    ``want`` 是**这一个名字**要几张，由上层按"是不是只有它一个"算好再传进来。
+    三条分叉，判据是"用户要的是哪种东西"，不是"要几张"：
+
+    - 要 1 张（默认）→ 原单张链路，同页多图仍然降级给链接（2026-11-10 的尺度）；
+    - 要 N 张 + **一片地方**（福田区夜景）→ 专题文章图集，每页 2 张；
+    - 要 N 张 + **一个地点**（多机位/多角度）→ 原链路首图 + 高德/网页补图。
+      这是 2026-11-12 新增的：以前只有区域能多给，用户要"这个景点的几个角度"
+      时只能得到一张。
+
+    ``parent`` 只在二级 point（景区内的观光点）时有值，整条链原样带下去。
+    """
+    want = max(1, int(want or 1))
+    is_region = _webimg.need_shape(name) == "region" and not _is_public_site(name)
+    if want <= 1:
+        photo, note, link = _spot_photo_ex(name, city, theme, parent)
+        return ([photo] if photo else []), note, link
+
+    if not is_region:
+        return _spot_photos_at_point(name, city, theme, want, parent)
+
+    demand = _vision.demand_from_name(f"{name} {theme}".strip() if theme else name)
+    subject = _vision.strip_demand_words(name) or name
+    try:
+        result = _webimg.find_photos(
+            subject,
+            city,
+            want=want,
+            with_link=True,
+            demand=demand,
+            theme=theme,
+            shape="region",
+        )
+    except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
+        return [], f"区域配图异常：{type(exc).__name__}", None
+
+    photos = [dict(item) for item in (result[0] or []) if isinstance(item, dict)]
+    note = str(result[1]) if len(result) > 1 else ""
+    candidate = result[2] if len(result) > 2 else None
+    for photo in photos:
+        photo.setdefault("caption", name)
+        photo["markdown"] = _photo_markdown(photo)
+    if photos:
+        return photos, note, None
+    return [], note, candidate if isinstance(candidate, dict) else None
 
 
 @tool(
@@ -1165,6 +1848,24 @@ def poi_info(name: str, city: str = "") -> str:
         for item in (found.get("results") or [])
         if isinstance(item, dict) and item.get("url")
     ]
+
+    # 机构类（学校 / 博物馆 / 图书馆 / 场馆…）：把**官网页面插到最前面**。
+    # 2026-11-11 用户的要求：公众场所的直接信息应当优先查官网。开放时间、要不要
+    # 预约、馆藏/参观点这些，官网是原始出处；聚合站和攻略抄来抄去，过期了也没人改。
+    # 官网页找得到就排前面，找不到就保持原样 —— 这一层不许拖垮主流程。
+    if _is_public_site(name):
+        try:
+            official = _webimg.official_pages(name, city, limit=2)
+        except Exception:  # noqa: BLE001
+            official = []
+        if official:
+            seen = {str(item.get("url") or "") for item in candidates}
+            head = [
+                {"url": url, "title": _webimg.page_title(url) or "官网"}
+                for url in official
+                if url not in seen
+            ]
+            candidates = head + candidates
 
     # ---- 第二步：读可读的前几页，挑出关键句 ----
     pages: list[dict[str, Any]] = []
@@ -1232,13 +1933,16 @@ def poi_info(name: str, city: str = "") -> str:
         payload["location_note"] = location_note
 
     photo, photo_note = _spot_photo(name, city)
-    if photo and not _seen_recently(photo["origin"], _SAME_TURN_GRACE_S):
-        _remember_shown(photo["origin"])
-        payload["images"] = [photo]
-    elif photo:
-        # 和 spot_photos 共用同一份"最近展示过"记录：同一张图不连着给两次
-        payload["images"] = []
-        payload["images_note"] = "这张图刚展示过，本轮不重复"
+    if photo:
+        # 与 spot_photos 共用同一道闸：同一张图不连着给两次。``grace`` 放过
+        # "同一轮里先调 poi_info 再调 spot_photos"——那是同一张准备给你看的图，
+        # 不是"刚给你看过"。
+        keep, _why = photo_gate.check(photo, grace=_SAME_TURN_GRACE_S)
+        if keep:
+            payload["images"] = [photo]
+        else:
+            payload["images"] = []
+            payload["images_note"] = "这张图刚展示过，本轮不重复"
     else:
         payload["images"] = []
         # 明确写"没有图"，否则模型会自己补一张 —— 和"不许编线路名"是同一条底线
@@ -1246,19 +1950,153 @@ def poi_info(name: str, city: str = "") -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-#: 一次最多取几张图。4 个 = 一次推荐里最常见的景点数，
-#: 再多就变成"图墙"，既拖慢回复也没有信息量。
-MAX_SPOT_PHOTOS = 4
+#: 一次最多取几个名字。**5 个**（2026-11-13 从 6 收回）：用户定的口径是
+#: 「一个对话内上限五张」，一轮回复最多 5 张图；既然额度就是 5，一次调用能装
+#: 6 个点也没有意义 —— 第 6 个点必然拿不到图，只会让模型以为"下一个会有"。
+#: 名额与额度对齐成同一个数，模型不用记两个上限。
+MAX_SPOT_PHOTOS = 5
 
 _NAME_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
+
+
+def _normalize_points(
+    names: str, city: str, parent: str, points: Any
+) -> tuple[list[dict[str, str]], str]:
+    """把两种入参归一成 point 列表：每项 ``{spot, region, parent}``。
+
+    2026-11-12 的模型：**一个地点 = 一个 point**，像函数一样带必填的二元组
+    ``(region, spot)``。推荐六个景点就是六个 point；景区内的观光点各自也是
+    point，多一个可选 ``parent`` 指明它属于哪个景区。
+
+    为什么必须结构化而不是继续用逗号串 + 一个 ``city``：一条回复里可能同时有
+    「北京 · 故宫太和殿」和「香港 · 星光大道」，全局一个 city 表达不了；而少了
+    region 就等于放弃了"这是哪个城市的那个点"的唯一证据，同名景点会直接漏进来。
+
+    ``names`` 是旧写法，保留兼容：每个名字造一个 point，共同 region 是 ``city``。
+
+    返回 ``(rows, 错误)``：错误非空时**一个都不查** —— 缺 region 的请求不该
+    被"先查了再说"，那正是重名图的来源。
+    """
+    rows: list[dict[str, str]] = []
+    if isinstance(points, list) and points:
+        for item in points:
+            if not isinstance(item, dict):
+                continue
+            spot = str(item.get("spot") or item.get("name") or "").strip()
+            region = str(item.get("region") or item.get("city") or "").strip()
+            up = str(item.get("parent") or "").strip()
+            if spot:
+                rows.append({"spot": spot, "region": region, "parent": up})
+    elif isinstance(names, str) and names.strip():
+        shared_city = (city or "").strip()
+        shared_parent = (parent or "").strip()
+        seen: set[str] = set()
+        for raw in _NAME_SPLIT_RE.split(names):
+            spot = raw.strip()
+            if spot and spot not in seen:
+                seen.add(spot)
+                rows.append(
+                    {"spot": spot, "region": shared_city, "parent": shared_parent}
+                )
+
+    if not rows:
+        return [], "SpotPhotosError: empty names"
+    missing_region = [row["spot"] for row in rows if not row["region"]]
+    if missing_region:
+        return [], (
+            "SpotPhotosError: every point needs `region` (city / country / region). "
+            f"Missing for: {', '.join(missing_region)}. "
+            "Write each point as {region, spot} (add `parent` for a viewpoint inside "
+            "a scenic area) and call again — without a region a namesake cannot be "
+            "ruled out, so no picture is returned."
+        )
+    return rows[:MAX_SPOT_PHOTOS], ""
+
+
+def _links_only_payload(rows: list[dict[str, str]], theme: str) -> str:
+    """只要链接：一个 point 给一条最相关的页面，**一张图都不下载**。
+
+    用户 2026-11-11 的规矩：「用户特别提出要链接时就直接给相关链接」。这时再去
+    下载、过视觉闸、压缩落盘是白费时间 —— 更要紧的是它会把「图没下下来」写成
+    「没找到」，连本来存在的页面一起吞掉。
+
+    逐 point 查而不是整批共用一个 city：一条回复里的地点可能在不同城市，
+    共用 city 会让第二个城市那条链接变成"另一个同名地方"的页面。
+
+    ``reason`` 固定为 ``page``：它跟 ``multiple_images``（打开过、图分不清）和
+    ``blocked``（打不开）都不同，这里是**用户没要图**。三种话术混成一种，
+    模型必然说错。
+    """
+    links: list[dict[str, Any]] = []
+    missing: list[str] = []
+    for row in rows:
+        name, city, parent = row["spot"], row["region"], row["parent"]
+        page: dict[str, Any] | None = None
+        try:
+            page = _webimg.find_page(
+                name,
+                city,
+                official_first=_is_public_site(name),
+                theme=theme,
+                anchor=[city, parent],
+            )
+        except Exception:  # noqa: BLE001 —— 附加功能，拿不到就当没有
+            page = None
+        if not page:
+            missing.append(name)
+            continue
+        links.append(
+            {
+                "name": name,
+                "region": city,
+                # 标题为空时也得给点可读的东西：前端要把 `[标题](url)` 渲染成
+                # 链接文字，空标题会变成一个点不动的空白。
+                "title": str(page.get("title") or f"{name}（相关网页）"),
+                "url": str(page["url"]),
+                "source": "网页",
+                "reason": "page",
+                "candidates": None,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "photos": [],
+        "missing": missing,
+        "note": (
+            "The user asked for LINKS, so no picture was downloaded at all. Every entry "
+            "in `links` is a page about that name — give each one as `[title](url)` on "
+            "its own line. Do not attach any image and do not claim you have pictures. "
+            "The tool did not open these pages (only their titles are known), so say "
+            "nothing about what is inside them."
+        ),
+    }
+    if links:
+        payload["links"] = links
+        payload["hint"] = (
+            "Return links only: `[title](url)`, one per line. No images. You have read "
+            "none of these pages — only their titles — so do not describe their content."
+        )
+    else:
+        payload["hint"] = (
+            "No page was found for these names. Say plainly that you could not find one "
+            "and never invent a URL."
+        )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @tool(
     name="spot_photos",
     description=(
-        "Get one real photo per place, ready to embed in your answer. "
+        "Get real photos, ready to embed in your answer. Normally one photo per place; "
+        "when `names` is a whole AREA (e.g. 福田区、深圳湾) and `count` > 1, you get a "
+        "small set of photos of that area instead — that is the only case where more "
+        "than one photo per name comes back. "
         "Works for any named place that has a Baidu Baike entry — attractions, "
         "landmarks, universities, museums, stadiums, stations — not only tourist spots. "
+        "Public institutions (schools, museums, libraries, stadiums, hospitals, "
+        "government buildings) are looked up on their OWN official site first, because "
+        "that is where their own photos live; that means such a name may take a few "
+        "seconds longer. "
         "Returns `photos[]`, each with `name`, `source`, `url` and a ready-made "
         "`markdown` line like `![西湖](/assets/spots/ab12.jpg)`. "
         "**Copy that markdown line verbatim onto its own line in your answer** — "
@@ -1271,84 +2109,296 @@ _NAME_SPLIT_RE = re.compile(r"[,，、;；/\s]+")
         "hotels, restaurants or transport. "
         "Never invent, guess or modify an image URL — if a name is missing from the "
         "result, that place simply has no photo, so leave it out. "
-        "`links[]` means a page was found that talks about this place but holds several "
-        "candidate pictures, so NO picture is attached: tell the user you cannot tell "
-        "which picture in that post is this place, and give the link as `[title](url)` "
-        "on its own line. `missing[]` means nothing was found at all — say so plainly. "
+        "`links[]` means a page (often the official site) was found that talks about "
+        "this place, but its pictures cannot be pinned to the exact spot — either several "
+        "candidate pictures or one stitched collage — so NO picture is attached: tell the "
+        "user you cannot tell which picture in that page is this place, and give the link "
+        "as `[title](url)` on its own line. `missing[]` means nothing was found at all — "
+        "say so plainly. "
+        "If the user asked for **links / a page / 攻略 / 在哪看** rather than pictures, pass "
+        "`links_only=true`: then no picture is downloaded and every name comes back in "
+        "`links[]` with `reason` `page` — hand those URLs over as `[title](url)` and attach "
+        "no image. "
+        "Every picture is **inspected before it is returned**: maps, campus guide plans, "
+        "drawings, screenshots, logos and stitched collages are rejected, and so is a "
+        "daytime shot when the name asks for a night view. When that happens `notes` "
+        "carries the reason (e.g. `视觉判否：不是实景照片（地图/平面图）`). Report that "
+        "reason as it is — do not reframe it as a failed search, and never substitute a "
+        "different picture that merely looks similar. "
         "`origin` and `credit` are provenance only: `origin` is a third-party image URL "
         "that may be hotlink-protected or expired, so never render it as a markdown "
         "image. Do not describe what a picture shows — you have not looked at it. "
-        "A picture already shown in the last 30 minutes comes back under `skipped`: "
-        "do NOT paste it again and do not describe it as a new picture. Only when the "
-        "user explicitly asks to see that same picture again, call once more with "
-        "`repeat=true`."
+        "A picture already shown to this user recently (any conversation within the "
+        "last 7 days) comes back under "
+        "`skipped`: do NOT paste it again and do not present it as a new picture. "
+        "When the user explicitly asks for that same place again ('再来一张' / "
+        "'换一张' / '还有吗'), call once more with `repeat=true` — the tool first looks "
+        "for an angle it has not shown yet, and only falls back to the previous "
+        "picture (marked `reused`) if no new one exists."
     ),
     parameters={
         "type": "object",
         "properties": {
+            "points": {
+                "type": "array",
+                "description": (
+                    "**Preferred way to ask for pictures.** One entry = one place = one "
+                    "picture, and every entry carries its own `region`. Use it whenever "
+                    "the reply names several places, and especially when they sit in "
+                    "different cities (Beijing 故宫 + Hong Kong 星光大道): a single "
+                    "`city` cannot describe both. A scenic area's viewpoints are separate "
+                    "entries too — 西湖's 断桥残雪 / 苏堤春晓 / 雷峰塔 are three points, "
+                    "each with `region='杭州'` and `parent='西湖'`, so each gets its own "
+                    "picture. Max 5 points per call — one reply may attach at most 5 "
+                    "pictures in total, so points beyond the fifth would get none."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "region": {
+                            "type": "string",
+                            "description": (
+                                "REQUIRED: city / country / region this place is in "
+                                "(e.g. '杭州', '香港'). Never leave it empty and never "
+                                "guess: without it a namesake cannot be ruled out, and "
+                                "the tool refuses to hand back a picture."
+                            ),
+                        },
+                        "spot": {
+                            "type": "string",
+                            "description": (
+                                "REQUIRED: the place itself, spelled as its full common "
+                                "name ('香港星光大道', not '星光大道')."
+                            ),
+                        },
+                        "parent": {
+                            "type": "string",
+                            "description": (
+                                "Optional: the larger place this point sits INSIDE "
+                                "(a scenic area, campus, mall) — '西湖' for '断桥残雪', "
+                                "'深圳大学' for '图书馆'. Pages that never mention it "
+                                "are rejected, which is what keeps a same-named "
+                                "viewpoint in another city out."
+                            ),
+                        },
+                    },
+                    "required": ["region", "spot"],
+                },
+            },
             "names": {
                 "type": "string",
                 "description": (
-                    "place names separated by commas, e.g. '西湖,灵隐寺,雷峰塔'. "
+                    "Legacy shorthand: place names separated by commas, e.g. "
+                    "'西湖,灵隐寺,雷峰塔'. Every name gets its own photo. Prefer `points` "
+                    "when the places are in different regions or are viewpoints of a "
+                    "scenic area. "
                     f"At most {MAX_SPOT_PHOTOS} names per call. "
                     "Write the commonly used full name (e.g. '香港星光大道' rather "
                     "than '星光大道'), otherwise you may get a namesake's logo. "
                     "Map POI names are matched strictly — abbreviations like "
-                    "'深大图书馆' will not match '深圳大学图书馆', so spell it out."
+                    "'深大图书馆' will not match '深圳大学图书馆', so spell it out. "
+                    "**When you use this legacy form, `city` is required.**"
                 ),
             },
             "city": {
                 "type": "string",
                 "description": (
-                    "city / region they are in, e.g. '杭州' or '香港'. Pass it whenever "
-                    "you know it: it disambiguates namesakes ('星光大道' is a TV show, "
-                    "'香港星光大道' is the promenade) and is the only way to fall back "
-                    "to map POI photos."
+                    "Only needed with the legacy `names` form: the city / region they are "
+                    "in, e.g. '杭州' or '香港'. When you use `points`, every entry already "
+                    "carries its own `region`, so leave this empty. Without a region a "
+                    "namesake from another city cannot be ruled out ('星光大道' is a TV "
+                    "show, '香港星光大道' is the promenade), so never guess one."
+                ),
+            },
+            "parent": {
+                "type": "string",
+                "description": (
+                    "The larger place these names sit INSIDE — a scenic area, a campus, a "
+                    "mall. Fill it when the names are viewpoints of ONE spot: "
+                    "西湖 with names '断桥残雪,苏堤春晓,雷峰塔'; 深圳大学 with names "
+                    "'图书馆,人工湖'. Every name is then looked up **inside** that parent, "
+                    "and pages that never mention the parent are rejected — a 断桥 in "
+                    "another city is a different place and its photo would be wrong. "
+                    "Leave empty when the names are independent places."
                 ),
             },
             "repeat": {
                 "type": "boolean",
                 "description": (
-                    "set true only when the user explicitly asks to see a picture that "
-                    "was already shown; default false lets repeated images be skipped"
+                    "set true when the user explicitly asks for a picture of a place "
+                    "again ('再来一张' / '换一张' / '换个角度' / '还有吗'). The tool first "
+                    "looks for an angle it has not shown yet; if there is none it reuses "
+                    "the previous picture and marks it `reused`. Default false lets "
+                    "already-shown pictures be skipped."
+                ),
+                "default": False,
+            },
+            "theme": {
+                "type": "string",
+                "description": (
+                    "what kind of shot the user wants, when they said so. Use `夜景` for "
+                    "night views, `外景` for exteriors, `内景` for interiors. "
+                    "**Pass it whenever the user's words ask for a time of day or a "
+                    "viewpoint** ('福田区夜景'、'外滩的夜景'、'图书馆里面'): the picture is "
+                    "then checked against that requirement, and a daytime photo will NOT "
+                    "be returned for a night request. Leave empty for a plain 'show me a "
+                    "picture of X'. Keep `names` to the place itself — do not glue the "
+                    "theme onto the name."
+                ),
+                "default": "",
+            },
+            "count": {
+                "type": "integer",
+                "description": (
+                    "how many pictures of **each** name. Default 1 — and 1 is the right "
+                    "value for '推荐几个景点' / '这几个地方长什么样': one picture per place, "
+                    "no matter how many places are in `names`. "
+                    "Raise it **only** when the user wants several pictures of the SAME "
+                    "place ('来几张福田区夜景' → 5, '这个湖多给几张' / '换个角度再来几张' → 5); "
+                    "then put that one place in `names` and its qualifier ('夜景') in "
+                    "`theme`. When `names` holds more than one place, every place still "
+                    "gets exactly one picture — do not raise `count` to 'cover' several. "
+                    "A whole reply may attach at most 5 pictures, no matter how many "
+                    "times you call this tool."
+                ),
+                "default": 1,
+            },
+            "links_only": {
+                "type": "boolean",
+                "description": (
+                    "set true when the user asked for **links / pages / 攻略 / 在哪看**, "
+                    "not pictures. No picture is downloaded at all; each name comes back "
+                    "in `links[]` with a `reason` of `page`, and you give those URLs as "
+                    "`[title](url)`. Use it also when the user says they would rather "
+                    "open the page themselves."
                 ),
                 "default": False,
             },
         },
-        "required": ["names"],
+        # `city` 不是 JSON Schema 必填：推荐写法 `points` 每项自带 `region`，
+        # 把 `city` 写进 required 会让"只传 points"的调用在注册表入口就被
+        # `MissingArguments: ['city']` 秒拒（2026-11-16 实测：界面上就是一次
+        # `× 找图片 · 0s`，模型连补救的机会都没有）。
+        # 真正的校验在 `_normalize_points`：每个 point 缺 region 就整批不查，
+        # 并把"写 {region, spot}"教给模型；旧写法 `names` 没给 `city` 时
+        # 同样落到那条错误上。条件必填 JSON Schema 表达不了，只能放运行时。
+        "required": [],
     },
 )
-def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
-    """给一批地点各配一张图（JSON 文本）。"""
-    if not isinstance(names, str) or not names.strip():
-        return err("SpotPhotosError: empty names")
+def spot_photos(
+    names: str = "",
+    city: str = "",
+    repeat: bool = False,
+    theme: str = "",
+    count: int = 1,
+    links_only: bool = False,
+    parent: str = "",
+    points: list[dict[str, Any]] | None = None,
+) -> str:
+    """给一批地点配图：**每个 point 一张**，只有单个 point 且无父景点时才可能多给。
 
-    wanted: list[str] = []
-    for raw in _NAME_SPLIT_RE.split(names):
-        name = raw.strip()
-        if name and name not in wanted:
-            wanted.append(name)
-    if not wanted:
-        return err("SpotPhotosError: empty names")
-    wanted = wanted[:MAX_SPOT_PHOTOS]
+    入参有两种写法，都会归一成同一组 point（见 ``_normalize_points``）：
 
-    city = (city or "").strip()
+    - ``points=[{region, spot, parent?}, …]`` —— 推荐。每条回复里的每个地点是
+      一个 point，**region 必填**；景区内的观光点各自也是 point，``parent`` 填
+      景区名。一次能表达"北京故宫太和殿 + 香港星光大道"这种跨城市组合。
+    - ``names="西湖,灵隐寺"`` + ``city="杭州"`` —— 旧写法，等价于给每个名字造
+      一个 point，``city`` 是它们的共同 region。
+    """
+    rows, problem = _normalize_points(names, city, parent, points)
+    if problem:
+        return err(problem)
+
+    theme = (theme or "").strip()
+    # 一轮回复的配图额度（用户 2026-11-13：「一个对话内上限五张」）。
+    # ``None`` = 不在 Agent 循环里（脚本 / 单元测试直调），不限额 —— 见
+    # ``agent_harness.photo_budget``。额度按**轮**算而不是按次：模型一轮里可能
+    # 调两三次本工具，按次限 5 会贴出 10 张。
+    room = photo_budget.remaining()
+    if room is not None and room <= 0:
+        return json.dumps(
+            {
+                "photos": [],
+                "missing": [],
+                "deferred": [row["spot"] for row in rows],
+                "note": (
+                    "The picture budget for this reply is already used up "
+                    f"({photo_budget.PHOTO_BUDGET} pictures per reply)."
+                ),
+                "hint": (
+                    "No more pictures can be attached in this reply: it already has "
+                    f"its maximum of {photo_budget.PHOTO_BUDGET} pictures. Answer with "
+                    "text only for these names — do not describe a picture you cannot "
+                    "show, and do not call `spot_photos` again in this reply. If the "
+                    "user still wants pictures, they can ask again in their next message."
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    #: 每个 point 要几张。**只有"唯一一个 point 且它不是某个景区的子点位"时
+    #: ``count`` 才算数**：推荐几个景点时每个一张是默认语义 —— 让 count 乘上去
+    #: 会变成 5×5=25 张，既刷屏又不是用户要的。
+    want = 1
+    #: **唯一的例外是"校园/景区里的一个馆"**（2026-11-13）：模型会按 schema 的
+    #: 示例把「深圳技术大学图书馆」写成 `spot=图书馆, parent=深圳技术大学`，
+    #: 而用户说的正是"图书馆的更多图片"。父景点在这里不是"点位归属"，只是
+    #: 消歧用的左半边 —— 把 count 一并吞掉，用户要的五张就变成一张。
+    #: 景区里的观光点（断桥残雪 / 雷峰塔）仍然不受 count 影响：那是"一个点"，
+    #: 不是"一个馆"，多给只会变成图墙。
+    if len(rows) == 1 and (
+        not rows[0]["parent"] or _is_building_scene(rows[0]["spot"])
+    ):
+        want = max(1, min(int(count or 1), _webimg.DEFAULT_REGION_PHOTOS))
+    if room is not None:
+        # 额度不够就别按 5 张去抓 —— 抓回来也是被丢掉，白等十几秒。
+        want = max(1, min(want, room))
+    # 用户点名"再要一张同一个景点"（``repeat``）：单点且只要一张时，内部按 2 张
+    # 去搜 —— 目的不是多给，而是让链路有机会翻出**没发过的角度**（``_recent_origins``
+    # 会在选图时跳过旧图）。交付仍然只给一张，见下面 ``repeat_single`` 的 break。
+    repeat_single = repeat and len(rows) == 1 and want == 1
+    if repeat_single:
+        want = 2
+        if room is not None:
+            want = max(1, min(want, room))
+    if links_only:
+        return _links_only_payload(rows, theme)
     photos: list[dict[str, Any]] = []
     links: list[dict[str, Any]] = []
     missing: list[str] = []
     skipped: list[str] = []
+    deferred: list[str] = []
+    reused: list[str] = []
     notes: dict[str, str] = {}
-    for name in wanted:
-        photo, note, link = _spot_photo_ex(name, city)
-        if not photo:
+    for row in rows:
+        # 额度用完：后面的点不再联网，但**要如实报**（``deferred``），
+        # 否则模型会以为工具"没找到图"，把"额度满了"说成"这地方没有照片"。
+        if room is not None and len(photos) >= room:
+            deferred.append(row["spot"])
+            continue
+        name, region, up = row["spot"], row["region"], row["parent"]
+        label = f"{up} · {name}" if up else name
+        found, note, link = _spot_photos_ex(name, region, theme, want, up)
+        if not found and repeat and not link:
+            # 所有候选都是"前面给过的角度"（选图层按 ``_recent_origins`` 全跳过了）。
+            # 用户明确再要一次时，**复用原图并如实说**，不能回"没找到图" —— 这是
+            # 2026-11-16 实测里第二次追问得到"没有新的"的另一半原因。
+            fallback, fallback_note, _ = _spot_photo_ex(name, region, theme, up)
+            if fallback:
+                found = [fallback]
+                note = "这张前面给你看过；暂时没有新的角度了（可以再搜一次换一批）"
+            elif fallback_note and not note:
+                note = fallback_note
+        if not found:
             if link:
                 # 找得到谈它的帖子，但帖里好几张图 → 不发图，把原帖交出去。
-                # 这一条**不参与** 30 分钟去重：``_shown_at`` 的键是图片地址，
-                # 语义是"这张图刚出现过"；链接重复给无害，塞进去反而会让下一次
+                # 这一条**不参与**去重：``photo_shown`` 的键是图片本身，
+                # 语义是"这张图出现过"；链接重复给无害，塞进去反而会让下一次
                 # 被误判成"刚给你看过"，说错话。
                 links.append(
                     {
                         "name": name,
+                        "region": region,
                         # 标题为空时也得给点可读的东西：前端要把 `[标题](url)`
                         # 渲染成链接文字，空标题会变成一个点不动的空白。
                         "title": str(link.get("title") or f"{name}（相关网页）"),
@@ -1361,24 +2411,70 @@ def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
             else:
                 missing.append(name)
             if note:
-                notes[name] = note
+                notes[label] = note
             continue
-        if not repeat and _seen_recently(photo["origin"], _SAME_TURN_GRACE_S):
-            # 同一张图刚展示过：这轮不再给，避免"来回就这一张"
+        kept = 0
+        row_reused = False
+        for photo in found:
+            # 三层闸门（origin → sha1/文件名 → 感知哈希）统一在这一处过：以前这里
+            # 只查"内容摘要"，而摘要按**地址**落盘、历史正文只给得出文件名 ——
+            # 换个站点转存的同一张图，两边都对不上。``allow_reuse`` 只给
+            # "用户明确要再看一次"用，那时仍要算出原因，模型才知道该说"还是这张"。
+            keep, why = photo_gate.check(
+                photo, allow_reuse=repeat, grace=_SAME_TURN_GRACE_S
+            )
+            was_seen = bool(why)
+            if not keep:
+                # 同一张图刚展示过：这轮不再给，避免"来回就这一张"
+                continue
+            entry: dict[str, Any] = {"name": name, "region": region, **photo}
+            if was_seen:
+                entry["reused"] = True
+                row_reused = True
+            if up:
+                # 二级 point 的父景点：模型据此把图放到"西湖 · 断桥残雪"那一条下面，
+                # 排查时也能一眼看出这张是"哪个景区里的哪个点"。
+                entry["parent"] = up
+            photos.append(entry)
+            kept += 1
+            if repeat_single and kept >= 1:
+                # 只交付一张：多搜的那张只是用来挑角度。
+                break
+        if row_reused and label not in reused:
+            reused.append(label)
+        if not kept:
             skipped.append(name)
-            continue
-        _remember_shown(photo["origin"])
-        photos.append({"name": name, **photo})
+        elif note:
+            # "凑到 3 张（要 5 张）"这类话要能传下去 —— 少给了就明说，
+            # 不许让模型自己脑补成"要的都在这里了"。
+            #
+            # 冷却丢掉的那几张要另算：``note`` 是"找到了几张"，交付的是"这次给了
+            # 几张"。两者不等时说成一句，模型会照抄"凑到 2 张"却只贴出 1 张
+            # （2026-11-12 实测）。
+            if kept < len(found):
+                note += f"（另有 {len(found) - kept} 张刚给你看过，这次略过）"
+            notes[label] = note
+
+    # 记进本轮额度：``photos`` 是**真正要贴出去**的张数（冷却挡掉的已在这里面
+    # 剔除过），所以按它记账，而不是按"找到了几张"。
+    photo_budget.spend(len(photos))
 
     payload: dict[str, Any] = {
         "photos": photos,
         "missing": missing,
         "note": (
             "Use each `markdown` string as-is, on its own line. "
-            "`links` are NOT pictures: a name in `links` has a page about it, but that "
-            "page's pictures cannot be pinned to the exact spot (several candidates, or "
-            "one stitched collage), so nothing was attached — give that URL as a markdown "
-            "link `[title](url)` on its own line instead. "
+            "`links` are NOT pictures. Read each link's `reason`: "
+            "`multiple_images` / `official_page` means the page WAS read but its "
+            "pictures cannot be pinned to the exact spot (several candidates, or one "
+            "stitched collage) — say the pictures were ambiguous and give the URL as a "
+            "markdown link `[title](url)` on its own line. "
+            "`blocked` means the page could NOT be opened at all (login wall / "
+            "anti-bot), so not a single picture was seen — say plainly that you could "
+            "not open it, give the URL the same way, and do NOT describe anything that "
+            "is on that page. "
+            "`page` means the user asked for a link and no picture was even attempted — "
+            "hand the URL over as `[title](url)` and attach no image. "
             "Names listed in `missing` have no photo and no page — say plainly that no "
             "picture was found, and never substitute a URL of your own."
         ),
@@ -1390,22 +2486,71 @@ def spot_photos(names: str, city: str = "", repeat: bool = False) -> str:
     if skipped:
         payload["skipped"] = skipped
         payload["note"] += (
-            " Names in `skipped` had their picture shown a moment ago: do not paste "
-            "that picture again, and do not present it as a new one."
+            " Names in `skipped` already had their picture shown to this user "
+            "recently (any conversation, last 7 days): do not paste that picture "
+            "again, and do not present it as a new one."
+        )
+    if reused:
+        payload["reused"] = reused
+        payload["note"] += (
+            " Names in `reused` come with the SAME picture the user already saw — no "
+            "new angle was found. Say plainly that it is the previous picture and that "
+            "no new angle was available; never present it as a new or different shot."
+        )
+    if deferred:
+        payload["deferred"] = deferred
+        payload["note"] += (
+            " Names in `deferred` were NOT looked up: this reply already reached its "
+            f"limit of {photo_budget.PHOTO_BUDGET} pictures. Say plainly that you are "
+            "showing the first ones and can send the rest if they ask again — do NOT "
+            "claim these places have no pictures."
         )
     if not photos:
-        if links:
+        if deferred and not links:
             payload["hint"] = (
-                "For every name in `links`, say you found a page about it but could not "
-                "tell which picture in that page is it, so no picture is attached. Then "
-                "give the link as `[title](url)` on its own line. Do not attach any image."
+                f"This reply already has its maximum of {photo_budget.PHOTO_BUDGET} "
+                "pictures, so nothing new could be attached. Answer with text only and "
+                "say the rest can be sent if the user asks again in their next message. "
+                "Do not describe a picture you cannot show, and do not call "
+                "`spot_photos` again in this reply."
+            )
+        elif links:
+            # **hint 必须按 reason 分开写**：它比 note 短，模型更容易照做。只写
+            # "图太多定不下"，遇到 `blocked`（知乎那种打不开的页）就会让模型说
+            # 一句它根本没有依据的话 —— 它连页面都没看见。
+            reasons = {str(item.get("reason") or "multiple_images") for item in links}
+            parts: list[str] = []
+            if reasons & {"multiple_images", "official_page"}:
+                parts.append(
+                    "A link with `reason` `multiple_images` / `official_page`: say you "
+                    "found a page about it but could not tell which picture in it is the "
+                    "spot, so no picture is attached."
+                )
+            if "blocked" in reasons:
+                parts.append(
+                    "A link with `reason` `blocked`: say you could not open that page "
+                    "(login wall / anti-bot), so you saw no picture at all — do NOT "
+                    "describe anything that is on it."
+                )
+            if "page" in reasons:
+                parts.append(
+                    "A link with `reason` `page`: the user asked for links, so no picture "
+                    "was fetched at all — just hand the URL over and attach no image."
+                )
+            payload["hint"] = (
+                " ".join(parts)
+                + " In all cases give the link as `[title](url)` on its own line, and "
+                "do not attach any image."
             )
         else:
             payload["hint"] = (
-                "Pictures for these names were already shown in the last 30 minutes. "
-                "Answer with text only — do not repeat the image and do not describe a "
-                "different one. If the user explicitly asks to see it again, call "
-                "`spot_photos` again with `repeat=true`."
+                "Pictures for these names were already shown to this user recently "
+                "(same user, any conversation, last 7 days). Answer with text only — "
+                "do not repeat the image and do "
+                "not describe a different one. If the user explicitly asks to see it "
+                "again, call `spot_photos` again with `repeat=true`: it will look for "
+                "an angle not shown yet, and fall back to the same picture (marked "
+                "`reused`) only when there is none."
                 if skipped and not missing
                 else "Nothing was found for these names: no photo and no page to link. "
                 "Answer with text only and say you could not find a picture; do not "
@@ -1584,17 +2729,30 @@ def build_plan(
         if not usable:
             no_slot_days.append(day)
 
+        # 把 must_see **摊到每天**，而不是首日塞满、后面几天全是"自由安排"。
+        # 3 个点 / 2 天的常见情况：旧逻辑会把三个点全堆在第一天，第二天整天空着，
+        # 用户看到的就是"第二天等于没排"。均分之后每天都有实在的内容。
+        day_capacity = sum(slots[s] for s in usable)
+        days_left = days - day + 1
+        quota = min(-(-len(remaining) // days_left) if remaining else 0, day_capacity)
+
         day_slots: dict[str, list[str]] = {}
+        placed_today = 0
         for slot in ("morning", "afternoon", "evening"):
             if slot not in usable:
                 day_slots[slot] = []  # 明确留空：这一段时间在路上
                 continue
             planned: list[str] = []
-            for _ in range(slots[slot]):
-                if remaining:
+            for idx in range(slots[slot]):
+                if remaining and placed_today < quota:
                     planned.append(remaining.pop(0))
-                else:
+                    placed_today += 1
+                elif idx == 0:
                     planned.append(f"自由安排（推荐方向：{theme}）")
+                else:
+                    # 同一时段的第二个空位不再重复同一句话（前端会用「·」连起来，
+                    # 两条一样的文案看起来像 bug）。改成机动时间，对排行程也更有用。
+                    planned.append("自由安排（机动 / 休息）")
             day_slots[slot] = planned
 
         entry: dict[str, Any] = {

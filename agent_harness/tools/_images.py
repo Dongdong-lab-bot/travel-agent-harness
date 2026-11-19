@@ -22,8 +22,10 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import ipaddress
 import socket
+import threading
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -35,6 +37,10 @@ __all__ = [
     "ASSET_DIR",
     "MAX_BYTES",
     "PUBLIC_PREFIX",
+    "SHRINK_MAX_BYTES",
+    "anymatch",
+    "fingerprint",
+    "hamming",
     "localize",
     "public_host",
     "served_name",
@@ -53,11 +59,26 @@ PUBLIC_PREFIX = "/assets/spots/"
 #: 再大的多半是原图，塞进 PWA 缓存只会拖慢离线包。
 MAX_BYTES = 3 * 1024 * 1024
 
+#: ``shrink=True`` 时允许收到多大，以及缩完的最大边长。
+#:
+#: 机构官网的正文图是"编辑器直接传的原图"：实测深圳技术大学招生网那张润园湖是
+#: **10662×5584 / 28MB**，按 ``MAX_BYTES`` 一进来就被拒 —— 官网明明是最好的一手
+#: 图源，却因为"图太清楚"拿不到。所以官网图放宽到 32MB，收下来缩到 1920px 的
+#: JPEG（约 300KB）再落盘；超过这个体积就不再是"正文配图"，直接放弃。
+SHRINK_MAX_BYTES = 32 * 1024 * 1024
+SHRINK_SIDE = 1920
+SHRINK_QUALITY = 85
+
 #: 只认这两个图床（百度百科 / 高德 POI 图片）。
 ALLOWED_HOSTS: tuple[str, ...] = (
     "bkimg.cdn.bcebos.com",
-    "store.is.autonavi.com",
-    "aos-comment.amap.com",
+    # 高德图床的域名一直在加：``store.is.autonavi.com``（门脸图）、
+    # ``aos-comment.amap.com``（评论图）、``aos-cdn-image.amap.com``
+    # （2026-11 新出的 UGC 图床）。逐个列就会一直漏 —— 实测"莲花山公园夜景"
+    # 就卡在新域名上，用户看到的是"找到了但下载失败：host not allowed"。
+    # 按域名族放行：``_allowed`` 是后缀匹配，这两个基域覆盖高德全部子域。
+    "autonavi.com",
+    "amap.com",
 )
 
 #: 魔数 -> 扩展名。顺序有意义：WEBP 的 ``RIFF`` 头要连长度一起判，放最后。
@@ -160,8 +181,8 @@ def _close(response: Any) -> None:
             pass
 
 
-def _read_capped(response: Any) -> Any:
-    """边收边数，超过 ``MAX_BYTES`` 立刻收手。
+def _read_capped(response: Any, limit: int = MAX_BYTES) -> Any:
+    """边收边数，超过 ``limit`` 立刻收手。
 
     ``Content-Length`` 不可信的场合（分块传输、代理改写）靠这一层兜住：
     收到一半就断开，别把 10MB 全拉下来再拒。
@@ -179,13 +200,42 @@ def _read_capped(response: Any) -> Any:
             if not chunk:
                 continue
             total += len(chunk)
-            if total > MAX_BYTES:
+            if total > limit:
                 _close(response)
-                return None, f"ImageError: too large (> {MAX_BYTES} bytes)"
+                return None, f"ImageError: too large (> {limit} bytes)"
             chunks.append(bytes(chunk))
     except Exception as exc:  # noqa: BLE001 —— 断流就当这次没图
         return None, f"{type(exc).__name__}: {exc}"[:160]
     return b"".join(chunks)
+
+
+def _shrink(data: bytes) -> tuple[bytes | None, str]:
+    """把超大原图缩成 1920px 的 JPEG；失败返回 ``(None, 原因)``。
+
+    先 ``draft()`` 再 ``thumbnail()``：``draft`` 让 JPEG 解码器直接按 1/2、1/4、
+    1/8 出像素，一张 10662×5584 的图不必先展开成 178MB 的位图再缩。只用 Pillow，
+    没装就如实返回 —— 不装依赖也能跑，只是拿不到这类超大图。
+    """
+    try:
+        from PIL import Image
+    except Exception:  # noqa: BLE001 —— Pillow 是可选依赖
+        return None, "ImageError: Pillow not installed"
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            drafter = getattr(img, "draft", None)
+            if callable(drafter):
+                drafter("RGB", (SHRINK_SIDE, SHRINK_SIDE))
+            img.thumbnail((SHRINK_SIDE, SHRINK_SIDE))
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=SHRINK_QUALITY, optimize=True)
+            shrunk = out.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{type(exc).__name__}: {exc}"[:160]
+    if not shrunk:
+        return None, "ImageError: empty after shrink"
+    return shrunk, ""
 
 
 def localize(
@@ -194,6 +244,8 @@ def localize(
     session: Any = None,
     timeout: Any = None,
     allow_any: bool = False,
+    shrink: bool = False,
+    trusted_host: str = "",
 ) -> tuple[Optional[str], Optional[str]]:
     """下载一张图并返回页面可用的同源路径 ``/assets/spots/xxx.jpg``。
 
@@ -201,6 +253,10 @@ def localize(
 
     ``allow_any=True`` 给"从网页里抓到的图"用：域名不设白名单，但**必须解析到
     公网地址**（见 ``public_host``）。默认仍是白名单，只有百科/高德两个图床。
+
+    ``shrink=True`` 给"机构官网的正文图"用：允许收到 ``SHRINK_MAX_BYTES``，
+    超过 ``MAX_BYTES`` 的缩到 1920px 再存（见 ``_shrink``）。普通网页图不要开 ——
+    收一张 20MB 的图只为缩成缩略图，是纯浪费。
     """
     if not isinstance(url, str) or not url.strip():
         return None, "ImageError: empty url"
@@ -214,14 +270,27 @@ def localize(
     if not _allowed(url):
         # 白名单外的域名默认拒绝：这个函数会"按给定 URL 下载文件"，
         # 不设限就等于给模型一个能打内网的口子。
-        if not (allow_any and public_host(parsed.hostname or "")):
+        #
+        # ``trusted_host`` 是"**我们已经打开过这个站点的页面**"的担保。
+        # 为什么需要它（2026-11-13 实测）：``www.sztu.edu.cn`` 在这台机器上
+        # 解析到 ``10.11.154.80``（校内 DNS / 代理），``public_host`` 一看是
+        # 私有地址就把整站图片判死，用户看到的是"找到了但下载失败：host not
+        # allowed"。既然同一主机的页面已经能抓，取它的图不构成新的访问面。
+        host = (parsed.hostname or "").lower()
+        same_site = bool(trusted_host) and host == trusted_host.lower()
+        if not (same_site or (allow_any and public_host(host))):
             return None, "ImageError: host not allowed"
 
     stem = served_name(url)
     cached = _existing(stem)
     if cached is not None:
+        # 历史落盘的 GIF 也要拦：只堵下载不堵缓存，旧动图会从这里原样发出去
+        # （文件还在磁盘上，命中缓存就不走后面的格式判定）。
+        if cached.suffix.lower() == ".gif":
+            return None, "ImageError: animated gif is not a photo"
         return f"{PUBLIC_PREFIX}{cached.name}", None
 
+    limit = SHRINK_MAX_BYTES if shrink else MAX_BYTES
     http = session
     try:
         if http is None:
@@ -241,17 +310,37 @@ def localize(
         length = int(str(declared.get("Content-Length") or 0))
     except (TypeError, ValueError):
         length = 0
-    if length > MAX_BYTES:
+    if length > limit:
         _close(response)
         return None, f"ImageError: too large ({length} bytes)"
 
-    data = _read_capped(response)
+    data = _read_capped(response, limit)
     if isinstance(data, tuple):  # (None, 原因) 形态，说明中途被判超限
         return data
     if not isinstance(data, (bytes, bytearray)) or not data:
         return None, "ImageError: empty body"
-    if len(data) > MAX_BYTES:
+    if len(data) > limit:
         return None, f"ImageError: too large ({len(data)} bytes)"
+
+    # **先判原始格式，再决定要不要缩**（2026-11-13）。
+    #
+    # 顺序反了会漏：GIF 动图超过 ``MAX_BYTES`` 时，``_shrink()`` 会把它按首帧
+    # 转成 JPEG，之后的 ``sniff_ext`` 只能看到 ``.jpg`` —— 动图变成"打开时不动"
+    # 的静态图，闸形同虚设。识别仍然交给 ``sniff_ext``（保留 ``_MAGIC`` 里的
+    # GIF 两行），"不收动图"是**策略**，写在这里而不是识别层，原因才能说清。
+    raw_ext = sniff_ext(bytes(data))
+    if raw_ext is None:
+        return None, "ImageError: not a recognised image"
+    if raw_ext == ".gif":
+        return None, "ImageError: animated gif is not a photo"
+
+    if len(data) > MAX_BYTES:
+        if not shrink:
+            return None, f"ImageError: too large ({len(data)} bytes)"
+        shrunk, shrink_error = _shrink(bytes(data))
+        if shrunk is None:
+            return None, f"ImageError: too large ({len(data)} bytes); {shrink_error}"
+        data = shrunk
 
     ext = sniff_ext(bytes(data))
     if ext is None:
@@ -270,3 +359,98 @@ def localize(
         return None, f"ImageError: {type(exc).__name__}"
 
     return f"{PUBLIC_PREFIX}{filename}", None
+
+
+# --------------------------------------------------------------------------- #
+# 内容指纹（去重用）
+# --------------------------------------------------------------------------- #
+#
+# 三类指纹各管一段，**顺序不能换**（确定性优先、成本递增）：
+#
+# 1. ``sha1``：文件字节的摘要。字节完全相同才相同 —— 零误判，这是确定性那一层；
+# 2. ``ahash``：8×8 灰度均值哈希。挡住"换站重存、重新压缩、缩放、浅水印" ——
+#    这些操作只改高频细节，64 位明暗分布几乎不变；
+# 3. ``dhash``：9×8 灰度水平梯度哈希。和 aHash 的错误模式不重合（aHash 怕大片
+#    同色，dHash 看边缘走向），两个一起判能明显压低"夜景/花海误杀新机位"。
+#
+# 注意这不是"识图"：认不出裁切后的同一张，也不该认 —— 构图变了就是另一个机位。
+
+#: 指纹缓存：文件路径 -> (sha1, ahash, dhash)。文件名本身是 sha1(地址)，文件不会变。
+_FP_CACHE: dict[str, tuple[str, str, str]] = {}
+_FP_LOCK = threading.Lock()
+_FP_CACHE_MAX = 2000
+
+
+def _pixels(img: Any) -> list[int]:
+    """按行取灰度值。Pillow 12 起 ``getdata`` 被废弃，新接口是
+    ``get_flattened_data`` —— 两个都试，别为了一个警告把兼容性押在某个版本上。"""
+    getter = getattr(img, "get_flattened_data", None)
+    if callable(getter):
+        return list(getter())
+    return list(img.getdata())
+
+
+def _bits_to_hex(bits: list[int]) -> str:
+    value = 0
+    for bit in bits:
+        value = (value << 1) | (1 if bit else 0)
+    return f"{value:016x}"
+
+
+def hamming(a: str, b: str) -> int:
+    """两个 16 位十六进制指纹的汉明距离；不可比就当"完全不同"（64）。"""
+    try:
+        return bin(int(str(a), 16) ^ int(str(b), 16)).count("1")
+    except (TypeError, ValueError):
+        return 64
+
+
+def fingerprint(path: Any) -> dict[str, str]:
+    """算一张**已经落盘**的图的指纹：``{"sha1", "ahash", "dhash"}``。
+
+    为什么强调"已落盘"：落盘前字节还可能被 ``_shrink`` 重编码，拿网络流算会得到
+    两个不同的 sha1，同一个存储结果反而判不出重复。
+
+    Pillow 没装或解码失败时只返回 ``sha1``（够挡住"同一文件"），其余为空串 ——
+    判重链路降级但不崩，和 ``_shrink`` 的写法一致。读不到文件返回 ``{}``。
+    """
+    p = Path(path)
+    key = str(p)
+    with _FP_LOCK:
+        cached = _FP_CACHE.get(key)
+    if cached:
+        return {"sha1": cached[0], "ahash": cached[1], "dhash": cached[2]}
+
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return {}
+
+    digest = hashlib.sha1(data).hexdigest()[:16]
+    ahash = ""
+    dhash = ""
+    try:
+        from PIL import Image
+
+        resample = getattr(getattr(Image, "Resampling", Image), "BILINEAR")
+        with Image.open(io.BytesIO(data)) as img:
+            gray = img.convert("L")
+            block = _pixels(gray.resize((8, 8), resample))
+            mean = sum(block) / len(block)
+            ahash = _bits_to_hex([1 if value >= mean else 0 for value in block])
+
+            wide = _pixels(gray.resize((9, 8), resample))
+            rows: list[int] = []
+            for y in range(8):
+                row = wide[y * 9 : (y + 1) * 9]
+                rows.extend(1 if row[x] > row[x + 1] else 0 for x in range(8))
+            dhash = _bits_to_hex(rows)
+    except Exception:  # noqa: BLE001 —— Pillow 缺失/坏图都只是"少一层判据"
+        ahash = ""
+        dhash = ""
+
+    with _FP_LOCK:
+        if len(_FP_CACHE) >= _FP_CACHE_MAX:
+            _FP_CACHE.clear()
+        _FP_CACHE[key] = (digest, ahash, dhash)
+    return {"sha1": digest, "ahash": ahash, "dhash": dhash}

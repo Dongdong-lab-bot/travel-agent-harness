@@ -156,6 +156,9 @@ class LLMResponse:
     usage: Optional[dict] = None
     reasoning_content: Optional[str] = None
     warning: Optional[str] = None
+    #: 这次往返的真实耗时（毫秒），由 harness 在 ``_call_llm`` 里填。
+    #: 不放进 ``from_api``：它是**客户端侧的观测值**，不是 API 返回的字段。
+    elapsed_ms: int = 0
 
     @property
     def has_tool_calls(self) -> bool:

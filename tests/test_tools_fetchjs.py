@@ -241,3 +241,67 @@ def test_available_flags_are_true_when_installed():
     """装了就该探测为 True —— 否则工具会在可用时误报不可用。"""
     assert fetch_js.playwright_available() is True
     assert fetch_js.chromium_available() is True
+
+
+# --------------------------------------------------------------------------- #
+# 浏览器图搜：把 Edge 里那一屏结果读出来（纯逻辑，不需要真浏览器）
+# --------------------------------------------------------------------------- #
+
+
+def test_search_images_reads_the_rendered_result_page(monkeypatch):
+    """渲染后的结果页里，每条结果是 ``a.iusc`` 上的 JSON —— 解析它。"""
+    payload = json.dumps(
+        {
+            "murl": "https://img.example/gugong.jpg",
+            "purl": "https://www.dpm.org.cn/explore/buildings.html",
+            "t": "建筑 - 故宫博物院",
+            "turl": "https://ts1.mm.bing.net/thumb",
+        }
+    )
+    monkeypatch.setattr(fetch_js, "playwright_available", lambda: True)
+    monkeypatch.setattr(fetch_js, "chromium_available", lambda: True)
+    monkeypatch.setattr(
+        fetch_js,
+        "_render",
+        lambda *_a, **_k: {"script_result": [payload, "not json", '{"murl": ""}']},
+    )
+
+    items, error = fetch_js.search_images("故宫")
+
+    assert error == ""
+    assert items == [
+        {
+            "src": "https://img.example/gugong.jpg",
+            "title": "建筑 - 故宫博物院",
+            "page": "https://www.dpm.org.cn/explore/buildings.html",
+            "thumb": "https://ts1.mm.bing.net/thumb",
+        }
+    ]
+
+
+def test_search_images_says_why_when_the_browser_is_missing(monkeypatch):
+    """没装浏览器时返回原因，调用方据此退回 HTTP —— 不许抛异常。"""
+    monkeypatch.setattr(fetch_js, "playwright_available", lambda: False)
+
+    items, error = fetch_js.search_images("故宫")
+
+    assert items == [] and error == "NoPlaywright"
+
+
+def test_search_images_keeps_the_page_order(monkeypatch):
+    """顺序即相关度：用户在 Edge 里看到的第一张，就是这里的第一张。"""
+    rows = [
+        json.dumps({"murl": f"https://img.example/{i}.jpg", "t": f"标题{i}"})
+        for i in range(3)
+    ]
+    monkeypatch.setattr(fetch_js, "playwright_available", lambda: True)
+    monkeypatch.setattr(fetch_js, "chromium_available", lambda: True)
+    monkeypatch.setattr(fetch_js, "_render", lambda *_a, **_k: {"script_result": rows})
+
+    items, _error = fetch_js.search_images("故宫")
+
+    assert [item["src"] for item in items] == [
+        "https://img.example/0.jpg",
+        "https://img.example/1.jpg",
+        "https://img.example/2.jpg",
+    ]

@@ -45,6 +45,7 @@ from agent_harness.models import (
     ToolCall,
     ToolResult,
 )
+from agent_harness import photo_budget, photo_shown
 from agent_harness.prompts import VACATION_SYSTEM_PROMPT
 from agent_harness.registry import ToolRegistry
 
@@ -86,6 +87,9 @@ class AgentHarness:
         self.registry = registry
         self.config = config
         self.system_prompt = system_prompt
+        #: 不带画像的原始 prompt。``set_persona`` 反复调用时都从这里重新拼，
+        #: 否则上一轮的画像段会越叠越长。
+        self._base_prompt = system_prompt
         self.memory_char_budget = memory_char_budget
 
         self.messages: list[Message] = [Message.system(system_prompt)]
@@ -96,6 +100,18 @@ class AgentHarness:
             self.bus.subscribe(emitter)
         self._call_counts: dict[str, int] = {}
 
+        #: 外部注入的停止判断（serve 层用：用户点了"停止"）。
+        #: **默认 None** —— CLI 与测试完全不受影响。只在每步开始时问一次，
+        #: 不打断正在进行的工具调用：中途掐断会留下"有 tool_calls 没有结果"的
+        #: 半截 messages，下一次请求直接 400。
+        self.should_stop: Optional[Callable[[], bool]] = None
+
+        #: 跨会话的"看过哪些图"种子（Web 层注入：读 ``shown_photos`` 表）。
+        #: CLI 与测试不注入，去重就只按当前会话的历史正文算 —— 与改造前一致。
+        #: **用回调而不是直接 import app.store**：harness 不该依赖应用层，
+        #: 而 store 是"用户维度"的，只有 serve 层知道 user_id。
+        self.photo_seed: Optional[Callable[[], list[dict]]] = None
+
     # ------------------------------------------------------------------
     # 对外接口
     # ------------------------------------------------------------------
@@ -105,6 +121,19 @@ class AgentHarness:
         self.messages = [Message.system(self.system_prompt)]
         self.events = []
         self._call_counts = {}
+
+    def set_persona(self, block: str) -> None:
+        """把画像/记忆段拼到 system prompt 末尾（契约 9「注入」）。
+
+        每轮开跑前调一次，**不缓存**：用户刚在 /me 删掉的记忆，下一轮就必须
+        不再生效。已经开跑的轮次不受影响（system prompt 在 run 开始时定下）。
+        """
+        block = (block or "").strip()
+        self.system_prompt = (
+            f"{self._base_prompt}\n\n{block}" if block else self._base_prompt
+        )
+        if self.messages and self.messages[0].role == "system":
+            self.messages[0] = Message.system(self.system_prompt)
 
     def load_messages(self, messages: list[Message]) -> None:
         """用历史消息恢复上下文（``--resume`` 用）。
@@ -128,9 +157,36 @@ class AgentHarness:
 
     def run(self, user_input: str) -> str:
         """跑完一轮完整问答，返回最终答案文本。"""
+        # 一轮 = 一次用户提问到最终答案。配图额度挂在这里，**不是**挂在单次工具
+        # 调用上：模型一轮里可能调两三次 ``spot_photos``，按次限 5 实际能贴 15 张。
+        # 放在 run() 而不是请求处理那一侧，是因为 Web 服务在新线程里跑本方法，
+        # 新线程不继承调用方的 contextvars。
+        photo_budget.begin()
+        # 配图去重也挂在一轮上，但口径与额度相反：**只有历史回答正文里出现过的
+        # 图才算"看过"**。所以这里从 messages 重新种入，而不是沿用上一轮工具
+        # 返回时记下的东西 —— 模型漏抄那行 markdown 时，用户其实没看到图，下一轮
+        # 就该重新给（2026-11-16 的「没有看到图片」就是这个口径错了）。
+        photo_shown.begin(self._recent_history(), extra=self._photo_seed_rows())
+        try:
+            return self._run_turn(user_input)
+        finally:
+            # **必须收尾**：额度是 contextvar，同一线程里下一轮会沿用同一个上下文。
+            # 不清掉，"上一轮用掉了 5 张"会变成"这一轮一开始就没额度"。
+            photo_budget.end()
+            # 展示记录也不需要提交：下一轮会从 messages 重新种入。
+            photo_shown.end()
+
+    def _run_turn(self, user_input: str) -> str:
         self.messages.append(Message.user(user_input))
 
         for step in range(1, self.config.max_steps + 1):
+            # 用户点了"停止"：在**步与步之间**收尾。这里返回空串，由 serve 层
+            # 把消息状态置为 stopped；不 emit final_answer，避免前端把空回复
+            # 当成正常答案渲染。
+            if self.should_stop is not None and self.should_stop():
+                self._emit("error", step, {"message": "用户停止", "stopped": True})
+                return ""
+
             self._emit("step_start", step)
 
             response = self._call_llm(step)
@@ -144,6 +200,9 @@ class AgentHarness:
                     "finish_reason": response.finish_reason,
                     "usage": response.usage,
                     "warning": response.warning,
+                    # 思考时长（契约 7.1）：只有这里知道 LLM 往返的真实耗时。
+                    # 用事件时间戳相减会把排队与调度算进去。
+                    "llm_ms": int(getattr(response, "elapsed_ms", 0) or 0),
                 },
             )
 
@@ -194,6 +253,7 @@ class AgentHarness:
     # ------------------------------------------------------------------
 
     def _call_llm(self, step: int) -> LLMResponse:
+        started = time.perf_counter()
         try:
             response = self.llm.chat(
                 self.messages,
@@ -203,6 +263,10 @@ class AgentHarness:
         except Exception as exc:  # noqa: BLE001
             self._emit("error", step, {"message": f"{type(exc).__name__}: {exc}"})
             raise
+
+        # 思考时长：把往返耗时挂在响应上，由 ``_run_turn`` 写进事件 payload。
+        # 放在这里而不是外面，是因为这里才是"发出去到收回来"的唯一区间。
+        response.elapsed_ms = int((time.perf_counter() - started) * 1000)
 
         if response.warning:
             logger.warning(response.warning)
@@ -292,6 +356,42 @@ class AgentHarness:
         if len(user_positions) <= rounds:
             return 1  # 只剩 system 需要保护
         return user_positions[-rounds]
+
+    def _photo_seed_rows(self) -> list[dict]:
+        """跨会话的"看过"记录；没注入就返回空（CLI / 单测）。
+
+        **异常吞掉**：读表失败最多是"这一轮跨会话去重不生效"，不该让整轮问答
+        500。这也是 serve 层所有附加动作的统一态度。
+        """
+        provider = getattr(self, "photo_seed", None)
+        if not callable(provider):
+            return []
+        try:
+            rows = provider() or []
+        except Exception:  # noqa: BLE001
+            logger.warning("photo seed failed", exc_info=True)
+            return []
+        return [row for row in rows if isinstance(row, dict)]
+
+    def _recent_history(self, limit: int = 60) -> list[tuple[str, str]]:
+        """给配图去重用的历史快照：``[(role, content), ...]``。
+
+        只保留 assistant 与 tool 两类：
+
+        - assistant 正文决定"哪些图真的出现过"（用户看到的就是这段文字）；
+        - tool 正文只用来建立 ``url -> origin`` 映射，供"换一张角度"跳过用。
+
+        条数上限是"最近展示过"的代理指标 —— 会话里没有消息时间戳，而正常会话
+        一屏历史也就几十条；更久远的图重复出现并不算问题。
+        """
+        items: list[tuple[str, str]] = []
+        for message in self.messages[-limit:]:
+            role = getattr(message, "role", "")
+            if role not in ("assistant", "tool"):
+                continue
+            items.append((role, getattr(message, "content", "") or ""))
+        return items
+
 
     def _shrink_messages(self) -> None:
         """压缩**较早**的工具结果。只改 content，绝不删除消息。"""

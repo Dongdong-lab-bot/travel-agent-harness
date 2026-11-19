@@ -36,21 +36,35 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 from bs4 import BeautifulSoup
 
-from agent_harness.tools import _images
-from agent_harness.tools._http import build_session
-from agent_harness.tools.fetch_js import page_images
+from agent_harness import photo_gate
+from agent_harness.tools import _images, _vision
+from agent_harness.tools._http import TIMEOUT, build_session
+from agent_harness.tools.fetch_js import (
+    chromium_available,
+    page_images,
+    playwright_available,
+    search_images,
+)
 from agent_harness.tools.web_search import search
 
 __all__ = [
+    "DEFAULT_REGION_PHOTOS",
     "decide_from_search",
+    "find_more_photos",
+    "find_page",
     "find_photos",
     "group_by_page",
     "name_matches",
+    "need_shape",
+    "official_pages",
     "page_title",
     "parse_bing_images",
     "pick_images",
@@ -62,6 +76,12 @@ _BING_IMG_HOSTS = ("https://cn.bing.com", "https://www.bing.com")
 
 #: 一次拿多少条候选。Bing 一页给 35 条，取前 N 条足够 —— 再多只是多几次下载。
 _SEARCH_LIMIT = 12
+
+#: 图搜**原始**候选要抓多少条。``_SEARCH_LIMIT`` 是"挑完给几张"的上限，
+#: 但页面里前十几条常常全是图库站的素材预览（搜「深圳大学文山湖」时，前 12 条
+#: 有 9 条来自文秘苑/昵图）。只解析 12 条等于把后面的搜狐图集全丢了 ——
+#: 那些才是真正拍到湖的东西。抓 35 条、筛完再取前 12，是这一步的关键。
+_RAW_SEARCH_LIMIT = 35
 
 #: 最多翻两个页面：**官网优先**，第二篇留给游记兜底。
 #: 开一次浏览器的代价是 4~8 秒，两页是"宁可多等一下，也别把官网那篇漏掉"与
@@ -100,6 +120,10 @@ _SKIP_URL_HINTS = (
     "shuiyin",
     # 社交分享图（`og-image.png`）：站点的门面图，实测与正文毫无关系
     "og-image",
+    # 视频封面（腾讯视频 `puui.qpic.cn/vpic_cover/...`）：2026-11-13 实测，
+    # 搜「雷峰塔 地宫」补上来一张古装剧截帧 —— 名字对得上（页面确实在讲地宫），
+    # 图却是演员剧照。封面不是实景照片，拦在下载前。
+    "vpic_cover",
     "og_image",
     "ogimage",
     "share_img",
@@ -107,14 +131,25 @@ _SKIP_URL_HINTS = (
     "social_",
 )
 
-#: 这些站点要么读不到，要么图全是水印/付费预览图，别浪费一次浏览器。
-_SKIP_HOST_HINTS = (
+#: **抓不到**的站：登录墙 / 反爬 / 只有 JS 壳。图拿不下来，但「搜到了这一页」
+#: 本身是事实 —— 把地址交给用户自己开，比说「没找到」有用。
+#:
+#: 2026-11-11 用户定的语义：这类链接**不是备用图源，是能力边界的出口**。
+#: 所以它们只拦「开浏览器」，不拦「交链接」；后面那些图库站两者都拦。
+_NO_FETCH_HOSTS = (
+    "zhihu.com",  # 正文与图都在登录墙后
+    "xiaohongshu.com",  # 扫码/登录墙
+    "xhslink.com",  # 小红书的分享短链，跳过去还是同一道墙
+    "weibo.com",
+    "weibo.cn",  # 移动端域名与 weibo.com 不互为子域，要单独列
+    "douban.com",
+)
+
+#: **不值得给**的站：图库（付费预览/水印）、文档站（扫描件）、搜索与广告页。
+#: 既不抓图，也不交链接 —— 这类地址对用户没有价值，给出来只是在凑数。
+_HARD_SKIP_HOSTS = (
     "baidu.com",
     "bdimg.com",
-    "zhihu.com",
-    "douban.com",
-    "weibo.com",
-    "xiaohongshu.com",
     "zhimg.com",
     "gstatic.com",
     "google.com",
@@ -137,11 +172,32 @@ _SKIP_HOST_HINTS = (
     "xinpianchang.com",
     "tooopen.com",
     "photophoto.cn",
+    # 视觉中国系的海外站（hellorf）：站名不带 vcg，但卖的是同一批带水印的预览图。
+    # 实测搜"福田区夜景"时它排在候选页前六 —— 图确实"是福田夜景"，但带水印，
+    # 而且下载要授权。
+    "hellorf.com",
+    "hellorf.com.cn",
     # 文档站：正文是扫描件，图没有参考价值
     "doc88.com",
     "docin.com",
     "wendang.",
+    # 2026-11-13 新增：浏览器图搜（Bing async）的中文结果里，这几家占了前排 ——
+    # 文秘苑图库、千库、包图、90设计、觅知、站酷。它们的图是**素材/模板预览**，
+    # 带水印、常常是合成图，不是"这个地方的实景"。搜"深圳大学文山湖"时，
+    # 前六条有六条来自文秘苑与昵图，真正拍到湖的那条是搜狐图集。
+    "wenmiyuan.com",
+    "588ku.com",
+    "ibaotu.com",
+    "90sheji.com",
+    "51miz.com",
+    "chuangkit.com",
+    "zcool.com.cn",
 )
+
+#: 合并名单，给**图片地址**用。知乎图床（``pic1.zhimg.com``）的图必须拦在下载
+#: 之前，不管整页能不能打开 —— 所以 ``_skipped_url`` 继续按全量判，页面级该不该
+#: 给链接是另一件事（见 ``_page_kind``）。
+_SKIP_HOST_HINTS = _NO_FETCH_HOSTS + _HARD_SKIP_HOSTS
 
 
 def _host(url: str) -> str:
@@ -151,12 +207,89 @@ def _host(url: str) -> str:
         return ""
 
 
+def _gif_url(url: str) -> bool:
+    """地址的主干是不是以 ``.gif`` 结尾（2026-11-13：动图不是实景照片）。
+
+    为什么不用 ``_SKIP_URL_HINTS`` 的子串匹配：``a.gifted.jpg`` 里也含 ``".gif"``，
+    一刀切会把正常图片误伤。这里要求 ``.gif`` 后面紧跟结尾、``?``、``#``、``/``
+    （腾讯图床就有 ``xxx.gif/1280`` 这种写尾巴的），才算动图。
+
+    只处理"地址能看出来"的一半；无后缀的 CDN 图由 ``_images.localize``
+    按文件头判 —— 两处都要有，CDN 常回 ``?format=gif``。
+    """
+    _, sep, tail = url.lower().partition(".gif")
+    if not sep:
+        return False
+    return not tail or tail[0] in "?#&/"
+
+
 def _skipped_url(url: str) -> bool:
     low = url.lower()
     if any(hint in low for hint in _SKIP_URL_HINTS):
         return True
+    if _gif_url(low):
+        return True
     host = _host(url)
     return any(host == h or host.endswith("." + h) or h in host for h in _SKIP_HOST_HINTS)
+
+
+def _host_in(url: str, hosts: tuple[str, ...]) -> bool:
+    """``url`` 的域名是不是落在 ``hosts`` 里的某一族（``zhuanlan.zhihu.com`` 对 ``zhihu.com``）。"""
+    host = _host(url)
+    if not host:
+        return False
+    return any(host == h or host.endswith("." + h) or h in host for h in hosts)
+
+
+def _is_index_page(url: str) -> bool:
+    """这页是不是站点的**首页/栏目索引页**（导航页，配图多为横幅与栏目图标）。
+
+    用途只有一个：``_collect_pages`` 的"读正文认页"那道口子不许对首页开。
+    站点首页当然会提到"湖畔""图书馆"（校园简介里全有），于是一读正文就通过，
+    接着把首页横幅当成"图书馆的实拍"发出去 —— 2026-11-13 实测就是这样拿到
+    四张校园横幅与一张"新闻中心"栏目图的。
+
+    注意**不能**一刀切拒绝首页：``lib.sztu.edu.cn`` 的首页标题就叫
+    「深圳技术大学图书馆」，那正是用户要的那一页。所以在调用处配的是
+    "首页 **且** 标题里没有对象词"才拦。
+    """
+    parsed = urlsplit(url or "")
+    path = (parsed.path or "/").rstrip("/")
+    if not path:
+        return True  # 裸域名 / 只有 "/"
+    tail = path.rsplit("/", 1)[-1].lower()
+    return tail.startswith(("index.", "default.", "main."))
+
+
+def _page_kind(url: str) -> str:
+    """这个候选页该怎么用：``"fetch"`` 开浏览器取图 / ``"link"`` 只交地址 / ``"drop"`` 丢掉。
+
+    中间那一档是 2026-11-11 用户定的「三档出口」的第三档：
+
+    - 有图能发 → 发图；
+    - 打开了但定不下是哪张 → 给链接（``multiple_images`` / ``official_page``）；
+    - **压根打不开**（登录墙/反爬）→ 也给链接，并说明「打不开，你自己看」。
+
+    第三档以前是不存在的：``_usable_page`` 一个 True/False 把「知乎」和「图库站」
+    一起否掉，于是既不出图也不出链接 —— 知乎的图文攻略在整条链里等于不存在。
+    现在把「读不到」与「不值得给」分开：读不到的留地址，图库站（付费预览）
+    连地址也不留，因为那不是打不开，是打开了也没用。
+    """
+    if not url.startswith(("http://", "https://")):
+        return "drop"
+    if _host_in(url, _HARD_SKIP_HOSTS):
+        return "drop"
+    if url.lower().endswith((".pdf", ".mp4", ".zip")):
+        # 能下载，但取不出「一张实拍图」；页面本身仍值得交给用户。
+        return "link"
+    if _host_in(url, _NO_FETCH_HOSTS):
+        return "link"
+    # 视频页（``toutiao.com/video/…``）：HTML 里只有播放器和封面，正文图一张都没有，
+    # 开浏览器纯属浪费；但页面本身讲的就是这件事，地址值得交出去。
+    if any(mark in url.lower() for mark in ("/video/", "/shipin/")):
+        return "link"
+    # 走到这里剩下的只有文件名类黑名单（logo / bg / banner…），那只对图有意义。
+    return "drop" if _skipped_url(url) else "fetch"
 
 
 def _name_hits(text: str, name: str) -> int:
@@ -286,7 +419,11 @@ def parse_bing_images(html: str, limit: int = _SEARCH_LIMIT) -> list[dict[str, s
 
 
 def pick_search_results(
-    items: list[dict[str, str]], name: str = "", city: str = "", limit: int = 3
+    items: list[dict[str, str]],
+    name: str = "",
+    city: str = "",
+    limit: int = 3,
+    anchor: str = "",
 ) -> list[dict[str, str]]:
     """把搜索结果排序、过滤，挑出"最可能就是这个地方"的几张（纯函数）。
 
@@ -307,10 +444,16 @@ def pick_search_results(
     也是中山大学附中的一间教室（`【国旗下讲话】我们在陆佑堂做实验`）。两条标题
     都整串命中，只有一条提到"香港"—— 这一分必须给。
     """
-    scored: list[tuple[int, int, float, int, dict[str, str]]] = []
+    scored: list[tuple[int, int, int, float, int, dict[str, str]]] = []
     for order, item in enumerate(items):
         src = str(item.get("src") or "").strip()
         if not src.startswith(("http://", "https://")) or _skipped_url(src):
+            continue
+        # **按所在页面判图**（2026-11-13）：图搜的 ``src`` 常落在图库自己的 CDN
+        # （``img.wenmiyuan.com``），域名看着干净，但页面是"素材预览"。
+        # 真正能说明"这张图是谁拍的、讲的是哪"的是它所在的页面，不是图床。
+        page = str(item.get("page") or "").strip()
+        if page and _host_in(page, _HARD_SKIP_HOSTS):
             continue
         title = str(item.get("title") or "")
         text = f"{title} {item.get('page') or ''}"
@@ -319,10 +462,22 @@ def pick_search_results(
         hits = _name_hits(text, name)
         density = _name_hits(title, name) / max(len(title), 8)
         in_city = 1 if (city and city in text) else 0
-        scored.append((-in_city, -hits, -density, order, item))
+        # 父锚点与城市不同：城市是"加分"，锚点是"**采纳资格**"。同名观光点
+        # （断桥、观景台、玻璃栈道）在别的城市一样有图，标题里没有父景点名就
+        # 根本分不出是哪一个 —— 那种图宁可不要。
+        in_anchor = 1 if (anchor and _anchor_ok(text, anchor)) else 0
+        scored.append((-in_anchor, -in_city, -hits, -density, order, item))
 
-    scored.sort(key=lambda row: (row[0], row[1], row[2], row[3]))
-    return [item for _city, _hits, _density, _order, item in scored[:limit]]
+    if anchor:
+        # ``row[0]`` 是 ``-in_anchor``：命中锚点 = -1。这里要留的是**满足锚点**的，
+        # 原来写成 ``not row[0]``（留 0，即不满足）—— 方向正好反了（2026-11-13
+        # 修）。后果有两层：标题里带地名的正确结果被丢掉，不带地名的反倒留下；
+        # 而所有候选都带地名时列表直接清空，于是"搜到了却一张不给"。
+        # 这就是「Edge 上满屏是图、工具说没有」的第二个主因。
+        scored = [row for row in scored if row[0] < 0]
+
+    scored.sort(key=lambda row: (row[0], row[1], row[2], row[3], row[4]))
+    return [item for *_rank, item in scored[:limit]]
 
 
 def group_by_page(
@@ -379,23 +534,157 @@ def decide_from_search(
     return group[0], None, ""
 
 
+#: 图片搜索的两条端点，按顺序试。``/images/async`` 是浏览器滚动加载时真正取
+#: 结果流的地址；``/images/search`` 在无 JS 时给的是"热门图片"兜底块。
+#:
+#: 2026-11-13 实测（同一台机器、同一批查询）：
+#:
+#: | 查询 | ``/images/search`` | ``/images/async`` |
+#: |---|---|---|
+#: | 深圳大学文山湖 | 35 条全是泛深圳城市图（699pic / 携程） | 搜狐《等一个你——文山湖"守护者"》图集 |
+#: | 深圳技术大学 人工湖 | 同上，完全没有"深技大"三个字 | 深技大官网、西电人工湖治理报道 |
+#:
+#: 用户的原话是"Edge 浏览器有很多图，却给不出图" —— 差别就在这个端点上，
+#: 不是搜索能力不够。所以 async 排第一，search 只当它挂了的备胎。
+_BING_IMG_PATHS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("/images/async", {"async": "1", "first": "1", "count": "35"}),
+    ("/images/search", {"form": "HDRSC2", "count": "35"}),
+)
+
+
 def _bing_images(query: str) -> list[dict[str, str]]:
     """问一次 Bing 图片搜索，返回原始候选（失败返回空列表）。"""
     session = build_session()
     for host in _BING_IMG_HOSTS:
-        try:
-            response = session.get(
-                f"{host}/images/search",
-                params={"q": query, "form": "HDRSC2", "count": "35"},
-                timeout=8,
-            )
-            response.raise_for_status()
-        except Exception:  # noqa: BLE001 —— 换下一个 host
-            continue
-        items = parse_bing_images(response.text)
-        if items:
-            return items
+        for path, extra in _BING_IMG_PATHS:
+            try:
+                response = session.get(
+                    f"{host}{path}",
+                    params={"q": query, **extra},
+                    timeout=10,
+                )
+                response.raise_for_status()
+            except Exception:  # noqa: BLE001 —— 换下一个端点 / host
+                continue
+            items = parse_bing_images(response.text, limit=_RAW_SEARCH_LIMIT)
+            if items:
+                return items
     return []
+
+
+# --------------------------------------------------------------------------- #
+# 浏览器图搜：机构 / 校园这类"文字搜索容易跑偏"的地方优先走它
+# --------------------------------------------------------------------------- #
+
+#: 一眼能看出是"机构内部场景"的词。命中就走浏览器图搜 —— 用户 2026-11-13 的
+#: 原话：「public 机构能不能直接把 playwright 搜索浏览器得到的图片作为首选，
+#: 因为 edge 浏览器出的图前几张通常是没问题的」。
+#:
+#: 为什么这些词要单列：学校/机关的名字常是"机构名 + 小地名"（深圳技术大学 + 湖畔），
+#: 文字搜索会把"湖畔"当成独立关键词，搜回"东野圭吾《湖畔》""南科大湖畔书院"；
+#: 而浏览器里的图片频道按整句理解，第一屏基本就是校内实拍。
+_INSTITUTION_HINTS = (
+    "大学",
+    "学院",
+    "学校",
+    "中学",
+    "小学",
+    "幼儿园",
+    "校区",
+    "校园",
+    "研究院",
+    "研究所",
+    "实验室",
+    "图书馆",
+    "博物馆",
+    "博物院",
+    "美术馆",
+    "科技馆",
+    "档案馆",
+    "展览馆",
+    "体育馆",
+    "医院",
+    "政府",
+    "管理局",
+    "委员会",
+    "办事处",
+    "车站",
+    "机场",
+)
+
+
+def _looks_institutional(name: str, city: str = "") -> bool:
+    """这个名字是不是"机构 / 校园内部"的场景（决定要不要先开浏览器）。"""
+    text = f"{city}{name}"
+    return any(hint in text for hint in _INSTITUTION_HINTS)
+
+
+#: 浏览器图搜的进程内缓存。同一轮里 ``_from_search`` 会依次试 ``城市+地名`` 和
+#: ``地名``，再叠上"锚点分档"，同一句查询可能被用两三次 —— 每用一次起一个浏览器
+#: 就是 2~5 秒。10 分钟内同一句查询直接复用结果。
+_BROWSER_SEARCH_TTL_S = 10 * 60
+_BROWSER_CACHE_MAX = 96
+_BROWSER_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+_BROWSER_LOCK = threading.Lock()
+
+#: 总开关。离线测试与"不想让一次图搜就起一个 Edge"的场景置 False。
+#: 它同时挡住 ``browser_images_available()`` 与真正的浏览器调用 —— 只挡一处
+#: 会留下"明明关掉了还是起浏览器"的漏洞。
+_BROWSER_SEARCH = True
+
+
+def browser_images_available() -> bool:
+    """本机能不能走浏览器图搜（只做轻量探测，不启动浏览器）。"""
+    if not _BROWSER_SEARCH:
+        return False
+    try:
+        return playwright_available() and chromium_available()
+    except Exception:  # noqa: BLE001 —— 探测失败就当没有
+        return False
+
+
+def _browser_images(query: str) -> list[dict[str, str]]:
+    """用真浏览器搜一次图片（带缓存）；失败返回空列表，绝不抛。"""
+    if not _BROWSER_SEARCH:
+        return []
+    key = (query or "").strip()
+    if not key:
+        return []
+    now = time.time()
+    with _BROWSER_LOCK:
+        hit = _BROWSER_CACHE.get(key)
+    if hit and now - hit[0] < _BROWSER_SEARCH_TTL_S:
+        return list(hit[1])
+
+    try:
+        rows, _error = search_images(key, limit=_RAW_SEARCH_LIMIT)
+    except Exception:  # noqa: BLE001 —— 浏览器是附加能力，坏了就当没有
+        return []
+    if not rows:
+        return []
+    with _BROWSER_LOCK:
+        if len(_BROWSER_CACHE) >= _BROWSER_CACHE_MAX:
+            _BROWSER_CACHE.clear()
+        _BROWSER_CACHE[key] = (now, list(rows))
+    return rows
+
+
+def _image_items(query: str, *, prefer_browser: bool = False) -> list[dict[str, str]]:
+    """一句查询拿候选：``prefer_browser`` 时先浏览器再 HTTP，否则反过来。
+
+    两套都留着而不是只留一套：浏览器**准**（和 Edge 同一页结果），代价是每次
+    2~5 秒；HTTP 快（0.3~1 秒），但对"机构名 + 小地名"容易跑偏。机构类地点
+    用户更在意"对不对"，普通景区更在意"快"，所以按名字类型分工。
+    """
+    if prefer_browser and browser_images_available():
+        rows = _browser_images(query)
+        if rows:
+            return rows
+        return _bing_images(query)
+    rows = _bing_images(query)
+    if rows:
+        return rows
+    return _browser_images(query)
 
 
 # --------------------------------------------------------------------------- #
@@ -403,11 +692,23 @@ def _bing_images(query: str) -> list[dict[str, str]]:
 # --------------------------------------------------------------------------- #
 
 
-def pick_images(raw: list[dict[str, Any]], limit: int = 3) -> list[str]:
+def pick_images(
+    raw: list[dict[str, Any]],
+    limit: int = 3,
+    *,
+    min_width: int = MIN_WIDTH,
+    min_height: int = MIN_HEIGHT,
+) -> list[str]:
     """从页面里的 ``<img>`` 列表挑出像"实拍大图"的那几张（纯函数，可离线测）。
 
     判据只有像素尺寸和长宽比 —— 不需要理解图片内容，也不会误伤。
     按面积从大到小排，因为帖子里的头图通常就是最好的那张。
+
+    ``min_width`` / ``min_height`` 可低配：**区域图集**要的量级不一样。地点图要
+    "看清这个景点"，小图不够；区域图是"看看这片区什么样"，多张并排看氛围。
+    实测本地宝的攻略配图统一是 500×200 的横幅（为列表和正文共用一套版式），
+    按地点的 480×300 门槛会把整页挡成零张 —— 而那条 300 的线本来是为"缩略图"
+    划的，不是为这种横图划的。
     """
     picked: list[tuple[int, str]] = []
     seen: set[str] = set()
@@ -424,7 +725,7 @@ def pick_images(raw: list[dict[str, Any]], limit: int = 3) -> list[str]:
             height = int(item.get("h") or 0)
         except (TypeError, ValueError):
             continue
-        if width < MIN_WIDTH or height < MIN_HEIGHT:
+        if width < min_width or height < min_height:
             continue
         ratio = width / height if height else 0
         if not (MIN_RATIO <= ratio <= MAX_RATIO):
@@ -483,6 +784,56 @@ def _split_place(name: str) -> tuple[str, str]:
     return (text[:cut], text[cut:]) if cut else ("", text)
 
 
+#: 区域名的"通名"。判据取**词尾** —— 中文地名的区别信息几乎总落在最后 1~2 字，
+#: 这和 ``_split_place`` / ``name_matches`` 判"尾串"是同一个道理。
+#: 只收高置信的几个：``大道`` 这类线性地物不收，它更像一个点（问"XX大道"给的
+#: 是那条路的实景，不是一片街区）。
+_REGION_TAILS = ("区", "县", "镇", "乡", "新区", "片区", "商圈", "一带", "辖区")
+
+#: 以"区/镇"结尾却**不是**一片地方，或者虽然是片地方但该按"一个点"处理：
+#: 「世界之窗景区」要的是景区大门，不是整片街景。
+_NOT_REGION_WORDS = (
+    "景区",
+    "园区",
+    "校区",
+    "厂区",
+    "小区",
+    "社区",
+    "街区",
+    "库区",
+    "灾区",
+    "开发区",
+    "度假区",
+)
+
+
+def need_shape(name: str) -> str:
+    """这个名字该走哪条找图链路：``"region"``（一片地方）或 ``"point"``（一个点）。
+
+    **为什么是规则，不是让模型判**（2026-11-11）：模型在这件事上已经有前科 ——
+    问"福田区夜景"时它把名字拆成"市民中心、平安金融中心、会展中心"三个地标，
+    拆分那一刻"夜景"两个字就丢了（后来靠 ``theme`` 参数补救）。再把"这是区域
+    需求吗"交给它判断，等于把同一个错误换个地方重犯。规则判错了至少能复现、
+    能写测试、能直接指到词表里的哪一项。
+
+    形态只看 ``name``，**不看 theme**：``"市民中心夜景"`` 是点状需求（百科和高德
+    都能给到合格的夜景图），只有名字本身指一片地方时才该走区域图集。
+    把"带不带夜景"混进形态判断，会把点状需求误送进区域通道。
+
+    ``public``（学校/博物馆这类有官网的地方）不在这里判：那件事靠
+    ``travel._is_public_site`` 的词表，且优先级高于本函数（有官网的点，官网是
+    一手图源；而"区"没有官网可言）。
+    """
+    text = _norm_name(name)
+    if not text:
+        return "point"
+    if text.endswith(_NOT_REGION_WORDS):
+        return "point"
+    if text.endswith(_REGION_TAILS):
+        return "region"
+    return "point"
+
+
 def _is_official(url: str) -> bool:
     host = _host(url)
     return any(host.endswith(suffix) for suffix in _OFFICIAL_SUFFIXES)
@@ -499,13 +850,71 @@ def _root_domain(url: str) -> str:
 
 
 def _org_in(text: str, org: str) -> bool:
-    """``text`` 里出现的是不是**这个**机构（``深圳技术大学`` 不是 ``南宁师范大学``）。"""
+    """``text`` 里出现的是不是**这个**机构（``深圳技术大学`` 不是 ``南宁师范大学``）。
+
+    阈值必须比"通用地名"严一档（2026-11-13 实测）：``深圳技术大学`` 与
+    ``深圳职业技术大学`` 的最长连续公共片段是「技术大学」四个字，按四字阈值
+    会判成同一所学校 —— 于是深技大图书馆的配图里混进了深职大图书馆的图。
+    机构名本身就是一个专名，**少一个字就是另一家**，所以要求整串出现，或者
+    只允许漏一个字（``深圳技术大学`` 六字要连上五字）。
+    """
     if not org:
         return True
-    return org in text or _name_hits(text, org) >= min(4, len(org))
+    if org in text:
+        return True
+    return _name_hits(text, org) >= max(4, len(org) - 1)
 
 
-def _page_matches(text: str, name: str) -> bool:
+def _anchor_parts(anchor: Any) -> list[str]:
+    """把锚点参数归一成**必须全部命中**的一组词。
+
+    2026-11-12 起锚点是 ``[城市, 父景点]`` 这样的多元组而不是一个字符串：
+    只给城市的一级 point 也要"城市 + 景点同现"（「星光大道」搜回央视节目，
+    就是因为城市没参与判定），二级 point 还要再加父景点。
+    """
+    if not anchor:
+        return []
+    if isinstance(anchor, str):
+        return [anchor.strip()] if anchor.strip() else []
+    parts: list[str] = []
+    for item in anchor:
+        text = str(item or "").strip()
+        if text and text not in parts:
+            parts.append(text)
+    return parts
+
+
+def _anchor_ok(text: str, anchor: Any) -> bool:
+    """锚点（城市 / 上级景区）是否**全部**出现在这段文字里。
+
+    2026-11-12 用户定的规矩：「查找图片时必须要带上必要地名信息，即帖子、官网
+    等都要同时有地名、景点」。没有地名、或判断不出是哪个城市，就**绝不采纳**。
+
+    为什么必须是硬门槛而不是加分项：同名景点的图往往比"没有图"危险得多 ——
+    「星光大道」搜回来的是央视节目 Logo、「断桥」在好几个城市都有，视觉模型
+    又判断不了"这是不是杭州那座桥"。宁可交链接，不可交错图。
+
+    ``anchor`` 为空时恒真（调用方确实判断不出城市的情况不收紧）；传列表时
+    **每一个**都要命中，任一缺失即否决。
+    """
+    parts = _anchor_parts(anchor)
+    if not parts:
+        return True
+    return all(_anchor_one_ok(text, part) for part in parts)
+
+
+def _anchor_one_ok(text: str, anchor: str) -> bool:
+    """单个锚点是否出现：整串优先，拆写时按命中字数退让。"""
+    if anchor in text:
+        return True
+    # 名称被拆写（"杭州西湖" → 标题只写"西湖"）时退一步按命中字数判，
+    # 阈值与 ``_org_in`` 一致：4 字以内要求整串，长名允许漏一两个字。
+    return _name_hits(text, anchor) >= min(4, len(anchor))
+
+
+def _page_matches(
+    text: str, name: str, *, org_ok: bool = False, title: str = "", anchor: str = ""
+) -> bool:
     """候选页（尤其是官网文章）与目标地点的关系够不够硬。
 
     只按 ``_relevant``（4 字连续）判会把官网一堆同站文章放进来：``深圳技术大学
@@ -516,20 +925,41 @@ def _page_matches(text: str, name: str) -> bool:
        就是「日期 + 湖畔」，不放宽这一档，最好的那篇反而进不来；
     3. 两档都不成立就否掉 —— "投放一批锦鲤""英语角预告"这类同站文章不含通名，
        正是被这一条挡住的。
+
+    ``org_ok``：机构归属**已经由域名担保**时置 True（见 ``_collect_pages``）。
+    2026-11-11 的缺口：高校写湖不写校名，官方那篇标题就叫「润园湖」，域名
+    ``zs.sztu.edu.cn``、URL 里只有拼音缩写和数字 ID —— 要求标题复述校名，
+    等于把**最该发的那张图**挡在门外。这个开关只放宽"机构名"这一条，对象词
+    那两档一个字都不松。
+
+    放宽之后噪声面变大（同站标题只要含通名就进来，``松山湖网球赛`` 就是这类），
+    所以 ``org_ok`` 时通名档额外要求**通名落在标题尾部**（``title`` 参数，不含
+    URL 部分）—— 学校和场馆命名景物，"湖"几乎总在末尾。
     """
     if not text or not name:
+        return False
+    # 父锚点先判：它比"对象词"更便宜、也更硬 —— 地名都对不上，后面几档没有意义。
+    if not _anchor_ok(text, anchor):
         return False
     org, obj = _split_place(name)
     if not obj:
         return _relevant(text, name)
     # 有机构就必须连机构一起对上：否则「南宁师范大学师园学院」那篇《人工湖》
     # 会因为"对象词出现"被当成深技大的湖 —— 与高德那次事故是同一类错。
-    if org and org not in text and _name_hits(text, org) < min(4, len(org)):
+    # 例外只有一种：域名已经证明是本机构（``org_ok``）。
+    if not org_ok and org and not _org_in(text, org):
         return False
     if obj in text:
         return True
     noun = obj[-1:]
-    return noun in _HEAD_NOUNS and noun in text
+    if noun not in _HEAD_NOUNS or noun not in text:
+        return False
+    if not org_ok or not title:
+        return True
+    # 通名要落在**标题的景物名末尾**。官网标题的尾巴上常挂着「-深圳技术大学-
+    # 新材料与新能源」这类部门/栏目后缀，得先剥掉，否则「湖」会被挤到 8 字之外；
+    # 而剥完之后只看末尾 3 字，才挡得住「松山湖网球赛」（湖在中间，那是场比赛）。
+    return noun in _title_head(title)[-3:]
 
 
 def _search_items(query: str, max_results: int = 8) -> list[dict[str, Any]]:
@@ -560,13 +990,38 @@ _ADMIN_TITLE_HINTS = (
     "招生",
 )
 
+#: 与地名同框的"内容垃圾页"：中小学作文库、范文站、试题站。它们标题里必有完整
+#: 地名（《游深圳博物馆》），所以能过相关性判据，但正文是学生习作 —— 给链接等于
+#: 把用户送错地方（2026-11-11 实测：问"深圳博物馆"的链接，第一条是"游深圳博物馆
+#: 小学作文"）。这一类**既不给图也不给链接**。
+_JUNK_TITLE_HINTS = (
+    "作文",
+    "范文",
+    "读后感",
+    "观后感",
+    "日记",
+    "周记",
+    "试题",
+    "练习题",
+    "教案",
+    "课件",
+    "简历",
+    "模板下载",
+)
+
+
+def _is_junk_title(title: str) -> bool:
+    return any(hint in title for hint in _JUNK_TITLE_HINTS)
+
 
 def _usable_page(url: str) -> bool:
-    if not url.startswith(("http://", "https://")):
-        return False
-    if _skipped_url(url):
-        return False
-    return not url.lower().endswith((".pdf", ".mp4", ".zip"))
+    """这个页面能不能开浏览器取图。等价于 ``_page_kind(url) == "fetch"``。
+
+    保留这个名字是因为它被当作"页面可抓"的通俗说法在用；真正的三态判断在
+    ``_page_kind`` —— 打不开但值得给链接的页面（知乎）在这里是 False，
+    在 ``_page_kind`` 里是 ``"link"``。
+    """
+    return _page_kind(url) == "fetch"
 
 
 #: 候选页的标题。链接降级时要把 `[标题](url)` 交给模型，没有标题就只能写个
@@ -576,13 +1031,28 @@ _PAGE_TITLES: dict[str, str] = {}
 _MAX_PAGE_TITLES = 200
 
 
+def _title_head(title: str) -> str:
+    """剥掉标题上的站点/栏目后缀，留下"这件事叫什么"。
+
+    ``2024年1月1日鱼跃润湖-深圳技术大学-新材料与新能源`` → ``2024年1月1日鱼跃润湖``
+
+    官网标题几乎都是「正文标题-部门-栏目」这种拼法，判断"这篇讲的是不是这个
+    景物"必须看前半截；直接取尾巴会取到「新材料与新能源」。
+    """
+    text = (title or "").strip()
+    if not text:
+        return ""
+    short = text.split("_")[0].split(" - ")[0].split("|")[0].strip() or text
+    return short.split("-")[0].strip() or short
+
+
 def _remember_title(url: str, title: str) -> None:
     """记下候选页标题，压成"给人看的一行"（去掉站点后缀）。"""
-    text = (title or "").strip()
-    if not url or not text:
+    if not url:
         return
-    short = text.split("_")[0].split(" - ")[0].split("|")[0].strip() or text
-    short = short.split("-")[0].strip() or short
+    short = _title_head(title)
+    if not short:
+        return
     _PAGE_TITLES[url] = short[:40]
     while len(_PAGE_TITLES) > _MAX_PAGE_TITLES:
         _PAGE_TITLES.pop(next(iter(_PAGE_TITLES)))
@@ -592,26 +1062,139 @@ def page_title(url: str) -> str:
     return _PAGE_TITLES.get(url, "")
 
 
-def _collect_pages(items: list[dict[str, Any]], name: str, *, official_only: bool) -> list[str]:
+#: 正文探测的小缓存。键是页面地址，值是剥过标签的正文。
+#: 上限 120 条就够：一次配图最多探 2 页，长跑进程里也不会无限涨。
+_PAGE_TEXT: dict[str, str] = {}
+_PAGE_TEXT_MAX = 120
+
+
+def _page_text_has(url: str, name: str, *, anchor: str = "") -> bool:
+    """这页的**正文**有没有提到 ``name``（标题没提到时的补充判据）。
+
+    为什么需要它：官网新闻的标题常常只写事件（「后勤保障部投放一批锦鲤」），
+    真正的地点（人工湖）在正文里。用户问「深技大湖畔」时，那篇正文有 4 张
+    湖照，却是全站唯一相关的一页 —— 按标题判会全军覆没。
+
+    为什么敢放宽：这道口子只对 ``org_ok`` 的**本机构官网**开、且限量 2 页。
+    域名已经担保了"这是深技大说的"，正文再担保"讲的是湖"，两层合起来
+    比图搜里一条"标题含地名"的二手转载更硬。
+
+    ``anchor``（城市/父景点）同样要在正文里出现：问「断桥残雪」时，
+    官网讲西湖全景的稿子不能因为提到"西湖"就过关。
+    """
+    text = _PAGE_TEXT.get(url, "")
+    if not text:
+        try:
+            response = build_session().get(url, timeout=8)
+            response.raise_for_status()
+            soup = BeautifulSoup(response.text, "lxml")
+            for tag in soup(["script", "style", "noscript"]):
+                tag.decompose()
+            text = " ".join(soup.get_text(" ").split())[:20000]
+        except Exception:  # noqa: BLE001 —— 附加判据，失败就当"没提到"
+            text = ""
+        if len(_PAGE_TEXT) >= _PAGE_TEXT_MAX:
+            _PAGE_TEXT.clear()
+        _PAGE_TEXT[url] = text
+    if not text:
+        return False
+    if anchor and not _anchor_ok(text, anchor):
+        return False
+    return _relevant(text, name)
+
+
+def _collect_pages(
+    items: list[dict[str, Any]],
+    name: str,
+    *,
+    official_only: bool,
+    roots: list[str] | tuple[str, ...] = (),
+    link_pool: list[str] | None = None,
+    anchor: str = "",
+    body_probe: list[int] | None = None,
+) -> list[str]:
+    """从一次搜索结果里挑出值得开浏览器看的页面。
+
+    ``anchor`` 是父锚点（城市或上级景区）：非空时，标题里必须同时出现它才收。
+    二级 point（"西湖 → 断桥"）靠这一条挡住"别的城市的同名断桥"。一级 point 传
+    城市也可以，但**不强制** —— 中文标题常只写景物名（"西湖风景名胜区"不提杭州），
+    硬要城市会把最好的官网页面挡在外面。
+
+    ``roots`` 是本轮**已确认属于该机构**的根域（``sztu.edu.cn``）。页面落在这
+    些域名下时，机构归属已由域名担保，标题不必再复述一遍校名 —— 见
+    ``_page_matches`` 的 ``org_ok``。
+
+    ``link_pool`` 传进来的话，**打不开**的页面（``_page_kind == "link"``）会追加到
+    这个列表里，而不是混进返回值 —— 返回值只放"能开浏览器"的页面。
+
+    **判断顺序是刻意的**：先 ``_page_matches``（标题讲的是不是这件事），再分
+    「能不能抓」。反过来做的话，打不开的页面在"相关性都没确认"时就被丢掉，
+    兜底链接会变成瞎给：点了打不开、内容还不沾边，比"没找到"更糟。
+    """
     pages: list[str] = []
+    links: list[str] = []
     for item in items:
         url = str(item.get("url") or "")
         title = str(item.get("title") or "")
-        if not _usable_page(url):
+        kind = _page_kind(url)
+        if kind == "drop":
             continue
         if official_only and not _is_official(url):
             continue
         if any(hint in title for hint in _ADMIN_TITLE_HINTS):
             continue
-        if not _page_matches(f"{title} {url}", name):
+        if _is_junk_title(title):
             continue
+        host_root = _root_domain(url) if official_only else ""
+        org_ok = bool(host_root) and host_root in roots
+        if not _page_matches(
+            f"{title} {url}", name, org_ok=org_ok, title=title, anchor=anchor
+        ):
+            # 官网里"标题没写清、正文写了"的稿子很常见：深技大后勤部那篇
+            # 《后勤保障部投放一批锦鲤》正文讲的就是校园人工湖，标题里只有"锦鲤"。
+            # 只看标题会把这类**唯一有实拍图的官方页**挡在门外 —— 2026-11-13
+            # 实测，用户问"深技大湖畔"，回答只有一句"没图"+ 这篇的链接，
+            # 而它正文里躺着 4 张湖照。
+            #
+            # 只对**同域官网**开这道口子，并且限量（``body_probe`` 是可变预算，
+            # 每轮最多探 2 页）：多开一个页面就是多 1~3 秒，不能为了一次配图
+            # 把所有候选都探一遍。
+            _obj = _split_place(name)[1]
+            if not (
+                body_probe
+                and body_probe[0] > 0
+                and org_ok
+                # 站内首页/栏目索引页不认正文：它必然提到这个地名（校园简介里
+                # 全都有），一读就过，然后横幅被当成实拍。除非标题本身就叫这个
+                # 对象（``lib.sztu.edu.cn`` 那种专站首页）。
+                and not (_is_index_page(url) and _obj not in title)
+                and _page_text_has(url, name, anchor=anchor)
+            ):
+                continue
+            body_probe[0] -= 1
+        # 标题先记下：打不开的页面也要能显示成 `[标题](url)`，否则给出去的
+        # 是光秃秃一条地址。
         _remember_title(url, title)
+        if kind == "link":
+            if url not in links:
+                links.append(url)
+            continue
         if url not in pages:
             pages.append(url)
+    if link_pool is not None:
+        for url in links:
+            if url not in link_pool:
+                link_pool.append(url)
     return pages
 
 
-def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
+def _official_pages(
+    base: str,
+    name: str,
+    limit: int = MAX_PAGES,
+    link_pool: list[str] | None = None,
+    anchor: str = "",
+) -> list[str]:
     """去**机构官网**找。分三层，前一层空才走下一层：
 
     1. ``机构 对象 官网`` —— 直接问，命中率不高但最准；
@@ -621,6 +1204,9 @@ def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
 
     为什么值得多花这两三次搜索：高校、医院、机关这类地点，**官网才是最早、
     最全的图片来源**，而它们几乎从不出现在"游记/图片"这类查询里。
+
+    ``link_pool``：官网里的 PDF（招生简章、场馆导览）取不出实拍图，但地址本身
+    对用户有用，收进这里当兜底。
     """
     org, obj = _split_place(name)
     keyword = obj or name
@@ -629,12 +1215,17 @@ def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
     pages: list[str] = []
     roots: list[str] = []
     queries: list[str] = []
+    #: 本轮允许"按正文认页面"的次数。2 足够（官网同一件事通常就一两篇），
+    #: 又不至于为了一份配图连开十个页面。
+    body_probe: list[int] = [2]
     if org and obj:
         queries.append(f"{org} {obj} 官网")
     queries.append(f"{name} 官网")
 
+    batches: list[list[dict[str, Any]]] = []
     for query in queries:
         items = _search_items(query)
+        batches.append(items)
         # **先收域名、再判内容**：结果里那些"标题不沾边"的官方页（后勤发锦鲤、
         # 英语角预告）本身不能当候选，但它们把机构根域（``sztu.edu.cn``）暴露了
         # 出来 —— 后面的站内搜索就靠这个域名。丢了它，官网那一层等于没走。
@@ -651,11 +1242,6 @@ def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
             root = _root_domain(url)
             if root and root not in roots:
                 roots.append(root)
-        for url in _collect_pages(items, name, official_only=True):
-            if url not in pages:
-                pages.append(url)
-        if len(pages) >= limit:
-            return pages[:limit]
     if not roots and org:
         # 上面两条查询都没遇到官方域名时，才单独问一次"机构 官网"来发现根域。
         for item in _search_items(f"{org} 官网"):
@@ -665,6 +1251,22 @@ def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
             root = _root_domain(url)
             if root and root not in roots:
                 roots.append(root)
+    # **域名收齐了再挑页面**：判断"这篇官方文章讲的是不是这个地点"要靠 roots
+    # （同域即本机构），边搜边挑会漏掉先出现的那批。
+    for items in batches:
+        for url in _collect_pages(
+            items,
+            name,
+            official_only=True,
+            roots=roots,
+            link_pool=link_pool,
+            anchor=anchor,
+            body_probe=body_probe,
+        ):
+            if url not in pages:
+                pages.append(url)
+        if len(pages) >= limit:
+            return pages[:limit]
     for root in roots[:1]:
         # "对象 + 校园"：加这个词是为了压掉同站里**同名但不同地**的文章
         # （``site:sztu.edu.cn 湖`` 会把「松山湖·网球赛」排上来 —— 那是东莞的湖）。
@@ -673,7 +1275,16 @@ def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
         if noun and noun != keyword:
             probes.append(f"site:{root} {noun} 校园")
         for query in probes:
-            for url in _collect_pages(_search_items(query), name, official_only=True):
+            found = _search_items(query)
+            for url in _collect_pages(
+                found,
+                name,
+                official_only=True,
+                roots=roots,
+                link_pool=link_pool,
+                anchor=anchor,
+                body_probe=body_probe,
+            ):
                 if url not in pages:
                     pages.append(url)
             if len(pages) >= limit:
@@ -681,20 +1292,59 @@ def _official_pages(base: str, name: str, limit: int = MAX_PAGES) -> list[str]:
     return pages[:limit]
 
 
-def _candidate_pages(query: str, name: str = "", limit: int = MAX_PAGES) -> list[str]:
+def _candidate_pages(
+    query: str,
+    name: str = "",
+    limit: int = MAX_PAGES,
+    link_pool: list[str] | None = None,
+    anchor: str = "",
+) -> list[str]:
     """搜索候选页，挑出值得开浏览器看的几个。
 
     **官网排在前面**：官方站点讲的是这个地方本身，不是"顺手拍到的旅游照"；
     游记类站点留给官网没结果时兜底。给了 ``name`` 就要求标题沾边才进候选 ——
     抓页面这一步最怕"打开一篇完全不相干的稿子"，而标题是开浏览器之前唯一的信号。
-    """
-    pages: list[str] = _official_pages(query, name, limit=limit)
 
-    for url in _collect_pages(_search_items(f"{query} 游记 图片"), name, official_only=False):
+    ``link_pool`` 收"打不开但确实讲这件事"的页面：知乎、小红书的图文攻略是
+    这一类的主要来源（登录墙/反爬），用户自己点开能看，我们抓不到。
+    """
+    pages: list[str] = _official_pages(
+        query, name, limit=limit, link_pool=link_pool, anchor=anchor
+    )
+
+    for url in _collect_pages(
+        _search_items(f"{query} 游记 图片"),
+        name,
+        official_only=False,
+        link_pool=link_pool,
+        anchor=anchor,
+    ):
         if url not in pages:
             pages.append(url)
         if len(pages) >= limit:
             break
+
+    if len(pages) < limit:
+        # **向图搜借召回**（2026-11-13）：文本搜索对「机构 + 小地名」这类组合
+        # 会跑偏 —— 实测「深圳技术大学 湖畔 校园」回的是深圳政府在线和东野圭吾
+        # 的小说《湖畔》，而同一批词的**图片搜索**是通的，每条结果还自带
+        # ``page``（图所在的那篇文章）。于是那条官网新闻（标题只写"投放锦鲤"、
+        # 正文和配图都是校内湖）就有机会被捞回来，再由 ``body_probe`` 核正文。
+        for item in _bing_images(query):
+            url = str(item.get("page") or "").strip()
+            title = str(item.get("title") or "")
+            if not url or url in pages or _page_kind(url) != "fetch":
+                continue
+            if _host_in(url, _HARD_SKIP_HOSTS):
+                continue
+            if not _page_matches(
+                f"{title} {url}", name, title=title, anchor=anchor
+            ):
+                continue
+            _remember_title(url, title)
+            pages.append(url)
+            if len(pages) >= limit:
+                break
     return pages[:limit]
 
 
@@ -703,19 +1353,191 @@ def _candidate_pages(query: str, name: str = "", limit: int = MAX_PAGES) -> list
 # --------------------------------------------------------------------------- #
 
 
+def find_page(
+    name: str,
+    city: str = "",
+    *,
+    official_first: bool = False,
+    theme: str = "",
+    shape: str = "",
+    anchor: str = "",
+) -> dict[str, Any] | None:
+    """只要**页面**，不取图 —— 用户明说"给个链接/在哪看"时走这条。
+
+    用户 2026-11-11 的规矩：「用户特别提出要链接时就直接给相关链接」。这时再去
+    下载、过视觉闸、压缩落盘是白费时间，而且**多一层失败可能**：他本来就没要图，
+    图下不下来与答案无关，却会让整条路径报"没找到"。
+
+    选页面的顺序与取图那条链一致（机构先官网、区域先专题文章），只是终点从
+    "一张图"换成"一条 URL"：
+
+    - ``official_first`` → 官网页面（机构类的地点是它自己写的，最准）；
+    - 区域 → 专题文章（``_collect_region_pages``），顺序即相关度；
+    - 其余 → 图片搜索/游记的候选页，再退到"打不开但确实讲这件事"的池子。
+
+    **不下载 ≠ 不验证相关性**：进池前都过了 ``_page_matches`` 或
+    ``_collect_region_pages`` 的标题判据，所以不会把"沾边就给"的链接交出去。
+    """
+    name = (name or "").strip()
+    if not name:
+        return None
+    base = name
+    for part in [city, *_anchor_parts(anchor)]:
+        if part and part not in base:
+            base = f"{part}{base}"
+    pool: list[str] = []
+    pages: list[str] = []
+    try:
+        if official_first:
+            pages = _official_pages(
+                base, name, limit=MAX_PAGES, link_pool=pool, anchor=anchor
+            )
+        if not pages:
+            if (shape or need_shape(name)) == "region":
+                for query in _region_queries(base, theme):
+                    for url in _collect_region_pages(
+                        _search_items(query),
+                        name,
+                        city=city,
+                        theme=theme,
+                        link_pool=pool,
+                    ):
+                        if url not in pages:
+                            pages.append(url)
+                    if len(pages) >= MAX_PAGES:
+                        break
+            else:
+                pages = _candidate_pages(base, name, link_pool=pool, anchor=anchor)
+    except Exception:  # noqa: BLE001 —— 附加功能，拿不到就当没有
+        pass
+
+    for url in _prefer_readable_pages(pages + pool):
+        # 只认 https：前端链接白名单只放行 https，给个 http 过去等于死链。
+        if not url.startswith("https://"):
+            continue
+        if _is_guide_url(url):
+            # 排到这里的只剩"怎么用这个网站"的教程页 —— 用户要的是"这个地方的
+            # 链接"，交一篇《认识图书馆门户网站》的视频页不合用。站点首页比他更
+            # 想看的东西都在这儿，退到首页。
+            root = _site_root(url)
+            return {
+                "url": root,
+                "title": page_title(root) or name,
+                "count": None,
+                "reason": "page",
+            }
+        return {
+            "url": url,
+            "title": page_title(url) or name,
+            "count": None,
+            "reason": "page",
+        }
+    return None
+
+
+#: "怎么用这个网站/这个馆"的页面：招生简章、使用指南、视频导览。
+#: 它们确实讲这家机构，但**没在讲这个地方本身** —— 用户要"深圳大学图书馆的链接"，
+#: 交一篇《认识图书馆门户网站》的视频教程页是不合用的（2026-11-11 实测命中）。
+_GUIDE_URL_HINTS = (
+    "/video",
+    "/shipin",
+    "guide",
+    "/help",
+    "使用指南",
+    "导览",
+    "操作说明",
+)
+
+
+def _prefer_readable_pages(urls: list[str]) -> list[str]:
+    """把"怎么用"这类教程页沉底，保持其余页面的原有顺序（即相关度）。
+
+    只调顺序、不删条目：万一只有教程页可用，给一条总比一条不给好（``find_page``
+    在只剩教程页时会退到站点的首页）。
+    """
+    head: list[str] = []
+    tail: list[str] = []
+    for url in urls:
+        if _is_guide_url(url):
+            tail.append(url)
+        else:
+            head.append(url)
+    return head + tail
+
+
+def _is_guide_url(url: str) -> bool:
+    low = url.lower()
+    return any(hint in low for hint in _GUIDE_URL_HINTS)
+
+
+def _site_root(url: str) -> str:
+    """``https://www.lib.szu.edu.cn/help/guide/videos/02`` → ``https://www.lib.szu.edu.cn/``
+
+    只换路径、不换域名：库的站点和学校站点是两个站，退到学校首页就答错了。
+    """
+    parsed = urlsplit(url)
+    if not parsed.netloc:
+        return url
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
+
+def official_pages(name: str, city: str = "", limit: int = MAX_PAGES) -> list[str]:
+    """谈这个地点的**机构官网**页面（URL 列表，按相关度）。
+
+    给 ``poi_info`` 用：机构类地点的开放时间、预约方式、馆藏说明，官网一手的
+    比聚合站二手的好，所以这些页面要排在候选最前面读（2026-11-11 用户要求）。
+    """
+    base = f"{city}{name}" if city and city not in name else name
+    try:
+        return _official_pages(base, name, limit=limit)
+    except Exception:  # noqa: BLE001 —— 附加功能，拿不到就当没有
+        return []
+
+
 def _photo_from_url(
-    src: str, name: str, page: str = "", thumb: str = ""
+    src: str,
+    name: str,
+    page: str = "",
+    thumb: str = "",
+    demand: dict[str, Any] | None = None,
+    index: int = 0,
 ) -> tuple[dict[str, Any] | None, str]:
-    """下载一张图并包装成统一的照片结构；失败返回 ``(None, 原因)``。
+    """下载一张图、**看一眼它到底是什么**，再决定要不要。
 
     原图太大（>3MB，帖子里常见）时改用 Bing 的缩略图顶上：那张一定小、一定快，
     分辨率虽降到 1000px 级，放进聊天卡片里看不出来。
+
+    **官方页**额外开 ``shrink``：官网正文图是编辑器传的原图（实测 10662×5584 /
+    28MB），按 3MB 拒掉等于白走一趟官网；缩到 1920px 就够聊天卡片用。
+
+    **视觉判定（2026-11-11）**：下载完先让 ``_vision`` 标注，地图/手绘/截图/徽标/
+    拼图一律不发 —— 官网的**校园导览图**被当成"图书馆外景"发出去，就是这么来的。
+    需求（要湖、要夜景）由 ``demand`` 传；不传就从地名里推断。
+    判定服务不可用时 ``fits`` 返回 True，行为与改造前一致。
     """
-    local, image_error = _images.localize(src, allow_any=True)
+    local, image_error = _images.localize(
+        src,
+        allow_any=True,
+        shrink=_is_official(page) if page else False,
+        # 同站图片放行：这个页面我们已经打开过，取它的图不扩大访问面。
+        # 校园网里 ``www.sztu.edu.cn`` 常解析到 10.x 内网地址，只按公网判会把
+        # 官网图全判死（2026-11-13 实测：4 张候选全是"host not allowed"）。
+        trusted_host=_host(page) if page else "",
+    )
     if not local and thumb and "too large" in (image_error or ""):
-        local, image_error = _images.localize(thumb, allow_any=True)
+        local, image_error = _images.localize(
+            thumb, allow_any=True, trusted_host=_host(page) if page else ""
+        )
     if not local:
         return None, image_error or "ImageError"
+
+    tags = _vision.describe(local)
+    wanted = demand if demand is not None else _vision.demand_from_name(name)
+    ok, why = _vision.fits(tags, wanted)
+    if not ok:
+        return None, f"视觉判否：{why}"
+
     page_host = _host(page) or _host(src) or "网页"
     return (
         {
@@ -724,13 +1546,120 @@ def _photo_from_url(
             "origin": src,
             "caption": name,
             "credit": f"图片来自公开网页 {page_host}，仅用于行程参考",
+            # 溯源三件套：出问题时能答"这张出自哪篇文章的第几幅"。**不参与判重**
+            # —— 同一张图会从百科、帖子、图搜三处进来，来源不同、图是同一张；
+            # 判重必须凭图片本身，凭来源会漏。
+            "page": page,
+            "page_title": page_title(page) if page else "",
+            "page_index": int(index or 0),
+            # 标签只用于排查"这张为什么被留下"，不进前端
+            "tags": tags or None,
         },
         "",
     )
 
 
+#: 一页里最多送几张去视觉判定。判定 1~3 秒/张（并发 4 路），再多就是拿时间
+#: 换一个大概率不存在的更好候选。
+_VISION_PROBES = 4
+
+#: 最多试几个帖子组。头名组判否要往后看，但不能把 12 条候选全试一遍 ——
+#: 三组约等于"给两次补救机会"，再往后收益断崖式下降。
+_MAX_PAGE_GROUPS = 3
+
+
+def _photo_from_many(
+    candidates: list[dict[str, Any]],
+    name: str,
+    page: str,
+    demand: dict[str, Any] | None = None,
+    budget: int = _VISION_PROBES,
+) -> tuple[dict[str, Any] | None, str]:
+    """一页里好几张合格大图时，用视觉判定挑出**唯一**那张符合需求的。
+
+    这是在给"同帖多图就降级给链接"那条规则松绑：以前 5 张图里明明有一张是湖，
+    也只能把整页链接交出去。现在能挑出来 —— 但**只有恰好一张**符合才发；
+    两张以上仍降级，因为那正是"分不清哪张才是它"（用户 2026-11-10 定的尺度）。
+
+    ``candidates`` 是候选**项**（带 ``src``/``thumb``/``page``），不是裸 URL：
+    原图下载失败时还要靠 ``thumb`` 顶上。
+    """
+    probes = [
+        item
+        for item in candidates
+        if isinstance(item, dict) and str(item.get("src") or "").startswith("http")
+    ][: max(1, int(budget or _VISION_PROBES))]
+    if not probes:
+        return None, "网页图片：这一页没有可下载的候选"
+
+    def _one(pair: tuple[int, dict[str, Any]]):
+        index, item = pair
+        return _photo_from_url(
+            str(item["src"]),
+            name,
+            str(item.get("page") or page),
+            str(item.get("thumb") or ""),
+            demand=demand,
+            index=index,
+        )
+
+    indexed = list(enumerate(probes))
+    if len(indexed) == 1:
+        photo, error = _one(indexed[0])
+        if not photo:
+            return None, error
+        # 唯一候选也要过闸：这一页里恰好只有它对得上，不代表用户没看过它
+        keep, why = photo_gate.check(photo)
+        return (photo, "") if keep else (None, f"这一页的图刚给过（{why}）")
+
+    with ThreadPoolExecutor(max_workers=min(4, len(indexed))) as pool:
+        results = list(pool.map(_one, indexed))
+    matched = [photo for photo, _error in results if photo]
+    # 先过闸再判"是不是恰好一张"：判重之后只剩一张，仍然是"能确定"的
+    matched = [photo for photo in matched if photo_gate.check(photo)[0]]
+    if len(matched) == 1:
+        return matched[0], ""
+    if not matched:
+        reasons = [error for _photo, error in results if error]
+        detail = "；".join(dict.fromkeys(reasons))[:90]
+        return None, f"网页图片：这一页 {len(probes)} 张候选都不符合（{detail}）"
+    return None, f"网页图片：这一页有 {len(matched)} 张都符合，无法确定哪张才是它"
+
+
+def _pick_with_tiers(
+    items: list[dict[str, str]],
+    name: str,
+    city: str,
+    *,
+    limit: int,
+    anchor: Any,
+) -> list[dict[str, str]]:
+    """锚点由严到松挑候选：`城市+父景点` → `父景点` → `不设锚点`。
+
+    为什么不是一档到底：著名景点（故宫、西湖）的图片标题几乎不写城市，
+    硬要"北京"会把整页结果清空；而同名观光点（断桥残雪）又必须要求父景点。
+    先严后松，两类都能拿到图 —— 松的那一档只在严的那档**一条都没有**时才启用。
+    """
+    parts = _anchor_parts(anchor)
+    tiers: list[Any] = [anchor]
+    if len(parts) > 1:
+        tiers.append(parts[-1])
+    if parts:
+        tiers.append("")
+    for tier in tiers:
+        picked = pick_search_results(items, name, city, limit=limit, anchor=tier)
+        if picked:
+            return picked
+    return []
+
+
 def _from_search(
-    base: str, name: str, city: str = ""
+    base: str,
+    name: str,
+    city: str = "",
+    demand: dict[str, Any] | None = None,
+    *,
+    anchor: str = "",
 ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
     """图片搜索：先按"城市+地名"问，问不出来再退回"地名"单独问。
 
@@ -741,84 +1670,762 @@ def _from_search(
     百度百科的图集。反过来 ``星光大道`` 单独问会命中央视同名节目 —— 所以
     **带城市的查询永远排在前面**，退到地名只是补救，不是等价替换。
 
-    头名帖子是多图时**直接返回链接**，不再换查询试：换个查询只会换来另一个
-    图集，多花的几秒换不到"确定"。
+    **筛选而不是一问定生死（2026-11-11 方案A）**：头名那张判否（地图 / 没水 /
+    白天）时继续往后看，不再"选中就发" —— 一张手绘地图曾经把后面真正的实拍
+    全挡住。但头名**组里多张都符合**时仍然降级给链接，不换帖再猜：那才是用户
+    说的"换个帖子碰运气"。
     """
     queries: list[str] = []
-    for query in (f"{base} 实景", f"{name} 实景"):
-        if query not in queries:
+    # 有明确主题词时，**带主题的查询排最前**：否则"福田区夜景"这一路搜回来的
+    # 全是白天的图，视觉闸只能一张张判否，最后一无所获。查询词是唯一能
+    # 表达"我要夜里那张"的手段（百科/高德的代表图永远是白天）。
+    if demand and demand.get("time") == "night":
+        for query in (f"{base} 夜景", f"{name} 夜景"):
+            if query not in queries:
+                queries.append(query)
+    # **不给查询硬加「实景」**（2026-11-13）：实测「深圳技术大学图书馆 实景」
+    # 会被 Bing 放宽成"深圳城市风光"，35 条全是 699pic 素材与携程攻略；
+    # 去掉后缀反而头一条就是招生网的图书馆页。视觉闸本来就负责剔掉"不是照片"，
+    # 查询词再加它只会把结果带偏 —— 这是"Edge 有图、工具没图"的主因。
+    for query in (base, name):
+        if query and query not in queries:
             queries.append(query)
+
+    # **锚点分档，由严到松**：见 ``_pick_with_tiers``。著名景点的图片标题
+    # 几乎不写城市（「日出时的故宫有多美」），硬要"北京"会清空整页结果。
+    # **机构/校园先开浏览器**（2026-11-13）：这类名字是"机构 + 小地名"，
+    # 文字搜索会把小地名当独立关键词，搜回同名的小说、别处的同名点位。
+    # 浏览器里的图片频道按整句理解，第一屏基本就是校内/馆内实拍 —— 用户原话
+    # 「edge 浏览器出的图前几张通常是没问题的」。
+    prefer_browser = _looks_institutional(name, city)
 
     last_error = ""
     for query in queries:
-        items = _bing_images(query)
+        items = _image_items(query, prefer_browser=prefer_browser)
         if not items:
             last_error = "图片搜索：没有结果"
             continue
-        item, ambiguous, note = decide_from_search(items, name, city)
-        if ambiguous:
-            return None, note, ambiguous
-        if not item:
-            last_error = note or "图片搜索：结果与地点名不沾边"
-            continue
-        photo, error = _photo_from_url(
-            item["src"], name, item.get("page", ""), item.get("thumb", "")
+        picked = _pick_with_tiers(
+            items, name, city, limit=_SEARCH_LIMIT, anchor=anchor
         )
-        if photo:
-            return photo, "", None
-        last_error = f"图片搜索：候选都下载失败（{error}）"
+        if not picked and not prefer_browser and browser_images_available():
+            # HTTP 回来一堆图，却一条都不沾边（实测「深圳技术大学 人工湖」：
+            # 35 条全是别的学校的湖）。换浏览器再搜一次同一句 —— 这就是用户
+            # 在 Edge 里看到的那一页，还不行才算"确实没有"。
+            alt = _browser_images(query)
+            if alt:
+                picked = _pick_with_tiers(
+                    alt, name, city, limit=_SEARCH_LIMIT, anchor=anchor
+                )
+        if not picked:
+            last_error = "图片搜索：结果与地点名不沾边"
+            continue
+        for page, group in group_by_page(picked)[:_MAX_PAGE_GROUPS]:
+            photo, error = _photo_from_many(group, name, page, demand)
+            if photo:
+                return photo, "", None
+            if len(group) >= _MAX_IMAGES_PER_POST:
+                # 头名组多图且挑不出唯一一张 → 按约束给链接，不换帖再猜
+                head = group[0]
+                return (
+                    None,
+                    error,
+                    {
+                        "url": str(head.get("page") or ""),
+                        "title": str(head.get("title") or ""),
+                        "count": len(group),
+                    },
+                )
+            last_error = error or last_error
     return None, last_error or "图片搜索：没有结果", None
 
 
-def _from_pages(
-    base: str, name: str
-) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
-    """抓帖子兜底；页里合格大图 ≥2 张时**不挑图**，只把链接交上去。
+def image_size(head: bytes) -> tuple[int, int]:
+    """从图片**文件头**读出 ``(宽, 高)``；读不出来返回 ``(0, 0)``。
 
-    ``pick_images(limit=3)`` 会把"这一页到底有几张"抹平，所以这里传
-    ``len(images)`` —— 数出来的数量就是"能不能确定"的依据。
+    为什么不用浏览器给尺寸：``page_images`` 靠 Playwright，而 Playwright 是
+    **可选依赖**（``requirements-web.txt``，不装项目照跑）。官网的文章图几乎都
+    躺在静态 HTML 的 ``<img>`` 里，没道理因为"本机没装浏览器"就把整条官网图片
+    链路废掉。头部解析不下载整张图，前 256KB 就够。
+
+    只认四种常见格式：PNG / JPEG / GIF / WEBP。别的返回 0，交给上层当"不知道"。
     """
-    pages = _candidate_pages(base, name)
-    if not pages:
-        return None, "网页图片：没搜到可读的页面", None
+    if not head or len(head) < 16:
+        return 0, 0
+    if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+        return (
+            int.from_bytes(head[16:20], "big"),
+            int.from_bytes(head[20:24], "big"),
+        )
+    if head[:6] in (b"GIF87a", b"GIF89a") and len(head) >= 10:
+        return (
+            int.from_bytes(head[6:8], "little"),
+            int.from_bytes(head[8:10], "little"),
+        )
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+        chunk = head[12:16]
+        if chunk == b"VP8X":
+            width = int.from_bytes(head[24:27], "little") + 1
+            height = int.from_bytes(head[27:30], "little") + 1
+            return width, height
+        if chunk == b"VP8L" and len(head) >= 25:
+            bits = int.from_bytes(head[21:25], "little")
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+        return 0, 0
+    if head[:2] == b"\xff\xd8":
+        index = 2
+        while index + 9 < len(head):
+            if head[index] != 0xFF:
+                index += 1
+                continue
+            marker = head[index + 1]
+            if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                index += 2
+                continue
+            segment = int.from_bytes(head[index + 2 : index + 4], "big")
+            if segment <= 0:
+                return 0, 0
+            # SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15 都带尺寸
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                return (
+                    int.from_bytes(head[index + 7 : index + 9], "big"),
+                    int.from_bytes(head[index + 5 : index + 7], "big"),
+                )
+            index += 2 + segment
+    return 0, 0
+
+
+#: 静态 HTML 里最多给几张图探尺寸。探一次是"读前 256KB"，便宜的代价也不能乘 30。
+_STATIC_IMAGE_PROBES = 6
+_SIZE_PROBE_BYTES = 256 * 1024
+
+
+def _probe_image_size(http: Any, url: str) -> tuple[int, int]:
+    """流式读一点就判尺寸；拿不到返回 ``(0, 0)``。"""
+    try:
+        response = http.get(url, timeout=TIMEOUT, stream=True)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    try:
+        if getattr(response, "status_code", 200) >= 400:
+            return 0, 0
+        buffer = b""
+        for chunk in response.iter_content(chunk_size=16 * 1024):
+            if not chunk:
+                continue
+            buffer += bytes(chunk)
+            width, height = image_size(buffer)
+            if width and height:
+                return width, height
+            if len(buffer) >= _SIZE_PROBE_BYTES:
+                break
+        return image_size(buffer)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    finally:
+        closer = getattr(response, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _static_page_images(url: str) -> tuple[list[dict[str, Any]], str]:
+    """**不开浏览器**，只读静态 HTML 里的 ``<img>``，并探出真实尺寸。
+
+    这是 ``page_images`` 的降级：本机没装 Playwright（可选依赖）时，官方文章页
+    的图照样在 HTML 里，能读出来就不该报"这页没图"。尺寸探不出来的一律丢掉 ——
+    没有尺寸就没有"够不够大、是不是长条拼图"的判据，宁可不给。
+    """
+    try:
+        http = build_session()
+        response = http.get(url, timeout=TIMEOUT)
+    except Exception as exc:  # noqa: BLE001
+        return [], f"{type(exc).__name__}"
+    if getattr(response, "status_code", 200) >= 400:
+        return [], f"HTTP {response.status_code}"
+    try:
+        # 官网常不声明 charset，requests 会退到 ISO-8859-1，中文全成乱码。
+        # 配图只按 URL 走，正文乱码不影响；但 apparent_encoding 让"跳过广告图"
+        # 这类按字判断的规则也能用上。
+        encoding = getattr(response, "apparent_encoding", None)
+        if encoding:
+            response.encoding = encoding
+        html = response.text
+    except Exception as exc:  # noqa: BLE001
+        return [], f"{type(exc).__name__}"
+    if not html:
+        return [], "EmptyBody"
+
+    soup = BeautifulSoup(html, "lxml")
+    sources: list[str] = []
+    for node in soup.find_all("img"):
+        src = str(node.get("src") or node.get("data-src") or "").strip()
+        if not src or src.startswith("data:"):
+            continue
+        absolute = urljoin(url, src)
+        if not absolute.startswith(("http://", "https://")):
+            continue
+        if _skipped_url(absolute) or absolute in sources:
+            continue
+        sources.append(absolute)
+
+    if not sources:
+        return [], "NoImages"
+
+    probes = sources[:_STATIC_IMAGE_PROBES]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        sizes = list(pool.map(lambda item: _probe_image_size(http, item), probes))
+    images = [
+        {"src": src, "w": width, "h": height}
+        for src, (width, height) in zip(probes, sizes)
+        if width and height
+    ]
+    return images, "" if images else "NoImages"
+
+
+def _photo_from_page(
+    page: str,
+    name: str,
+    *,
+    official: bool | None = None,
+    demand: dict[str, Any] | None = None,
+    browser: bool = False,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+    """在**一个**页面里取图：``(照片, 说明, 降级链接)``，三者最多一个非空。
+
+    ``pick_images(limit=3)`` 会把"这一页到底有几张"抹平，所以传
+    ``len(images)`` —— 数出来的数量才是"能不能确定"的依据。
+
+    多图时不再一刀切降级（2026-11-11）：先交给视觉判定，能挑出**唯一**一张就发；
+    挑不出才把链接交出去。校园风光页、招生网图文页都是这样，以前整页作废。
+    """
+    # **配图路径默认不开浏览器**（2026-11-11 改）：官网、门户、百科的文章图本来就在
+    # HTML 里，读一遍 1~2 秒；开一次浏览器是 5~8 秒，而一条配图链要过两三个页面，
+    # 实测"市民中心夜景"因此从 12 秒涨到 57 秒。
+    # 多拿到的东西很有限：搜狐那种 ``data-src`` 懒加载页，浏览器也读不到正文大图
+    # （拿到的是 300×200 的裁切缩略图，过不了尺寸闸）。真正的 SPA 站（小红书、
+    # 知乎）本来就在 ``_NO_FETCH_HOSTS`` 里，开浏览器也是登录墙。
+    #
+    # **但机构官网是例外**（2026-11-13）：高校/图书馆的站点越来越多是 JS 渲染，
+    # 静态 HTML 里一张 ``<img>`` 都没有 —— 实测 ``lib.sztu.edu.cn`` 静态 0 张、
+    # 浏览器 56 张（含 1920×880 的馆舍实拍）。这不是"懒加载慢半拍"，是"不跑 JS
+    # 就没有正文"。所以官网这一层允许回落到浏览器，且**只在静态为空时**才付这
+    # 3~4 秒 —— 静态能拿到就一步都不多走。
+    images = _static_page_images(page)[0]
+    if not images and browser:
+        browser_images, _browser_error = page_images(page)
+        images = browser_images or []
+    if not images:
+        return None, "网页图片：页面里没有可用的实拍大图", None
+    is_official_page = _is_official(page) if official is None else official
+    picked = pick_images(images, limit=len(images))
+    if len(picked) >= _MAX_IMAGES_PER_POST:
+        # **官网首页的图要往后多看几张**（2026-11-13 实测）：图书馆首页的轮播
+        # 前四张是活动海报（视觉判否：示意图/截图），真正的馆舍照排在第五张。
+        # 只探前 4 张时整页作废，用户看到的是"找不到图"，而那一页里明明有。
+        # 官网是我们自己确认过的站点，多看几张的误判成本最低。
+        photo, note = _photo_from_many(
+            [{"src": src, "page": page} for src in picked],
+            name,
+            page,
+            demand,
+            budget=8 if is_official_page else _VISION_PROBES,
+        )
+        if photo:
+            return photo, "", None
+        return (
+            None,
+            note,
+            {"url": page, "title": page_title(page), "count": len(picked)},
+        )
+    if not picked:
+        # 官方文章里常见"多张照片拼成一条长图"（实测 1170×2532 的拼图），
+        # 尺寸判据把它排除在外 —— 这恰恰是**不能当某一张用**的图。
+        # 但页面本身值得给：机构官网讲这个地方，比"没找到"有用得多。
+        if official is None:
+            official = _is_official(page)
+        link = (
+            {"url": page, "title": page_title(page), "count": 0, "reason": "official_page"}
+            if official
+            else None
+        )
+        return None, "网页图片：官网有这一页，但配图是一张拼图/无法对应到单个场景", link
+    photo, image_error = _photo_from_url(picked[0], name, page, demand=demand)
+    if photo:
+        keep, why = photo_gate.check(photo)
+        if keep:
+            return photo, "", None
+        return None, f"网页图片：这张刚给过（{why}）", None
+    return None, f"网页图片：{image_error or '候选不可用'}", None
+
+
+def _blocked_link(
+    pool: list[str],
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+    """把「搜到了、但打不开」的页面做成兜底链接（三档出口的第三档）。
+
+    **只取第一条**：后面几条基本是同义重复（同一篇攻略在几个站转载），给一屏
+    链接不如给一条最相关的 —— 候选池本身已按搜索相关性排过序。
+
+    **只接受 https**：``travel.py`` 那侧和前端白名单都只放行 https，给个 http
+    过去等于死链。
+
+    ``count`` 是 ``None`` 而不是 0：这页从来没打开过，不知道里面有几张图。
+    写成 0 会让下游误以为"打开了、只有零张"。
+    """
+    url = next((u for u in pool if u.startswith("https://")), "")
+    if not url:
+        return None, "", None
+    return (
+        None,
+        "网页图片：搜到了这一页，但打不开（登录墙/反爬），没有取到图",
+        {"url": url, "title": page_title(url), "count": None, "reason": "blocked"},
+    )
+
+
+def _from_pages(
+    base: str,
+    name: str,
+    *,
+    official_first: bool = False,
+    demand: dict[str, Any] | None = None,
+    anchor: str = "",
+    allow_browser: bool = False,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
+    """抓帖子兜底；页里合格大图多时先让视觉挑一张，挑不出才交链接。
+
+    ``official_first=True`` 时只走 ``_official_pages``（机构官网），不去搜游记 ——
+    给"学校、博物馆、图书馆"这类地点用：官网是唯一的一手图源，别的都是二手。
+
+    **优先级是「打开看过」压过「没打开」**：官网说"这一页好几张、定不下"
+    （``official_link``）比"知乎那页打不开"（``blocked``）信息量大得多，所以先给
+    前者。两者都只是兜底，一张图都没发出去。
+    """
+    pool: list[str] = []
+    pages = (
+        _official_pages(base, name, link_pool=pool, anchor=anchor)
+        if official_first
+        else _candidate_pages(base, name, link_pool=pool, anchor=anchor)
+    )
     last_error = ""
     official_link: dict[str, Any] | None = None
     for page in pages:
-        images, error = page_images(page)
-        if error or not images:
-            continue
-        picked = pick_images(images, limit=len(images))
-        if len(picked) >= _MAX_IMAGES_PER_POST:
-            return (
-                None,
-                f"网页图片：这一页有 {len(picked)} 张合格大图，无法确定哪张是它",
-                {"url": page, "title": page_title(page), "count": len(picked)},
-            )
-        if not picked:
-            # 官方文章里常见"多张照片拼成一条长图"（实测 1170×2532 的拼图），
-            # 尺寸判据把它排除在外 —— 这恰恰是**不能当某一张用**的图。
-            # 但页面本身值得给：机构官网讲这个地方，比"没找到"有用得多。
-            if official_link is None and _is_official(page):
-                official_link = {
-                    "url": page,
-                    "title": page_title(page),
-                    "count": 0,
-                    "reason": "official_page",
-                }
-            continue
-        photo, image_error = _photo_from_url(picked[0], name, page)
+        # 官网这一层允许"静态为空时开浏览器"（见 ``_photo_from_page(browser=)``）：
+        # 高校/图书馆站点普遍是 JS 渲染，不跑 JS 读不到任何正文图。
+        photo, error, link = _photo_from_page(
+            page, name, demand=demand, browser=allow_browser
+        )
         if photo:
             return photo, "", None
-        last_error = image_error
+        if link and int(link.get("count") or 0) >= _MAX_IMAGES_PER_POST:
+            # 这一页好几张、视觉也挑不出唯一那张 —— 立刻降级，别换页再猜
+            return None, error, link
+        if link and official_link is None:
+            official_link = link
+        if error:
+            last_error = error
     if official_link:
         return (
             None,
             "网页图片：官网有这一页，但配图是一张拼图/无法对应到单个场景",
             official_link,
         )
+    blocked = _blocked_link(pool)
+    if blocked[2]:
+        return blocked
+    if not pages and not last_error:
+        return None, "网页图片：没搜到可读的页面", None
     if last_error:
-        return None, f"网页图片：候选都下载失败（{last_error}）", None
+        return None, last_error, None
     return None, "网页图片：页面里没有可用的实拍大图", None
+
+
+#: 区域图集默认给几张。2026-11-11 用户定："用户需要多张/多张图片时，默认是 5 张"。
+DEFAULT_REGION_PHOTOS = 5
+
+#: **一个页面最多取几张**。用户的原话是"每个节点最多只能取两张，然后往下取图"——
+#: 节点在这里就是"一篇文章/一个页面"。取两张的理由：同一篇攻略里的图风格重复度高，
+#: 第三张开始基本是同机位换角度，对"看看这片区"没有新增信息，却要多付一次视觉判定。
+_MAX_PER_REGION_PAGE = 2
+
+#: **一个地点要多张时，网页这一层最多给几张**（不含首图）。用户 2026-11-13：
+#: "明明有那么多图片来源，Edge 浏览器有很多图，却给不出图" —— 旧值 2 是
+#: "每个节点最多两张"那条例的外推，但它把"我全都要"压成了"只多一张"。
+#: 现在放成 4：首图 1 + 网页 4 = 默认的 5 张，一层就够，不必再等第二层。
+#: 页内仍然最多 2 张（同一篇文章的同机位图重复度高），靠多开页面凑数。
+_MULTI_MAX = 4
+
+#: 区域通道最多开几个专题页。两页 ≈ 4 张候选，加上后面的图搜补位够用了；
+#: 再多就是在拿十几秒换一两张边际图片（实测三页只有第一页出过图）。
+_REGION_PAGES = 2
+
+#: 「一个地点要多张」（多机位）时最多看几个页面。三页是为了**容错**：这一层
+#: 全是静态读（1~2 秒/页），前两页常见"打不开/正文是懒加载"（政府站证书、
+#: 搜狐 data-src），多备一页比多付一次浏览器划算。累计张数仍受
+#: ``_MAX_PER_REGION_PAGE`` 约束 —— 页多不等于图多。
+_MULTI_PAGES = 3
+
+#: 问答页沉底。搜狗问问、百度知道这类页面在"哪里看"这类查询里排得很靠前，
+#: 但里面是零散回答、几乎不配图 —— 先开它们等于白等 2~3 秒才轮到真正的文章页。
+_QA_URL_HINTS = ("wenwen.", "zhidao.", "/wenda/", "/ask/", "answers.")
+
+#: 区域图集的尺寸下限（比地点低一档）。实测本地宝攻略页的配图统一是 500×200 的
+#: 横幅 —— 那是为"列表页和正文共用一套版式"做的，不是缩略图。按地点的 480×300
+#: 判，整页一张都进不来。降高度而不是降宽度：宽度 480 仍然是"小图"的分界，
+#: 而 200 高的横图在聊天里并排看完全够。
+_REGION_MIN_WIDTH = MIN_WIDTH
+_REGION_MIN_HEIGHT = 180
+
+
+def _region_queries(base: str, theme: str) -> list[str]:
+    """区域/主题需求的查询词：**带意图，且不出现"图片"**。
+
+    为什么不能直接搜「福田区 夜景」：搜索引擎把它当**素材词**，图片频道返回的是
+    卖这张图的人（699pic / veer / vcg，标题里塞满关键词，按密度排必然霸榜）。
+    加上"哪里看 / 打卡地 / 攻略"之后，意图分类会切到"攻略内容"，本地宝、马蜂窝
+    那类真去拍过的页面才排得上来。这一步比事后筛素材站更前置 —— 素材站是被
+    拦掉了，但拦完之后候选池只剩空的。
+    """
+    topic = (theme or "").strip()
+    if not topic:
+        # 没给主题（"福田区有什么好玩的"）就别硬凑一个：用"实景"而不是"图片"，
+        # 同样是让搜索落进图文页而不是图库页。
+        return [f"{base} 实景", f"{base} 攻略", f"{base} 有什么好玩"]
+    return [f"{base} {topic} {tail}" for tail in ("哪里看", "打卡地", "攻略")]
+
+
+#: 主题词的近义写法。只用来判断"这页讲的是不是这个主题"，不进查询词。
+#: 中文攻略标题很少写"福田区夜景"，写的是"深圳夜游打卡指南""灯光秀观赏点"——
+#: 所以按整串比对会把图最多的那几篇挡在外面。
+_THEME_ALIASES = {
+    "夜景": ("夜景", "夜色", "夜游", "夜拍", "灯光", "灯光秀", "晚上", "深夜"),
+    "日落": ("日落", "夕阳", "黄昏", "傍晚", "余晖"),
+    "雪景": ("雪景", "下雪", "雪后", "冰雪"),
+    "秋景": ("秋景", "秋天", "赏秋", "红叶", "银杏"),
+}
+
+
+def _theme_ok(text: str, theme: str) -> bool:
+    """这页的标题沾不沾这个主题（``theme`` 为空时一律算沾）。"""
+    if not theme:
+        return True
+    if theme in text:
+        return True
+    return any(word in text for word in _THEME_ALIASES.get(theme, ()))
+
+
+def _region_core(name: str) -> str:
+    """``福田区`` → ``福田``。图片搜索的标题里很少写"区"字（"深圳福田夜景"）。
+
+    ``_relevant`` 要求"名字整串连续命中"，拿"福田区"去比"深圳福田夜景"只有
+    "福田"两字，直接判否 —— 图搜这一档会变成永远空手。
+    """
+    text = _norm_name(name)
+    # **长尾优先**：``新区``/``片区`` 是先匹配"区"就会被切错一个字的
+    # （「龙岗区大鹏新区」→「龙岗区大鹏新」），所以按长度倒序试。
+    for tail in sorted(_REGION_TAILS, key=len, reverse=True):
+        if text.endswith(tail) and len(text) > len(tail):
+            return text[: -len(tail)]
+    return text
+
+
+def _from_region_search(
+    base: str,
+    name: str,
+    *,
+    city: str = "",
+    theme: str = "",
+    demand: dict[str, Any] | None = None,
+    want: int = DEFAULT_REGION_PHOTOS,
+) -> tuple[list[dict[str, Any]], str]:
+    """区域图集的第二档：图片搜索。``(照片, 说明)``。
+
+    **为什么排在专题页后面**：图搜对"区域 + 氛围"这类无主体查询，返回的大头是
+    素材站（实测前 12 条里 699pic 占 6 条），而素材图带水印、是商品不是记录。
+    但素材站已经被 ``_HARD_SKIP_HOSTS`` 硬拦掉了 —— 拦完剩下的（客路、去哪儿、
+    地方新闻）虽然少，却是真拍的，比"一张都没有"强。
+
+    它也不能排第一：拦掉素材站之后候选本来就不多，先跑它会把"有正文图的专题页"
+    永远压在后面。
+
+    ``want`` 在这里是"最多试几张"：候选总数本来就不够时，别为了凑数去撞
+    ``_MAX_PAGE_GROUPS`` 之外的低相关帖。
+    """
+    query = f"{base} {theme}" if theme else f"{base} 实景"
+    items = _bing_images(query)
+    if not items:
+        return [], "图片搜索：没有结果"
+    picked = pick_search_results(items, _region_core(name) or name, city, limit=_SEARCH_LIMIT)
+    if not picked:
+        return [], "图片搜索：结果与这个区域不沾边"
+
+    photos: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for page, group in group_by_page(picked)[:_MAX_PAGE_GROUPS]:
+        candidates = [
+            {
+                "src": str(item.get("src") or ""),
+                "thumb": str(item.get("thumb") or ""),
+                "page": page,
+            }
+            for item in group
+        ]
+        for photo in _photos_from_many(candidates, name, page, demand, want):
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            if origin:
+                seen.add(origin)
+            photos.append(photo)
+            if len(photos) >= want:
+                return photos, ""
+    return photos, ""
+
+
+def _collect_region_pages(
+    items: list[dict[str, Any]],
+    name: str,
+    *,
+    city: str = "",
+    theme: str = "",
+    link_pool: list[str] | None = None,
+) -> list[str]:
+    """区域需求的候选页筛选：**允许"上级地名"担保**。
+
+    区域需求有个陷阱：中文攻略习惯按**整城**写。「深圳福田区最适合看夜景的地方」
+    这样的标题少见，多的是「深圳夜游打卡指南」—— 福田是深圳的一部分，那篇文章
+    里很可能就有福田的点位和图，但标题一个字都不含"福田区"。
+
+    只按 ``_page_matches``（要求名字本身在标题里）筛，实测六条候选里只有本地宝
+    那篇过关，而它是纯文字列表、正文一张图都没有（20 张 `<img>` 全是 500×200
+    的广告位）。放宽到"市名 + 主题词都在"之后，搜狐、头条的图文才进得来。
+
+    放宽的代价必须用**主题词**顶住：只要 ``city`` 出现就收，会把整城的天气、
+    房价、招聘页全收进来，那些页面也带图，但跟"夜景"无关。
+    """
+    pages: list[str] = []
+    for item in items:
+        url = str(item.get("url") or "")
+        title = str(item.get("title") or "")
+        kind = _page_kind(url)
+        if kind == "drop":
+            continue
+        if any(hint in title for hint in _ADMIN_TITLE_HINTS):
+            continue
+        if _is_junk_title(title):
+            continue
+        text = f"{title} {url}"
+        strict = _page_matches(text, name, title=title)
+        loose = bool(city) and city in text and _theme_ok(text, theme)
+        if not (strict or loose):
+            continue
+        _remember_title(url, title)
+        if kind == "link":
+            if link_pool is not None and url not in link_pool:
+                link_pool.append(url)
+            continue
+        if url not in pages:
+            pages.append(url)
+    # 问答页沉底：它们常排在"哪里看"结果的前面，但几乎是纯文字回答，
+    # 先开它们只是把真正的攻略文章往后推。
+    pages.sort(key=lambda u: 1 if any(hint in u for hint in _QA_URL_HINTS) else 0)
+    return pages
+
+
+def _photos_from_many(
+    candidates: list[dict[str, Any]],
+    name: str,
+    page: str,
+    demand: dict[str, Any] | None = None,
+    limit: int = _MAX_PER_REGION_PAGE,
+    skip: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """一页里取最多 ``limit`` 张**过得了闸**的图（区域图集用）。
+
+    与 ``_photo_from_many`` 的分工：那个回答"这一页里是不是只有一张对得上"
+    （地点需求，多图反而说明分不清），这个回答"这一页能给几张能用的"
+    （区域需求，图集正是用户要的）。判据同源，结论相反 —— 所以是两个函数。
+
+    并发判定，但**按候选顺序**取结果（``ThreadPoolExecutor.map`` 保序），
+    而候选本身已由 ``pick_images`` 按面积从大到小排好 —— 拿到的就是这页里
+    最大的那几张，不是随机两张。
+    """
+    probes = [
+        item
+        for item in candidates
+        if isinstance(item, dict)
+        and str(item.get("src") or "").startswith("http")
+        # 已经给用户看过的图不再下载、不再判定：2026-11-13 用户要"再来些"时，
+        # 链路把同样那五张又算了一遍，然后全被冷却丢掉 → 一张不剩。
+        # 在这里就跳过，候选池才会往下走，换到没见过的那些。
+        and (not skip or str(item.get("src") or "") not in skip)
+    ][: max(limit * 2, _VISION_PROBES)]
+    if not probes:
+        return []
+
+    def _one(pair: tuple[int, dict[str, Any]]):
+        index, item = pair
+        return _photo_from_url(
+            str(item["src"]),
+            name,
+            str(item.get("page") or page),
+            str(item.get("thumb") or ""),
+            demand=demand,
+            index=index,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(4, len(probes))) as pool:
+        results = list(pool.map(_one, list(enumerate(probes))))
+
+    photos: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for photo, _error in results:
+        if not photo:
+            continue
+        # 判重在**主线程**做：``_photo_from_url`` 跑在线程池里，contextvars 不跨
+        # 线程继承，在那里判会落到"脚本兜底"那份全局记录上，语义全错。
+        keep, _why = photo_gate.check(photo)
+        if not keep:
+            continue
+        origin = str(photo.get("origin") or "")
+        if origin and origin in seen:
+            continue
+        seen.add(origin)
+        photos.append(photo)
+        if len(photos) >= limit:
+            break
+    return photos
+
+
+def _photos_from_page(
+    page: str,
+    name: str,
+    *,
+    demand: dict[str, Any] | None = None,
+    limit: int = _MAX_PER_REGION_PAGE,
+    browser: bool = False,
+    skip: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """在一个专题页里取最多 ``limit`` 张合格图；取不到返回空列表（不报错）。
+
+    ``browser=False`` 时**只读静态 HTML**：区域通道要开 2~3 个页面，每页开一次
+    浏览器就是 5~8 秒，一次提问要付十五秒以上。而这些站（本地宝、查查吧、
+    欣欣旅游）的图本来就在静态 HTML 里。
+
+    ``browser=True`` 留给**最相关的那一页**：本地宝的正文图是懒加载的，静态读
+    只能拿到侧栏那六张 500×200 的广告位（实测全是"公考指南"横幅），真正的
+    景点照要等浏览器把可视区滚过去才出现。只给第一页开这个口子，是为了拿
+    "一页的 6 秒"换"至少一张真图"，而不是每页都付。
+    """
+    if browser:
+        images, error = page_images(page)
+        if error or not images:
+            images = _static_page_images(page)[0]
+    else:
+        images = _static_page_images(page)[0]
+    if not images:
+        return []
+    picked = pick_images(
+        images,
+        limit=max(limit * 2, _VISION_PROBES),
+        min_height=_REGION_MIN_HEIGHT,
+    )
+    if not picked:
+        return []
+    return _photos_from_many(
+        [{"src": src, "page": page} for src in picked],
+        name,
+        page,
+        demand,
+        limit,
+        skip=skip,
+    )
+
+
+def _from_region_articles(
+    base: str,
+    name: str,
+    *,
+    city: str = "",
+    theme: str = "",
+    demand: dict[str, Any] | None = None,
+    want: int = DEFAULT_REGION_PHOTOS,
+) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
+    """区域/主题需求的入口：**去专题文章里取图，不碰图片搜索**。
+
+    为什么单独一条路（而不是扩 ``_from_search`` 的查询词）：图片搜索对"区域 +
+    氛围"这类**无主体**查询没有正确答案可给 —— 它返回的是"卖这张图的人"。
+    代码里那些图库站已经被 ``_HARD_SKIP_HOSTS`` 拦掉了，但拦完之后前 12 条里
+    剩不下东西，于是整趟变成"没结果"。真正的候选在文章里，不在图片频道里。
+
+    **可信度结构也不同**：地点图能靠图本身核（有主体，"这是不是陆佑堂"）；
+    区域图没有主体可核 —— 没有任何一张图能自证"这是福田区不是南山区"。
+    所以这里的担保来自**来源页标题**（"深圳福田区夜景打卡地"这篇里的图），
+    视觉判定只负责剔形态（手绘 / 素材水印 / 白天 / 不是城市夜景）。
+    两者是并集：缺了来源担保，图对了地方也不对；缺了形态闸，景对了但没法看。
+    """
+    pool: list[str] = []
+    pages: list[str] = []
+    for query in _region_queries(base, theme):
+        for url in _collect_region_pages(
+            _search_items(query), name, city=city, theme=theme, link_pool=pool
+        ):
+            if url not in pages:
+                pages.append(url)
+        if len(pages) >= _REGION_PAGES:
+            break
+
+    photos: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, page in enumerate(pages[:_REGION_PAGES]):
+        # 只给第一页（最相关那页）开浏览器：它是唯一值得付 6 秒的候选，
+        # 后面几页用静态读，拿不到就交给图搜补位。
+        for photo in _photos_from_page(page, name, demand=demand, browser=index == 0):
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            if origin:
+                seen.add(origin)
+            photos.append(photo)
+            if len(photos) >= want:
+                return photos, "", None
+
+    if len(photos) < want:
+        # 专题页不够（很常见：本地宝那类攻略页是纯文字列表，二十张 <img> 全是
+        # 广告位）→ 落到图片搜索补。素材站已被硬拦，剩下的是真实拍摄的转载图。
+        more, _search_note = _from_region_search(
+            base,
+            name,
+            city=city,
+            theme=theme,
+            demand=demand,
+            want=want - len(photos),
+        )
+        for photo in more:
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            if origin:
+                seen.add(origin)
+            photos.append(photo)
+
+    if photos:
+        # 少给了就少给了，说清楚比凑满诚实。上层会把这句话原样交给用户。
+        note = (
+            f"网页图片：凑到 {len(photos)} 张符合的实拍图（要 {want} 张）"
+            if len(photos) < want
+            else ""
+        )
+        return photos, note, None
+
+    blocked = _blocked_link(pool)
+    if blocked[2]:
+        return [], blocked[1], blocked[2]
+    if not pages:
+        return [], "网页图片：没搜到讲这一片的专题页", None
+    return [], "网页图片：专题页里没有符合的实拍图", None
 
 
 def find_photos(
@@ -827,6 +2434,12 @@ def find_photos(
     *,
     want: int = 1,
     with_link: bool = False,
+    official_first: bool = False,
+    demand: dict[str, Any] | None = None,
+    theme: str = "",
+    shape: str = "",
+    anchor: str = "",
+    browser_fallback: bool = False,
 ) -> tuple[list[dict[str, Any]], str] | tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
     """给一个"内部/细节"场景找实拍图。
 
@@ -839,26 +2452,294 @@ def find_photos(
     离线护栏失效（测试会真的连外网）。开关方式下老桩照样生效 —— 它们只返回
     二元组，调用方按长度兼容。
 
+    ``official_first=True``：**先去机构官网**，官网没有页面才退回图片搜索。
+    给学校、博物馆、图书馆这类场所用 —— 2026-11-11 用户提的要求：公众场所的
+    信息与图片「应当优先查询官网」。官网一旦给出结论（有图 / 是拼图 / 好几张
+    分不清），就以官网为准，不再去游记里碰运气：官方都说分不清的地方，二手
+    图集只会更不确定。
+
+    ``demand`` 是"这张图得是什么样"（``{"water": "lake", "time": "night"}``）。
+    不传就从地名里推断（``_vision.demand_from_name``）—— 问"人工湖"自然要求
+    画面里有水，问"夜景"自然要求是夜里。**形态**（地图/手绘/截图/徽标/拼图）
+    永远拦，不看 demand。
+
     照片形状与 ``_images`` 那条链一致：``url`` 是**同源路径**，
     ``source`` 标明来自哪个站点，``origin`` 只用于追溯。
+
+    ``shape="region"``（或名字本身就指一片地方，见 ``need_shape``）时改走
+    ``_from_region_articles``：**专题文章**取代图片搜索，且允许回 ``want`` 张。
+    这是唯一会返回多张的入口 —— 地点需求多图恰恰是"分不清"的信号，区域需求
+    多图才是目标。
     """
     name = (name or "").strip()
     if not name:
         empty = ("", "WebImageError: empty name")
         return ([], *empty, None) if with_link else ([], *empty)
 
-    base = f"{city}{name}" if city and city not in name else name
+    # 检索词按 **城市 → 父景点 → 点位** 叠起来：``杭州西湖断桥残雪``。
+    # 但 ``name`` 本身保持原名 —— 词条名、POI 名、标题校验都用它，
+    # 拼进去的只是"去哪儿搜"。
+    base = name
+    for part in [city, *_anchor_parts(anchor)]:
+        if part and part not in base:
+            base = f"{part}{base}"
 
-    photo, search_error, ambiguous = _from_search(base, name, city)
+    if (shape or need_shape(name)) == "region":
+        # ``theme`` 必须落进 demand：不问"夜景"就只查形态，白天图会一路放行。
+        # 这里自己推一遍而不是指望调用方传 —— 直接调 ``find_photos`` 的路径
+        # （脚本、测试、以后新加的调用点）不会替我们算。
+        need = demand if demand is not None else _vision.demand_from_name(
+            f"{name} {theme}".strip() if theme else name
+        )
+        photos, region_note, region_link = _from_region_articles(
+            base, name, city=city, theme=theme, demand=need, want=max(1, want)
+        )
+        if photos:
+            return (photos, region_note, None) if with_link else (photos, region_note)
+        return ([], region_note, region_link) if with_link else ([], region_note)
+
+    #: 官网只给出「打不开」的页面（多半是招生简章 PDF）时先记在这，**不打断**
+    #: 后面的找图 —— 那是能力边界，不是结论。真的一张图都没有才交出去。
+    official_blocked: dict[str, Any] | None = None
+
+    if official_first:
+        photo, official_error, official_link = _from_pages(
+            base,
+            name,
+            official_first=True,
+            demand=demand,
+            anchor=anchor,
+            allow_browser=browser_fallback,
+        )
+        if photo:
+            return ([photo], "", None) if with_link else ([photo], "")
+        if official_link and str(official_link.get("reason") or "") == "blocked":
+            official_blocked = official_link
+        elif official_link:
+            # 官网给了明确结论（拼图 / 多图分不清）—— 按约束交给链接，不换帖再猜
+            return (
+                ([], official_error, official_link)
+                if with_link
+                else ([], official_error)
+            )
+        # 官网连页面都没有，才落到下面两条路
+
+    photo, search_error, ambiguous = _from_search(base, name, city, demand, anchor=anchor)
     if photo:
         return ([photo], "", None) if with_link else ([photo], "")
     if ambiguous:
         # 图片搜索已经给出"帖里有好几张"的结论，就不必再开浏览器抓一遍
         return ([], search_error, ambiguous) if with_link else ([], search_error)
 
-    photo, page_error, page_link = _from_pages(base, name)
+    photo, page_error, page_link = _from_pages(base, name, demand=demand, anchor=anchor)
     if photo:
         return ([photo], "", None) if with_link else ([photo], "")
 
     note = f"{search_error}；{page_error}"
-    return ([], note, page_link) if with_link else ([], note)
+    fallback = page_link or official_blocked
+    return ([], note, fallback) if with_link else ([], note)
+
+
+def _from_search_many(
+    base: str,
+    name: str,
+    city: str = "",
+    *,
+    want: int = 2,
+    demand: dict[str, Any] | None = None,
+    anchor: str = "",
+    skip: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """图片搜索里**同一个地点**的几张图（多机位补图用）。
+
+    与 ``_from_search`` 的差别就是"多图不是歧义"：用户已经拿到首图、明确要多看
+    几个角度，所以这里不判"多图即降级"，只保证每张都过视觉闸 + 每页最多 2 张。
+
+    为什么它比翻页面快：一次图搜就是一次请求，页面里要等浏览器把懒加载滚出来
+    （``find_more_photos`` 那条路 5~15 秒）。实测「深圳大学文山湖 更多图片」，
+    图搜能给出搜狐图集里的实拍，而翻官网只翻出一张百科图。
+    """
+    photos: list[dict[str, Any]] = []
+    # ``skip`` 是"上一轮已经贴过的原图地址"。放进 ``seen`` 就不会被再次下载，
+    # 候选池才会继续往下走 —— 这是"再来些"能真的换一批的前提。
+    seen: set[str] = set(skip or ())
+    # **两个查询都要试**：``base`` 是"城市 + 地名"，对同名景点必要（香港星光
+    # 大道）；但搜索引擎对前缀很敏感 ——「北京故宫」几乎搜不到东西，「故宫」
+    # 一搜一大把（2026-11-13 实测：前者 0 张，后者 4 张）。所以不能"有结果就
+    # 停"，得按"有没有可用照片"来判断要不要换下一个查询。
+    queries = [base] if base == name else [base, name]
+    prefer_browser = _looks_institutional(name, city)
+    picked: list[dict[str, str]] = []
+    for query in queries:
+        items = _image_items(query, prefer_browser=prefer_browser)
+        if not items:
+            continue
+        picked = _pick_with_tiers(
+            items, name, city, limit=_SEARCH_LIMIT, anchor=anchor
+        )
+        if not picked and not prefer_browser and browser_images_available():
+            alt = _browser_images(query)
+            if alt:
+                picked = _pick_with_tiers(
+                    alt, name, city, limit=_SEARCH_LIMIT, anchor=anchor
+                )
+        if picked:
+            break
+    for page, group in group_by_page(picked):
+        if not page or _host_in(page, _HARD_SKIP_HOSTS):
+            continue
+        for photo in _photos_from_many(
+            group, name, page, demand, _MAX_PER_REGION_PAGE, skip=seen
+        ):
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            if origin:
+                seen.add(origin)
+            photos.append(photo)
+            if len(photos) >= want:
+                return photos
+    return photos
+
+
+def find_official_photos(
+    name: str,
+    city: str = "",
+    *,
+    want: int = 3,
+    demand: dict[str, Any] | None = None,
+    skip: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
+    """**机构官网**里给同一个地点取最多 ``want`` 张：``(照片, 说明, 兜底链接)``。
+
+    为什么单开一条而不是调 ``find_more_photos``：后者先走图搜，而高校/图书馆/
+    博物馆这类地方的图搜结果经常是"别的学校、别处的同名场馆"。用户 2026-11-13
+    的原话是"细到具体的校内场景时，直接带上具体场景重新走 public，重新去浏览器
+    找" —— 也就是说：**认得出这是机构的地方，图就该从它自己的站点上取**，
+    而不是去全网碰运气。
+
+    「重新去浏览器找」是这条的关键：这类站点越来越多是 JS 渲染，静态 HTML 里
+    一张 ``<img>`` 都没有（实测 ``lib.sztu.edu.cn`` 静态 0 张、浏览器 56 张）。
+    所以这里 ``browser=True``，代价是每页 3~4 秒，只对官网付。
+    """
+    name = (name or "").strip()
+    if not name:
+        return [], "WebImageError: empty name", None
+    want = max(1, int(want or 1))
+    limit = min(want, DEFAULT_REGION_PHOTOS)
+    base = name
+    if city and city not in base:
+        base = f"{city}{base}"
+
+    pool: list[str] = []
+    pages = _official_pages(base, name, link_pool=pool)
+    photos: list[dict[str, Any]] = []
+    seen: set[str] = set(skip or ())
+    last_error = ""
+    for page in pages[:2]:
+        left = limit - len(photos)
+        if left <= 0:
+            break
+        for photo in _photos_from_page(
+            page, name, demand=demand, limit=left, browser=True, skip=seen
+        ):
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            if origin:
+                seen.add(origin)
+            photos.append(photo)
+            if len(photos) >= limit:
+                return photos, "", None
+        if not photos:
+            last_error = "网页图片：官网页面里没有可用的实拍大图"
+
+    if photos:
+        return photos, "", None
+    blocked = _blocked_link(pool)
+    if blocked[2]:
+        return [], blocked[1], blocked[2]
+    return [], last_error or "网页图片：没找到官网页面", None
+
+
+def find_more_photos(
+    name: str,
+    city: str = "",
+    *,
+    want: int = 2,
+    demand: dict[str, Any] | None = None,
+    official_first: bool = False,
+    anchor: str = "",
+    skip: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
+    """给**同一个地点**再补几张图（多机位）：``(照片列表, 说明, 兜底链接)``。
+
+    与 ``find_photos`` 的分工不是"要 1 张还是要 N 张"，而是**问的东西不同**：
+
+    - ``find_photos`` 问"这个地点是哪一张" —— 所以同页出现 ≥2 张反而要降级给链接
+      （分不清才是那一路的结论，2026-11-10 定的）；
+    - 这个函数问"这个地点还能不能再给几张" —— 用户**已经拿到了首图**，明确要
+      多机位（不同角度/不同时段），此时多张不是歧义，是需求本身。
+
+    正因为它跳过了"多图即降级"那一步，**只能由调用方在 want>1 时调用**，
+    不许拿它当 ``find_photos`` 的多图版本用：单张需求走这里，会绕开那道防线。
+
+    每页最多 ``_MAX_PER_REGION_PAGE``（2）张、最多 ``_MULTI_PAGES`` 页，
+    累计上限 ``_MULTI_MAX``（4）张 —— 首图 1 + 网页 4 正好是默认的 5 张。
+    页内仍限两张：同一篇文章的同机位图重复度高，凑数靠多开页面，不靠一页刷满。
+    """
+    name = (name or "").strip()
+    if not name:
+        return [], "WebImageError: empty name", None
+    limit = max(1, min(int(want or 1), _MULTI_MAX))
+    base = name
+    for part in [city, *_anchor_parts(anchor)]:
+        if part and part not in base:
+            base = f"{part}{base}"
+
+    pool: list[str] = []
+    # **先图搜、后翻页**（2026-11-13 用户定的）：他要的是"Edge 里那些图"。
+    # 翻页那一路受懒加载和反爬限制，一个页常常只出一张；图搜一次就能拿到
+    # 同一地点不同角度的好几张。翻页留作补位，不是主路。
+    photos: list[dict[str, Any]] = _from_search_many(
+        base, name, city, want=limit, demand=demand, anchor=anchor, skip=skip
+    )
+    seen: set[str] = {
+        str(photo.get("origin") or "") for photo in photos if photo.get("origin")
+    }
+    if len(photos) >= limit:
+        return photos[:limit], "", None
+
+    pages = (
+        _official_pages(base, name, link_pool=pool, anchor=anchor)
+        if official_first
+        else _candidate_pages(
+            base, name, limit=_MULTI_PAGES + 1, link_pool=pool, anchor=anchor
+        )
+    )
+
+    for page in pages[:_MULTI_PAGES]:
+        # **全静态**：多机位这一步要连开两三页，每页开一次浏览器就是 5~12 秒，
+        # 而这一层只是"补几张"，不值得让用户等半分钟。实测第一页常是政府/高校
+        # 官网页（证书或懒加载，浏览器也拿不到图），多开几次纯属白等。
+        for photo in _photos_from_page(
+            page, name, demand=demand, browser=False, skip=skip
+        ):
+            origin = str(photo.get("origin") or "")
+            if origin and origin in seen:
+                continue
+            if origin:
+                seen.add(origin)
+            photos.append(photo)
+            if len(photos) >= limit:
+                return photos, "", None
+
+    if photos:
+        return photos, f"网页图片：只凑到 {len(photos)} 张（要 {limit} 张）", None
+
+    blocked = _blocked_link(pool)
+    if blocked[2]:
+        return [], blocked[1], blocked[2]
+    if not pages:
+        return [], "网页图片：没搜到讲它的页面", None
+    return [], "网页图片：页面里没有符合的实拍图", None

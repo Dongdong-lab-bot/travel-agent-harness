@@ -11,5 +11,9 @@ lxml>=5.0
 # 正文抽取首选；若安装困难可移除，web_fetch 会自动降级到 bs4
 trafilatura>=1.8
 
+# 官网正文图的缩放（可选）：官网原图常有 5~30MB，装了就缩到 1920px 再存；
+# 不装也能跑，只是那类超大图会按 3MB 硬闸拒掉（见 _images.SHRINK_MAX_BYTES）
+Pillow>=10.0
+
 # ===== 测试 =====
 pytest>=8.0
