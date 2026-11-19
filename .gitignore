@@ -4,6 +4,12 @@
 # 运行时会话与轨迹
 sessions/
 
+# 运行期数据库：SQLite 二进制，每轮对话都在写，还带 -wal / -shm 两个临时文件。
+# 版本化它只会让仓库一路膨胀，而且换机器后旧库会把新库"顶回去"。
+data/*.db
+data/*.db-shm
+data/*.db-wal
+
 # 景点配图的运行期缓存（FR-51）
 # 图片按源 URL 的哈希命名，问哪个景点就下哪个 —— 属"运行时产物"，不是源码。
 # 不进库有两个好处：仓库不涨二进制；换一台机器第一次问会自动重下。
@@ -12,6 +18,10 @@ web/assets/spots/
 
 # WorkBuddy 本地工作日志（内部记录，不入库）
 .workbuddy/
+
+# 本地验收用的临时目录：Playwright 调试脚本 + 登录 Cookie（ck.txt）
+# 里面既有 15MB 的 pytest 临时会话，也有有效会话凭据，一起排除
+.tmp-pytest/
 
 # Python
 __pycache__/
