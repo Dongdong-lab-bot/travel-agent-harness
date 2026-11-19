@@ -95,6 +95,8 @@ __all__ = [
     "source_extra",
     "source_name",
     "transit_available",
+    "transit_path",
+    "transit_path_available",
 ]
 
 #: 优先级顺序：**百度主力，腾讯接公交与 POI，高德最后兜底**。
@@ -158,6 +160,9 @@ _INTERFACE: dict[str, dict[str, str]] = {
         "geocode": "geocoder/v1",
         "poi": "place/v1/search",
         "route": "direction/v1",
+        # 公交几何与公交路线是**同一个接口**，两种投影：``route`` 给模型读站名、
+        # ``transit_path`` 给地图画折线。
+        "transit_path": "direction/v1/transit",
     },
     "amap": {
         "geocode": "geocode/geo",
@@ -173,6 +178,14 @@ _INTERFACE: dict[str, dict[str, str]] = {
         "path": "directionlite/v1",
     },
 }
+
+#: ``kind`` -> provider 上必须存在的函数名。缺了就在 ``_run`` 里**跳过**这家：
+#: "没有这个能力"不是"试过并失败"，记成 attempt 会让日志把两件事混成一件。
+_CAPABILITY: dict[str, str] = {
+    "path": "route_path",
+    "transit_path": "transit_path",
+}
+
 
 #: ``attempts[].outcome`` 的全部取值（写死一份，文档与测试都照它断言）。
 OUTCOMES: tuple[str, ...] = (
@@ -266,6 +279,23 @@ def path_available() -> bool:
     for provider in PROVIDERS:
         module = _PROVIDER_MODULES.get(provider)
         if module is None or not hasattr(module, "route_path"):
+            continue
+        if _has_key(provider):
+            return True
+    return False
+
+
+def transit_path_available() -> bool:
+    """公交**逐段几何**现在取得到吗。
+
+    与 ``transit_available()`` 是两个问题：那个问"能不能算出公交方案"（百度也算），
+    这个问"能不能画出来"（目前只有腾讯给了 ``steps[].lines[].polyline`` 与站点坐标）。
+    混成一个闸的后果是：只配百度时前端会一直请求、一直拿不到几何，最后每条
+    公交都退化成一条直线，看起来像"我们没做公交"。
+    """
+    for provider in PROVIDERS:
+        module = _PROVIDER_MODULES.get(provider)
+        if module is None or not hasattr(module, "transit_path"):
             continue
         if _has_key(provider):
             return True
@@ -507,12 +537,13 @@ def _call_provider(
         return module.geocode(*args, **kwargs)
     if kind == "poi":
         return module.poi_search(*args, **kwargs)
-    if kind == "path":
-        # 折线是**可选能力**：不是每家 provider 都会实现（腾讯/高德没有）。
+    if kind in ("path", "transit_path"):
+        # 折线与公交几何都是**可选能力**：不是每家 provider 都会实现
+        # （腾讯/高德没有 ``route_path``，百度没有 ``transit_path``）。
         # 用 getattr 探一步，缺了就当成"这家没有这个能力"，而不是抛 AttributeError。
-        func = getattr(module, "route_path", None)
+        func = getattr(module, _CAPABILITY[kind], None)
         if func is None:
-            return None, f"{provider}: no path capability"
+            return None, f"{provider}: no {kind} capability"
         return func(*args, **kwargs)
     return module.route(*args, **kwargs)
 
@@ -581,9 +612,10 @@ def _run(
     for provider in PROVIDERS:
         if wants_transit and provider not in TRANSIT_PROVIDERS:
             continue
-        # 折线同理：没有 ``route_path`` 的 provider 直接跳过，**不记 attempt** ——
+        # 折线/公交几何同理：没有这个函数的 provider 直接跳过，**不记 attempt** ——
         # 同上，"没有这个能力"不是"试过并失败"。
-        if kind == "path" and not hasattr(_PROVIDER_MODULES.get(provider), "route_path"):
+        capability = _CAPABILITY.get(kind)
+        if capability and not hasattr(_PROVIDER_MODULES.get(provider), capability):
             continue
 
         if not _has_key(provider):
@@ -705,6 +737,20 @@ def route_path(
     ``_baidu.PATH_MODES`` 里有原因。
     """
     return _run("path", (mode, origin, destination), {"session": session})
+
+
+def transit_path(
+    origin: str, destination: str, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """公交方案的**逐段几何**（步行段 + 乘车段 + 途经站坐标），只给地图画线用。
+
+    返回 ``{"status": 0, "result": {"legs": [...]}}`` —— 与 ``route_path`` 同形
+    （都看 ``status`` / ``result``），所以 ``check_status`` / ``outcome_of`` 直接照用。
+
+    它和 ``route("transit", ...)`` 是同一个接口的两种投影：那个给模型读站名，
+    这个给前端画线。**不要合并** —— 合并的代价见 ``_tencent.transit_path``。
+    """
+    return _run("transit_path", (origin, destination), {"session": session})
 
 
 def outcome_of(payload: Any) -> str:

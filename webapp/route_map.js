@@ -12,6 +12,11 @@
  *    500~900 米 —— 看起来像"数据错了"。
  * 4. **先画示意线，再换成真实道路**：真实折线逐段从 /api/route_path 取，
  *    取不到就留着虚线示意，一段失败不影响其他段。
+ * 5. **一段交通方式一条线、一个颜色**：步行绿、驾车蓝、公交紫、地铁橙、
+ *    高铁玫红、航班青。公交从 /api/transit_path 拿逐段几何后拆开画，
+ *    沿线站点打点、换乘打环点；高铁与航班是跨城的，直接连直线。
+ * 6. **标签是 DOM 不是 Label**：BMapGL.Label 被 removeOverlay 后 div 会残留，
+ *    重画几次就叠出好几个同样的标签。DOM + pointToPixel 才是这版 SDK 的正解。
  *
  * 合规：只使用百度地图（国内持证地图源），不引入 Google / Mapbox / OSM；
  * 浮层给底部留 28px，百度 logo 与版权始终可见。
@@ -39,11 +44,34 @@
   var PATH_RETRY = 1;
   var PATH_RETRY_DELAY = 900;      // 百度按秒计窗口，立刻重试等于再撞一次
 
+  /* 每段一种交通方式一个颜色。**颜色本身是信息**：同一条行程里蓝的是车、
+     绿的是走、橙的是地铁、玫红的是高铁、青的是航班 —— 用户扫一眼就知道
+     "哪一段要坐车、哪一段要走路"，不用去读卡片。
+     数值取的是能在一张偏白的底图上都能分清、又不会被 3D 楼块吃掉的色相。 */
   var MODE = {
-    driving: { color: "#1f7aec", weight: 5 },
-    walking: { color: "#12a065", weight: 4 },
-    transit: { color: "#8250df", weight: 4 }
+    driving: { color: "#1f7aec", weight: 5 },   // 驾车
+    walking: { color: "#12a065", weight: 4 },   // 步行
+    riding: { color: "#0ca678", weight: 4 },    // 骑行
+    transit: { color: "#8250df", weight: 4 },   // 公交（没有逐段几何时的兜底色）
+    rail: { color: "#c2255c", weight: 5 },      // 高铁 / 城际
+    flight: { color: "#0891b2", weight: 5 }     // 航班
   };
+
+  /* 一段公交方案里的**每一小段**各自上色：走一段、坐一站、再换乘。
+     与上面的 MODE 分开是因为它们回答两个不同的问题 —— MODE 是"这段路怎么走"
+     （一个 artifact 一种方式），LEG 是"这趟车由哪几种方式拼起来"。 */
+  var LEG = {
+    walk: { color: "#12a065", weight: 3 },      // 接驳步行：细一档，不抢主线
+    bus: { color: "#8250df", weight: 5 },       // 公交
+    subway: { color: "#e8590c", weight: 5 },    // 地铁
+    rail: { color: "#c2255c", weight: 5 },      // 高铁 / 城际
+    flight: { color: "#0891b2", weight: 5 }     // 航班
+  };
+
+  /* 跨城的方式：接口给不出"沿铁路 / 沿航路"的几何，硬画折线只会在两座城市
+     之间抖出一堆锯齿。这两种**直接连直线** —— 用户要的是"从哪到哪"，
+     不是"轨道怎么拐弯"。 */
+  var STRAIGHT_MODES = { rail: 1, flight: 1 };
 
   var X_PI = (Math.PI * 3000) / 180;
 
@@ -58,7 +86,6 @@
     segs: [],
     lines: [],
     casings: [],
-    stops: [],
     active: -1,
     seq: 0,
     pending: null,
@@ -71,6 +98,10 @@
   var autoFit = true;
   var insetBottom = 240;          // 抽屉高度 + 余量，由 tabs.js 传进来
   var pathCache = {};             // 段 key -> [{lat,lng}]（只存点，不存 overlay）
+  /* 公交的逐段几何：段 key -> legs[{kind, vehicle, points, stops, ...}]。
+     与 pathCache 分开存：一个是一个数组，一个是"数组的数组 + 站点"，
+     混在同一个字典里，取用方每次都要判断"这个是点还是段"。 */
+  var transitCache = {};
   var ro = null;
   var roTimer = 0;
   var tilesOk = false;
@@ -365,9 +396,11 @@
       map.addEventListener("dragstart", function () { autoFit = false; });
     } catch (e) { /* ignore */ }
 
-    // 蓝点是 DOM 层，地图一动就要重新钉位置
+    // 蓝点和所有站点标签都是 DOM 层，地图一动就要重新钉位置
     ["moveend", "zoomend", "moving", "zooming"].forEach(function (name) {
-      try { map.addEventListener(name, syncMe); } catch (e) { /* 个别版本没有这些事件 */ }
+      try {
+        map.addEventListener(name, function () { syncMe(); syncPins(); });
+      } catch (e) { /* 个别版本没有这些事件 */ }
     });
 
     try {
@@ -623,12 +656,62 @@
   /* 绘制                                                                */
   /* ------------------------------------------------------------------ */
 
-  function addLabel(html, point, offset, style) {
-    var label = new BMapGL.Label(html, { position: point, offset: offset });
-    label.setStyle(style);
-    try { map.addOverlay(label); } catch (e) { return null; }
-    st.stops.push(label);
-    return label;
+  /* 图上的"小东西"（序号徽标、地名、站点圆点、换乘环点）全部是 DOM 节点，
+     不用 `BMapGL.Label`。**实测**：这个版本的 SDK 里 `removeOverlay(label)`
+     只摘掉地图内部引用，对应的 div 还留在容器里 —— 每重画一次就多叠一层，
+     数据一换旧标签全浮出来（跨城演示里同时出现两个"起"就是这么来的）。
+     DOM 层反而简单：自己跟四个地图事件同步像素坐标即可。 */
+  var PINS = [];
+  /* 同一次绘制里已经放过的符号。两条分段常常共用同一段地铁（来回都坐 2 号线），
+     同一个站会被画两遍 —— 白描边叠两层，那几颗圆点看起来比别处粗一圈。 */
+  var PIN_KEYS = {};
+
+  function pinHost() {
+    return document.getElementById("route-overlay");
+  }
+
+  function addPin(html, point, dx, dy, cls) {
+    var host = pinHost();
+    if (!host) return null;
+    var key = (cls || "") + "|" + html + "|" + q(point.lat) + "," + q(point.lng);
+    if (PIN_KEYS[key]) return null;
+    PIN_KEYS[key] = 1;
+    var el = document.createElement("div");
+    el.className = "route-pin" + (cls ? " " + cls : "");
+    el.style.transform = "translate(-9999px,-9999px)";
+    el.innerHTML = html;
+    host.appendChild(el);
+    PINS.push({ el: el, point: point, dx: dx || 0, dy: dy || 0 });
+    return el;
+  }
+
+  /** 地图一动就把每个 pin 钉回它的像素位置（与蓝点同一套做法）。 */
+  function syncPins() {
+    if (!map) return;
+    var host = pinHost();
+    var w = host ? host.clientWidth : 0;
+    var h = host ? host.clientHeight : 0;
+    PINS.forEach(function (pin) {
+      var px = null;
+      try { px = map.pointToPixel(pin.point); } catch (e) { px = null; }
+      if (!px) { pin.el.style.display = "none"; return; }
+      // 视野外直接隐藏：否则缩小时一屏外的几百个站点会全堆在容器边缘
+      if (px.x < -80 || px.y < -80 || (w && px.x > w + 80) || (h && px.y > h + 80)) {
+        pin.el.style.display = "none";
+        return;
+      }
+      pin.el.style.display = "";
+      pin.el.style.transform =
+        "translate(" + Math.round(px.x + pin.dx) + "px," + Math.round(px.y + pin.dy) + "px)";
+    });
+  }
+
+  function clearPins() {
+    PINS.forEach(function (pin) {
+      if (pin.el && pin.el.parentNode) pin.el.parentNode.removeChild(pin.el);
+    });
+    PINS = [];
+    PIN_KEYS = {};
   }
 
   /** 一次绘制的全部节点（按出现顺序去重），用于"起 / 1 / 2 / 终"编号。 */
@@ -652,12 +735,177 @@
    *  被 clearOverlays 移除后重新 add，DOM 可能残留）。它只更新位置。 */
   function clearAllOverlays() {
     if (!map) return;
-    st.stops.forEach(function (o) { try { map.removeOverlay(o); } catch (e) { /* ignore */ } });
-    st.lines.forEach(function (o) { try { map.removeOverlay(o); } catch (e) { /* ignore */ } });
-    st.casings.forEach(function (o) { try { map.removeOverlay(o); } catch (e) { /* ignore */ } });
-    st.stops = [];
+    function drop(o) { try { map.removeOverlay(o); } catch (e) { /* ignore */ } }
+    // st.lines / st.casings 是**按段分组**的数组：一段公交可能画出三根线
+    // （步行接驳 + 地铁 + 换乘后再走），清的时候要展开。
+    st.lines.forEach(function (group) { (group || []).forEach(drop); });
+    st.casings.forEach(function (group) { (group || []).forEach(drop); });
+    clearPins();
     st.lines = [];
     st.casings = [];
+  }
+
+  /** 一条折线 + 它的白色包边。导航软件那种"路线包边"就是两条线叠出来的。
+   *  公交方案里一段行程含多种交通方式，会调多次 —— 所以这里只管"画一根"，
+   *  "哪几根属于同一张卡片"由 ``st.lines[i]`` 这个数组表达。 */
+  function pushLine(points, style, i, opts) {
+    var opt = opts || {};
+    var weight = opt.weight || style.weight;
+
+    if (!opt.noCasing) {
+      var casing = new BMapGL.Polyline(points, {
+        strokeColor: "#ffffff",
+        strokeWeight: weight + 5,
+        strokeOpacity: 0.9,
+        strokeStyle: "solid"
+      });
+      try { map.addOverlay(casing); } catch (e) { casing = null; }
+      if (casing) st.casings[i] = (st.casings[i] || []).concat(casing);
+    }
+
+    var line = new BMapGL.Polyline(points, {
+      strokeColor: style.color,
+      strokeWeight: weight,
+      strokeOpacity: opt.opacity == null ? 0.95 : opt.opacity,
+      strokeStyle: opt.dashed ? "dashed" : "solid"
+    });
+    line._baseWeight = weight;
+    try {
+      line.addEventListener("click", function () { emit("pick", String(i)); });
+    } catch (e) { /* ignore */ }
+    try { map.addOverlay(line); } catch (e) { return null; }
+    st.lines[i] = (st.lines[i] || []).concat(line);
+    return line;
+  }
+
+  function legPoints(leg) {
+    var pts = [];
+    (leg.points || []).forEach(function (p) {
+      if (p && isFinite(p.lat) && isFinite(p.lng)) pts.push(toPoint(p.lat, p.lng));
+    });
+    return pts;
+  }
+
+  /** 只取两个端点：跨城方式（高铁/航班）用它，接口给的折线也别用 ——
+   *  跨省的稀疏折线拐得很生硬，画出来比直线更像画错了。 */
+  function straightLeg(leg) {
+    var a = leg.from_stop, b = leg.to_stop;
+    if (a && b && isFinite(a.lat) && isFinite(b.lat)) {
+      return [toPoint(a.lat, a.lng), toPoint(b.lat, b.lng)];
+    }
+    var pts = leg.points || [];
+    if (pts.length >= 2) {
+      var f = pts[0], t = pts[pts.length - 1];
+      return [toPoint(f.lat, f.lng), toPoint(t.lat, t.lng)];
+    }
+    return [];
+  }
+
+  /** 沿线的站点：每站一个小圆点，上车/下车/换乘站加名字。
+   *  中间站只打点不写字 —— 一条地铁五站还好，跨省高铁三十几站，
+   *  全写出来地图就成电话簿了。 */
+  function drawStations(leg, style) {
+    var stops = leg.stops || [];
+    if (!stops.length) return;
+    var labelAll = stops.length <= 8;
+    var ends = {};
+    if (leg.from_stop) ends[q(leg.from_stop.lat) + "," + q(leg.from_stop.lng)] = 1;
+    if (leg.to_stop) ends[q(leg.to_stop.lat) + "," + q(leg.to_stop.lng)] = 1;
+
+    stops.forEach(function (s) {
+      var key = q(s.lat) + "," + q(s.lng);
+      var big = !!ends[key];
+      var pt = toPoint(s.lat, s.lng);
+      var size = big ? -5 : -4;
+      addPin(
+        '<span class="route-station' + (big ? " big" : "") + '" style="border-color:' +
+          style.color + '"></span>',
+        pt,
+        size,
+        size
+      );
+      if (!s.name) return;
+      if (!labelAll && !big) return;
+      addPin(esc(s.name), pt, 6, -7, "route-station-name");
+    });
+  }
+
+  /** 换乘点：第 N 趟车的下车点 = 第 N+1 趟车的上车点，用**环点**标出来。
+   *  实心点是"沿线经过的站"，环点是"在这里换车" —— 两种含义不能长一样。 */
+  function markTransfers(rides) {
+    for (var k = 0; k + 1 < rides.length; k += 1) {
+      var off = rides[k].to_stop;
+      if (!off || !isFinite(off.lat) || !isFinite(off.lng)) continue;
+      addPin(
+        '<span class="route-transfer"></span>',
+        toPoint(off.lat, off.lng),
+        -7,
+        -7
+      );
+    }
+  }
+
+  /** 一段公交方案：**一段交通方式一条线**。
+   *  以前这里整段画一根紫色虚线 —— 因为接口只给换乘汇总、没有坐标。
+   *  现在有逐段几何了（/api/transit_path），就该拆开画：步行绿、公交紫、
+   *  地铁橙、高铁玫红，换乘点用环点标出来。 */
+  function drawTransitSeg(seg, i) {
+    var legs = transitCache[seg.key] || [];
+    var rides = [];
+    var drawn = 0;
+
+    legs.forEach(function (leg) {
+      var isWalk = leg.kind !== "ride";
+      var kind = isWalk ? "walk" : (leg.vehicle || "bus");
+      var style = LEG[kind] || LEG.bus;
+
+      var points = STRAIGHT_MODES[kind] ? straightLeg(leg) : legPoints(leg);
+      if (points.length < 2) points = straightLeg(leg);
+      if (points.length < 2) return;
+
+      pushLine(points, style, i, {
+        // 步行是细线，再包一圈白边就跟主线糊成一条了
+        noCasing: isWalk,
+        opacity: isWalk ? 0.9 : 0.95
+      });
+      drawn += 1;
+
+      if (!isWalk) {
+        rides.push(leg);
+        drawStations(leg, style);
+      }
+    });
+
+    markTransfers(rides);
+
+    // 一段都没画出来（legs 全是不足两点的残段）：退回直线示意，
+    // **不能留成空白** —— 那一段会从地图上凭空消失。
+    if (!drawn) drawSegLine(seg, i);
+  }
+
+  /** 非公交段：一段一条线（驾车/步行/骑行/高铁/航班）。 */
+  function drawSegLine(seg, i) {
+    var style = MODE[seg.mode] || MODE.driving;
+    var pts = pathCache[seg.key];
+    var real = !!(pts && pts.length >= 2);
+
+    var points = real
+      ? pts.map(function (p) { return toPoint(p.lat, p.lng); })
+      : [toPoint(seg.from.lat, seg.from.lng), toPoint(seg.to.lat, seg.to.lng)];
+
+    // 跨城段直接直线，且**画实线**：虚线在这张图上的含义是"没取到真实路线"，
+    // 跟"本来就是两城之间一条直线"是两件事，不能共用一个视觉符号。
+    if (STRAIGHT_MODES[seg.mode]) {
+      pushLine(points, style, i, { opacity: 0.95 });
+      return;
+    }
+
+    var dashed = !real;
+    pushLine(points, style, i, {
+      dashed: dashed,
+      weight: dashed ? 3 : style.weight,
+      opacity: dashed ? 0.45 : 0.95
+    });
   }
 
   function drawAll() {
@@ -673,90 +921,69 @@
       var isEnd = i === nodes.length - 1 && nodes.length > 1;
       var text = isStart ? "起" : isEnd ? "终" : String(i + 1);
       var cls = "route-stop" + (isEnd ? " end" : isStart ? " start" : "");
-      addLabel(
+      addPin(
         '<span class="' + cls + '">' + esc(text) + "</span>",
         toPoint(p.lat, p.lng),
-        new BMapGL.Size(-11, -11),
-        { border: "0", background: "transparent", padding: "0" }
+        -11,
+        -11
       );
       // 名字放到序号圆点**右侧**，不放在正下方：百度自己的 POI 文字
       // 一律压在点位正下方，放同一个位置必然撞字（景点/商场尤其密）。
-      addLabel(
-        esc(p.name || ""),
-        toPoint(p.lat, p.lng),
-        new BMapGL.Size(4, -8),
-        {
-          border: "0", background: "transparent", padding: "0",
-          // 比 POI（#667182 常规字重）再深一号、再厚一层白描边，
-          // 让"路线上的这个点"和"底图上的那个地方"在视觉上分得开。
-          color: "#33404f", fontSize: "11px", fontWeight: "600",
-          whiteSpace: "nowrap", textAlign: "left", width: "140px",
-          textShadow: "0 0 2px #fff, 0 1px 2px #fff, 0 -1px 2px #fff, 0 0 6px #fff"
-        }
-      );
+      addPin(esc(p.name || ""), toPoint(p.lat, p.lng), 4, -8, "route-name");
     });
 
     st.segs.forEach(function (seg, i) {
-      var style = MODE[seg.mode] || MODE.driving;
-      var pts = pathCache[seg.key];
-      var real = !!(pts && pts.length >= 2);
-      var points = real
-        ? pts.map(function (p) { return toPoint(p.lat, p.lng); })
-        : [toPoint(seg.from.lat, seg.from.lng), toPoint(seg.to.lat, seg.to.lng)];
-      var dashed = !real || seg.mode === "transit";
-
-      // 描边：下层宽而浅、上层窄而深。导航软件那种"路线包边"就是两条线叠出来的。
-      if (!dashed) {
-        var casing = new BMapGL.Polyline(points, {
-          strokeColor: "#ffffff",
-          strokeWeight: style.weight + 5,
-          strokeOpacity: 0.9,
-          strokeStyle: "solid"
-        });
-        try { map.addOverlay(casing); } catch (e) { casing = null; }
-        st.casings[i] = casing;
+      if (seg.mode === "transit" && transitCache[seg.key]) {
+        drawTransitSeg(seg, i);
+        return;
       }
-
-      var line = new BMapGL.Polyline(points, {
-        strokeColor: style.color,
-        strokeWeight: dashed ? 3 : style.weight,
-        strokeOpacity: dashed ? 0.45 : 0.95,
-        strokeStyle: dashed ? "dashed" : "solid"
-      });
-      try {
-        line.addEventListener("click", function () { emit("pick", String(i)); });
-      } catch (e) { /* ignore */ }
-      try { map.addOverlay(line); } catch (e) { return; }
-      st.lines[i] = line;
+      drawSegLine(seg, i);
     });
 
+    syncPins();       // 新加的 pin 先按当前视野摆好，不用等下一次拖动
     applyActive();
   }
 
   function applyActive() {
-    st.lines.forEach(function (line, i) {
+    st.segs.forEach(function (seg, i) {
       var on = st.active < 0 || st.active === i;
-      var base = (MODE[(st.segs[i] || {}).mode] || MODE.driving).weight;
-      try {
-        line.setStrokeOpacity(on ? (i === st.active ? 1 : 0.95) : 0.2);
-        line.setStrokeWeight(i === st.active ? base + 3 : base);
-      } catch (e) { /* ignore */ }
-      var casing = st.casings[i];
-      if (casing) {
+      (st.lines[i] || []).forEach(function (line) {
+        var base = line._baseWeight || (MODE[seg.mode] || MODE.driving).weight;
+        try {
+          line.setStrokeOpacity(on ? (i === st.active ? 1 : 0.95) : 0.2);
+          line.setStrokeWeight(i === st.active ? base + 3 : base);
+        } catch (e) { /* ignore */ }
+      });
+      (st.casings[i] || []).forEach(function (casing) {
         try { casing.setStrokeOpacity(on ? 0.9 : 0.15); } catch (e) { /* ignore */ }
-      }
+      });
     });
+  }
+
+  function segPointsOf(seg) {
+    var out = [];
+    var legs = transitCache[seg.key];
+    if (legs) {
+      legs.forEach(function (leg) {
+        (leg.points || []).forEach(function (p) {
+          if (isFinite(p.lat) && isFinite(p.lng)) out.push(toPoint(p.lat, p.lng));
+        });
+      });
+      return out;
+    }
+    var cached = pathCache[seg.key];
+    if (cached) {
+      cached.forEach(function (p) { out.push(toPoint(p.lat, p.lng)); });
+    } else {
+      out.push(toPoint(seg.from.lat, seg.from.lng), toPoint(seg.to.lat, seg.to.lng));
+    }
+    return out;
   }
 
   function pathPoints() {
     var pts = [];
     st.segs.forEach(function (seg) {
-      var cached = pathCache[seg.key];
-      if (cached) {
-        cached.forEach(function (p) { pts.push(toPoint(p.lat, p.lng)); });
-      } else {
-        pts.push(toPoint(seg.from.lat, seg.from.lng), toPoint(seg.to.lat, seg.to.lng));
-      }
+      segPointsOf(seg).forEach(function (p) { pts.push(p); });
     });
     return pts;
   }
@@ -779,14 +1006,15 @@
   }
 
   function focusSegment(i) {
-    var line = st.lines[i];
-    if (!map || !line) return;
+    var seg = st.segs[i];
+    if (!map || !seg) return;
     st.active = i;
     applyActive();
     autoFit = false;
-    var pts;
-    try { pts = line.getPath(); } catch (e) { pts = null; }
-    if (!pts || !pts.length) return;
+    // 公交一段可能是"步行 + 地铁 + 步行"三根线，取整段的所有点，
+    // 否则点第二张卡片只会框住其中一小截。
+    var pts = segPointsOf(seg);
+    if (!pts.length) return;
     try {
       map.setViewport(pts, { margins: [56, 24, Math.round(insetBottom) + 40, 24] });
     } catch (e) { /* ignore */ }
@@ -824,21 +1052,58 @@
       .catch(function () { return { points: null, reason: "network_error" }; });
   }
 
-  /** 取一段折线，限流/断网时补一次。
+  /** 取一段**公交方案**的逐段几何。返回 `{legs, reason}`。
+   *
+   *  为什么单独一个接口：公交一段里混着"走 2 公里 → 坐 5 站 → 再走 600 米"，
+   *  每种交通方式要各自上色、各自标站，一串点表达不了这层结构。
+   *  `/api/route_path` 仍然只服务驾车/步行/骑行。 */
+  function fetchTransit(seg) {
+    var url =
+      "/api/transit_path?from=" +
+      encodeURIComponent(fix(seg.from.lat) + "," + fix(seg.from.lng)) +
+      "&to=" +
+      encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng));
+
+    return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (res) {
+        if (!res.ok) return { legs: null, reason: "http_" + res.status };
+        return res.json();
+      })
+      .then(function (data) {
+        if (!data) return { legs: null, reason: "unexpected_response" };
+        if (data.ok && Array.isArray(data.legs) && data.legs.length) {
+          return { legs: data.legs, reason: "" };
+        }
+        return {
+          legs: null,
+          reason: data.reason || "unexpected_response",
+          error: data.error
+        };
+      })
+      .catch(function () { return { legs: null, reason: "network_error" }; });
+  }
+
+  /** 按段的出行方式选通路：公交要结构（legs），其余要一串点（points）。 */
+  function fetchGeom(seg) {
+    return seg.mode === "transit" ? fetchTransit(seg) : fetchPath(seg);
+  }
+
+  /** 取一段几何，限流/断网时补一次。
    *  退避 900ms 是因为百度按秒计窗口 —— 立刻重试等于在同一个窗口里再撞一次。 */
-  function fetchPathWithRetry(seg, left) {
-    return fetchPath(seg).then(function (out) {
-      if (out.points || !left || !PATH_RETRYABLE[out.reason]) return out;
+  function fetchGeomWithRetry(seg, left) {
+    return fetchGeom(seg).then(function (out) {
+      var got = out.points || out.legs;
+      if (got || !left || !PATH_RETRYABLE[out.reason]) return out;
       return new Promise(function (resolve) {
         setTimeout(function () {
-          resolve(fetchPathWithRetry(seg, left - 1));
+          resolve(fetchGeomWithRetry(seg, left - 1));
         }, PATH_RETRY_DELAY);
       });
     });
   }
 
   function reasonText(reason, message) {
-    if (reason === "no_key") return "折线源未配置，地图显示的是示意连线";
+    if (reason === "no_key") return "路线数据源未配置，地图显示的是示意连线";
     if (reason === "rate_limited") return "请求太密被地图服务限流，稍等会自动恢复";
     if (reason === "quota_exhausted") return "地图配额用尽，今天只能显示示意连线";
     if (reason === "config_error") return "地图 AK 配置有问题（服务未开通或白名单不符）";
@@ -869,8 +1134,8 @@
   function upgradePaths(seq) {
     var todo = [];
     st.segs.forEach(function (seg) {
-      if (seg.mode === "transit") return;      // 公交只有换乘汇总，没有几何
-      if (pathCache[seg.key]) return;
+      if (pathCache[seg.key] || transitCache[seg.key]) return;
+      if (STRAIGHT_MODES[seg.mode]) return;    // 跨城直接直线，没有"沿路"的几何可取
       todo.push(seg);
     });
     todo = todo.slice(0, MAX_PATH_FETCH);
@@ -888,12 +1153,15 @@
       }
 
       var seg = todo[k];
-      fetchPathWithRetry(seg, PATH_RETRY).then(function (out) {
+      fetchGeomWithRetry(seg, PATH_RETRY).then(function (out) {
         if (st.seq !== seq) return;
 
-        if (out.points) {
-          pathCache[seg.key] = out.points;
+        if (out.legs) {
+          transitCache[seg.key] = out.legs;
           drawAll();                                // 只重画，**不重新定位**
+        } else if (out.points) {
+          pathCache[seg.key] = out.points;
+          drawAll();
         } else {
           failed.push({ reason: out.reason, error: out.error });
         }
@@ -1040,11 +1308,12 @@
       st.segs = [];
       st.lines = [];
       st.casings = [];
-      st.stops = [];
       st.active = -1;
+      clearPins();
       st.seq += 1;
       st.pending = null;
       pathCache = {};
+      transitCache = {};
       autoFit = true;
       if (map) {
         // 换会话时连"我的位置"一起清掉：下一个会话重新定位，避免旧点留着

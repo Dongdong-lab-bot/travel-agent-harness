@@ -381,3 +381,187 @@ def test_geo_route_records_both_providers_when_nobody_has_itinerary(monkeypatch)
     assert providers == ["baidu", "tencent"], f"两家都要留痕：{providers}"
     outcomes = [item.get("outcome") for item in attempts]
     assert outcomes == ["no_itinerary", "no_itinerary"], outcomes
+
+
+# ----------------------------------------------------------------------
+# 公交**几何**（``transit_path``）：同一份响应的另一种投影
+#
+# 上面所有用例守的是"给模型读的换乘链"，下面这组守"给地图画的折线"。
+# 两者是同一个接口的两次投影，谁都不能替谁：合并了要么上下文被坐标灌爆，
+# 要么地图没东西可画。
+# ----------------------------------------------------------------------
+
+#: 一条真的能画出来的方案：步行 -> 地铁（带站点坐标和折线）-> 步行换乘 -> 高铁。
+#:
+#: ``polyline`` 是腾讯的压缩格式：``[lat0, lng0, dlat, dlng, ...]``，差分单位 1e-6 度。
+TRANSIT_GEO = {
+    "status": 0,
+    "result": {
+        "routes": [
+            {
+                "distance": 120000,
+                "duration": 96,
+                "steps": [
+                    {
+                        "mode": "WALKING",
+                        "distance": 143,
+                        "duration": 2,
+                        "polyline": [30.657454, 104.065753, 882, -8],
+                    },
+                    {
+                        "mode": "TRANSIT",
+                        "lines": [
+                            {
+                                "vehicle": "SUBWAY",
+                                "title": "地铁1号线",
+                                "station_count": 3,
+                                "distance": 3200,
+                                "duration": 8,
+                                "geton": {
+                                    "title": "天府广场",
+                                    "location": {"lat": 30.657454, "lng": 104.065753},
+                                },
+                                "getoff": {
+                                    "title": "省体育馆",
+                                    "location": {"lat": 30.633375, "lng": 104.066546},
+                                },
+                                "stations": [
+                                    {"title": "锦江宾馆", "location": {"lat": 30.652, "lng": 104.065}},
+                                    {"title": "华西坝", "location": {"lat": 30.641, "lng": 104.066}},
+                                    {"title": "省体育馆", "location": {"lat": 30.633375, "lng": 104.066546}},
+                                ],
+                                "polyline": [30.657454, 104.065753, -5000, 400, -5000, 400],
+                            }
+                        ],
+                    },
+                    {
+                        "mode": "WALKING",
+                        "distance": 92,
+                        "duration": 1,
+                        "polyline": [30.633375, 104.066546, 300, 0],
+                    },
+                    {
+                        "mode": "TRANSIT",
+                        "lines": [
+                            {
+                                "vehicle": "RAIL",
+                                "title": "G382",
+                                "station_count": 2,
+                                "duration": 86,
+                                "geton": {
+                                    "title": "成都东",
+                                    "location": {"lat": 30.6334, "lng": 104.0666},
+                                },
+                                "getoff": {
+                                    "title": "重庆北",
+                                    "location": {"lat": 29.6091, "lng": 106.5523},
+                                },
+                                "stations": [
+                                    {"title": "成都东", "location": {"lat": 30.6334, "lng": 104.0666}},
+                                    {"title": "重庆北", "location": {"lat": 29.6091, "lng": 106.5523}},
+                                ],
+                                "polyline": [30.6334, 104.0666, -1024300, 2485700],
+                            }
+                        ],
+                    },
+                ],
+            }
+        ]
+    },
+}
+
+
+def test_decode_polyline_treats_everything_after_the_first_point_as_deltas():
+    """首点是绝对坐标，其后是相对**前一点**的差分（单位 1e-6 度）。
+
+    这条断言来自 2026-11-19 的实测：深圳湾公园 -> 后海站 的两点折线是
+    ``[22.509555, 113.959669, 7590, -19478]``，加出来正好是 ``geton`` 的坐标。
+    把差分当绝对坐标读不会报错，只会把整条线画到赤道附近。
+    """
+    points = _tencent.decode_polyline([22.509555, 113.959669, 7590, -19478])
+    assert len(points) == 2
+    assert (round(points[1]["lat"], 6), round(points[1]["lng"], 6)) == (22.517145, 113.940191)
+
+
+@pytest.mark.parametrize("raw", [None, [], [1.0], ["x", "y", 1, 2], {"lat": 1}])
+def test_decode_polyline_refuses_to_guess(raw):
+    """格式不对就返回空数组，不"猜一个" —— 猜出来的线会出现在地图上，
+    而没人会想到去怀疑它。"""
+    assert _tencent.decode_polyline(raw) == []
+
+
+@pytest.mark.parametrize(
+    "line,kind",
+    [
+        ({"vehicle": "SUBWAY", "title": "地铁2号线"}, "subway"),
+        ({"vehicle": "RAIL", "title": "G382"}, "rail"),
+        ({"title": "城际铁路"}, "rail"),
+        ({"title": "82路"}, "bus"),
+        # K578 可能是公交也可能普速列车：只有 G/D/C 才按车次号判，别猜
+        ({"title": "K578"}, "bus"),
+    ],
+)
+def test_vehicle_kind_drives_the_colour(line, kind):
+    assert _tencent._vehicle_kind(line) == kind
+
+
+def test_transit_path_returns_one_leg_per_transport_mode(monkeypatch):
+    """步行/地铁/步行/高铁 —— 四段四种颜色，这是"一段交通方式一条线"的数据基础。"""
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_GEO)])
+
+    payload, error = _tencent.transit_path("30.6573,104.0655", "30.6438,104.0483")
+    assert error is None and payload is not None
+
+    legs = payload["result"]["legs"]
+    assert [leg["kind"] for leg in legs] == ["walk", "ride", "walk", "ride"]
+    assert [leg.get("vehicle") for leg in legs] == [None, "subway", None, "rail"]
+
+    subway = legs[1]
+    assert subway["line"] == "地铁1号线"
+    assert len(subway["points"]) == 3
+    assert [stop["name"] for stop in subway["stops"]] == ["锦江宾馆", "华西坝", "省体育馆"]
+    assert subway["from_stop"]["name"] == "天府广场"
+    assert subway["to_stop"]["name"] == "省体育馆"
+    assert subway["distance_meters"] == 3200
+    assert subway["duration_minutes"] == 8
+
+    rail = legs[3]
+    assert rail["line"] == "G382"
+    assert rail["to_stop"]["name"] == "重庆北"
+
+
+def test_transit_path_never_touches_the_model_facing_segments(monkeypatch):
+    """几何只走 ``transit_path``：``route()`` 的 segments 里不许出现坐标。"""
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_GEO)])
+
+    payload, _ = _tencent.transit_path("30.6573,104.0655", "30.6438,104.0483")
+    assert "points" in payload["result"]["legs"][0]
+
+    summary, _ = _tencent.route("transit", "30.6573,104.0655", "30.6438,104.0483")
+    for segment in summary["result"]["routes"][0]["segments"]:
+        assert "points" not in segment
+        assert "polyline" not in segment
+
+
+def test_transit_path_keeps_business_failure_shape(monkeypatch):
+    """算错了就是算错了：不要塞一个空 legs 把它伪装成"算出来但没路线"。"""
+    _patch(monkeypatch, [("direction/v1/transit", {"status": 311, "message": "key格式错误"})])
+
+    payload, error = _tencent.transit_path("30.6573,104.0655", "30.6438,104.0483")
+    assert error is None and payload is not None
+    assert payload["status"] == 311
+    assert "legs" not in (payload.get("result") or {})
+
+
+def test_stations_without_coordinates_are_skipped_not_invented():
+    """真实响应里确实有站点只给名字；没有坐标就不画，绝不编一个位置。"""
+    legs = _tencent._transit_legs(TRANSIT_OK["result"]["routes"][0])
+    subway = legs[1]
+    assert subway["stops"] == []          # 样本里的三个站都没有 location
+    assert subway["from_stop"]["name"] == "天府广场"   # 上车站有坐标就用
+
+    # 第二趟车（地铁3号线）连 geton/getoff 都没有坐标：只留站名，不编位置
+    nameless = legs[2]
+    assert nameless["from_stop"] is None
+    assert nameless["to_stop"] is None
+    assert nameless["points"] == []       # 没折线也没坐标：这一段画不出来，前端会跳过

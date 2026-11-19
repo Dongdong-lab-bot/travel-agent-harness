@@ -338,3 +338,41 @@ def test_artifact_list_exposes_message_id_for_bubble_fallback(client):
     items = client.get(f"/api/conversations/{conv['id']}/artifacts").json()["items"]
     assert items[0]["message_id"] == msg["id"]
 
+
+
+def test_transit_path_returns_legs(client, monkeypatch):
+    """公交走自己的接口：一段行程里有多种交通方式，``points`` 表达不了。"""
+    from app import mapview
+
+    monkeypatch.setattr(
+        mapview,
+        "transit_path",
+        lambda origin, destination: {
+            "ok": True,
+            "mode": "transit",
+            "source": "tencent_lbs",
+            "legs": [
+                {"kind": "walk", "points": [{"lat": 30.65, "lng": 104.06},
+                                            {"lat": 30.657, "lng": 104.065}]},
+                {"kind": "ride", "vehicle": "subway", "line": "地铁1号线",
+                 "points": [{"lat": 30.657, "lng": 104.065},
+                            {"lat": 30.633, "lng": 104.066}]},
+            ],
+            "cached": False,
+        },
+    )
+    res = client.get("/api/transit_path?from=30.65,104.06&to=30.64,104.08")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert [leg["kind"] for leg in body["legs"]] == ["walk", "ride"]
+
+
+def test_transit_path_rejects_swapped_or_junk_coords(client):
+    bad = [
+        "?from=104.06,30.65&to=30.64,104.08",   # 经纬度写反
+        "?from=x,y&to=30.64,104.08",
+        "?from=30.64,104.08",                    # 缺 to
+    ]
+    for query in bad:
+        assert client.get("/api/transit_path" + query).status_code in (400, 422), query

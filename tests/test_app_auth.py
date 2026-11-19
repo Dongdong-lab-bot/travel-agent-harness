@@ -135,6 +135,10 @@ def test_requests_without_cookie_are_401(client):
     )
     # 地名解析同理（还是同一个地图配额）
     assert client.get("/api/city_center?name=%E6%B7%B1%E5%9C%B3").status_code == 401
+    # 公交几何一样烧配额
+    assert (
+        client.get("/api/transit_path?from=30.65,104.06&to=30.64,104.08").status_code == 401
+    )
 
 
 # --------------------------------------------------------------------------- #

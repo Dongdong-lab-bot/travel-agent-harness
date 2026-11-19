@@ -43,7 +43,9 @@ __all__ = [
     "PLACE_URL",
     "ROUTE_MODES",
     "TENCENT_STATUS_HINTS",
+    "MAX_TRANSIT_LEGS",
     "check_status",
+    "decode_polyline",
     "format_lat_lng",
     "geocode",
     "get_map_key",
@@ -54,6 +56,7 @@ __all__ = [
     "quota_snapshot",
     "reset_quota_state",
     "route",
+    "transit_path",
 ]
 
 BASE = "https://apis.map.qq.com/ws"
@@ -410,6 +413,191 @@ def parse_transit_steps(steps: Any) -> dict[str, Any]:
     return plan
 
 
+#: 一条公交方案最多画多少段（步行 + 乘车）。跨城方案常有十几段，
+#: 再多就是"换乘十几次"的怪方案 —— 画出来没人看得懂，还撑爆响应体。
+MAX_TRANSIT_LEGS = 24
+
+#: 每条线路最多带多少个途经站。跨省高铁能有三十几站，全画出来地图就糊了；
+#: 前端本来就只给中间站画小圆点，只需要"这条线经过哪些站"的轮廓。
+MAX_LEG_STOPS = 40
+
+#: 高铁车次号（``G382`` / ``D1026`` / ``C7012``）。只认 G/D/C 三个前缀：
+#: ``K`` / ``T`` / ``Z`` 既可能是普速列车也可能是公交线路（深圳有 ``K578``），
+#: 靠形状猜会把公交画成高铁 —— 那种情况交给 ``vehicle`` 字段判。
+_HIGH_SPEED_NO = re.compile(r"^[GDC]\d{1,4}$")
+
+
+def decode_polyline(raw: Any) -> list[dict[str, float]]:
+    """腾讯的压缩坐标串 -> ``[{"lat","lng"}, ...]``。
+
+    格式是 ``[lat0, lng0, dlat, dlng, dlat, dlng, ...]``：前两个是**绝对坐标**，
+    之后每两个是相对**前一个点**的差分，单位 ``1e-6`` 度。实测（2026-11-19，
+    深圳湾公园 -> 后海站）一条两点折线是 ``[22.509555, 113.959669, 7590, -19478]``，
+    加出来正好是 ``22.517145 / 113.940191`` —— 与 ``geton`` 的坐标完全一致。
+
+    先绝对、后差分是这里最容易写错的地方：把差分也当绝对坐标读**不会报错**，
+    只会把整条线画到赤道附近。所以宁可返回空数组，也不逐个"猜"。
+    """
+    if not isinstance(raw, list) or len(raw) < 4:
+        return []
+    try:
+        lat = float(raw[0])
+        lng = float(raw[1])
+    except (TypeError, ValueError):
+        return []
+
+    out: list[dict[str, float]] = [{"lat": round(lat, 6), "lng": round(lng, 6)}]
+    for i in range(2, len(raw) - 1, 2):
+        try:
+            lat += float(raw[i]) / 1e6
+            lng += float(raw[i + 1]) / 1e6
+        except (TypeError, ValueError):
+            break
+        out.append({"lat": round(lat, 6), "lng": round(lng, 6)})
+    return out
+
+
+def _point(raw: Any) -> dict[str, float] | None:
+    """``{"lat": .., "lng": ..}`` -> 干净的 float 点；不合法返回 ``None``。"""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        lat = float(raw.get("lat"))
+        lng = float(raw.get("lng"))
+    except (TypeError, ValueError):
+        return None
+    if not (lat == lat and lng == lng):          # NaN 自比
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    return {"lat": round(lat, 6), "lng": round(lng, 6)}
+
+
+def _place(raw: Any) -> dict[str, Any] | None:
+    """``geton`` / ``getoff`` -> ``{name, lat, lng}``（没坐标就返回 ``None``）。"""
+    if not isinstance(raw, dict):
+        return None
+    point = _point(raw.get("location"))
+    if point is None:
+        return None
+    return {"name": _stop_title(raw), **point}
+
+
+def _vehicle_kind(line: dict[str, Any]) -> str:
+    """这条线是地铁、高铁还是公交 —— 前端按它配色。
+
+    不能只看 ``vehicle``：实测同一份响应里地铁是 ``SUBWAY``、跨城高铁是
+    ``RAIL``（``title`` 写的是车次号 ``G382``），而市内公交**根本没有这个字段**。
+    所以三级判断：``vehicle`` → 名字里的"地铁/轻轨/高铁" → 车次号形状。
+    """
+    vehicle = str(line.get("vehicle") or "").upper()
+    title = _line_name(line)
+    if "SUBWAY" in vehicle or "地铁" in title or "轻轨" in title:
+        return "subway"
+    if "RAIL" in vehicle or "TRAIN" in vehicle:
+        return "rail"
+    if any(word in title for word in ("高铁", "动车", "城际", "列车", "火车", "铁路")):
+        return "rail"
+    if _HIGH_SPEED_NO.match(title):
+        return "rail"
+    return "bus"
+
+
+def _ride_leg(line: dict[str, Any]) -> dict[str, Any] | None:
+    """一条线路（地铁/公交/高铁） -> 画线用的一段。"""
+    points = decode_polyline(line.get("polyline"))
+    stops: list[dict[str, Any]] = []
+    raw_stops = line.get("stations")
+    if isinstance(raw_stops, list):
+        for raw in raw_stops[:MAX_LEG_STOPS]:
+            point = _point((raw or {}).get("location") if isinstance(raw, dict) else None)
+            if point is None:
+                continue
+            stops.append({"name": _stop_title(raw), **point})
+
+    origin = _place(line.get("geton"))
+    target = _place(line.get("getoff"))
+
+    # 没有折线（部分公交只给站名）就退化成"上车站 -> 下车站"，前端那边
+    # 直接连直线；**不留空段**，否则那一段会从地图上凭空消失。
+    if len(points) < 2:
+        if origin and target:
+            points = [{"lat": origin["lat"], "lng": origin["lng"]},
+                      {"lat": target["lat"], "lng": target["lng"]}]
+        elif len(stops) >= 2:
+            points = [{"lat": stops[0]["lat"], "lng": stops[0]["lng"]},
+                      {"lat": stops[-1]["lat"], "lng": stops[-1]["lng"]}]
+
+    leg: dict[str, Any] = {
+        "kind": "ride",
+        "vehicle": _vehicle_kind(line),
+        "line": _line_name(line),
+        "points": points,
+        "stops": stops,
+        "from_stop": origin,
+        "to_stop": target,
+    }
+    station_count = as_int(line.get("station_count"))
+    if station_count is not None:
+        leg["station_count"] = station_count
+    distance = as_int(line.get("distance"))
+    if distance is not None:
+        leg["distance_meters"] = distance
+    minutes = _minutes(line.get("duration"))
+    if minutes is not None:
+        leg["duration_minutes"] = minutes
+    return leg
+
+
+def _walk_leg(step: dict[str, Any]) -> dict[str, Any] | None:
+    """一段步行接驳。只有起终点的长距离步行也是合法的（接口就这么给）。"""
+    points = decode_polyline(step.get("polyline"))
+    if len(points) < 2:
+        return None
+    leg: dict[str, Any] = {"kind": "walk", "points": points}
+    distance = as_int(step.get("distance"))
+    if distance is not None:
+        leg["distance_meters"] = distance
+    minutes = _minutes(step.get("duration"))
+    if minutes is not None:
+        leg["duration_minutes"] = minutes
+    return leg
+
+
+def _transit_legs(route: Any) -> list[dict[str, Any]]:
+    """``routes[0].steps`` -> 逐段几何（步行段 + 乘车段，保持原有顺序）。
+
+    与 ``parse_transit_steps`` 是**同一份响应的两种投影**，谁也不替代谁：
+
+    - 那个给模型读（几号线、坐几站、多少分钟），不带坐标；
+    - 这个给地图画（折线、站点、换乘点），不进模型上下文。
+
+    合并成一个函数的后果是"要么模型上下文被坐标灌爆，要么地图没东西画"。
+    """
+    legs: list[dict[str, Any]] = []
+    if not isinstance(route, dict):
+        return legs
+
+    for step in route.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+
+        lines = step.get("lines")
+        line = None
+        if isinstance(lines, list):
+            for candidate in lines:
+                if isinstance(candidate, dict) and _line_name(candidate):
+                    line = candidate
+                    break
+
+        leg = _ride_leg(line) if line is not None else _walk_leg(step)
+        if leg is not None:
+            legs.append(leg)
+        if len(legs) >= MAX_TRANSIT_LEGS:
+            break
+    return legs
+
+
 def _normalize_route(payload: dict[str, Any], mode: str = "") -> dict[str, Any]:
     """公交时把 ``routes[].steps`` 收成 ``segments``；驾车/步行原样返回。
 
@@ -473,6 +661,45 @@ def route(
         # 会把"算出错了"伪装成"算出来但没路线"。
         return payload, None
     return _normalize_route(payload, mode), None
+
+
+def transit_path(
+    origin: str, destination: str, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """公交方案的**逐段几何**（只给地图画线，不进模型上下文）。
+
+    返回 ``{"status": 0, "result": {"legs": [...], "distance": .., "duration": ..}}``
+    —— 与 ``route_path`` 同形（都有 ``status`` / ``result``），所以 ``check_status``
+    / ``outcome_of`` / ``attempts`` 全都能照用。
+
+    ## 为什么不给 ``route`` 加个参数
+
+    ``route`` 的返回值要进模型上下文。一条公交方案带几百个坐标点，就是几千
+    token 的纯噪音，而模型从不看坐标（它念的是"坐 2 号线到水湾"）。所以两条
+    通路各自投影，互不掺和 —— 这与 ``_normalize_route`` 里"只留必要字段"是
+    同一条口径，只是方向相反：那边**丢**坐标，这边**只**要坐标。
+
+    正文里的 ``polyline`` 是压缩串（首点绝对、其后差分），解码见 ``decode_polyline``。
+    """
+    payload, error = _call(
+        DIRECTION_URLS["transit"], {"from": origin, "to": destination}, session
+    )
+    if error or payload is None:
+        return payload, error
+    if as_int(payload.get("status")) != 0:
+        # 业务失败原样交出去，理由同 ``route``：硬塞一个空 legs 会把
+        # "算错了"伪装成"算出来但没路线"。
+        return payload, None
+
+    routes = (payload.get("result") or {}).get("routes") or []
+    route = routes[0] if isinstance(routes, list) and routes else {}
+    normalized = dict(payload)
+    normalized["result"] = {
+        "legs": _transit_legs(route),
+        "distance": route.get("distance") if isinstance(route, dict) else None,
+        "duration": route.get("duration") if isinstance(route, dict) else None,
+    }
+    return normalized, None
 
 
 def poi_search(

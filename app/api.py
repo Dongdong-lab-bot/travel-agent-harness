@@ -301,6 +301,30 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             mapview.route_path, mode, mapview.fmt(*start), mapview.fmt(*end)
         )
 
+    @app.get("/api/transit_path")
+    async def transit_path(
+        origin: str = Query(..., alias="from", max_length=64),
+        destination: str = Query(..., alias="to", max_length=64),
+        _uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """公交方案的**逐段几何**（步行 / 公交 / 地铁 / 高铁各一段一条线）。
+
+        与 ``/api/route_path`` 的分工：那个返回一串点（一种交通方式一条线），
+        这个返回 ``legs``（一段行程里的多种交通方式）。前端拿到后按 ``kind``
+        和 ``vehicle`` 分别上色，换乘点打点。
+
+        失败同样是"这一段退回直线示意"，不整块报错 —— 公交本来就没有
+        百分之百的几何（长距离步行段接口只给起终点）。
+        """
+        start = mapview.parse_latlng(origin)
+        end = mapview.parse_latlng(destination)
+        if start is None or end is None:
+            raise HTTPException(status_code=400, detail="bad_coords")
+
+        return await asyncio.to_thread(
+            mapview.transit_path, mapview.fmt(*start), mapview.fmt(*end)
+        )
+
     @app.get("/api/city_center")
     async def city_center(
         name: str = Query(..., min_length=1, max_length=40),

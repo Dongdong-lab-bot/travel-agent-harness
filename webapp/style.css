@@ -605,6 +605,11 @@ body.lb-open { overflow: hidden; }
 .seg-mode.walking::before { border-top-style: dashed; }
 .seg-mode.transit { color: #8250df; }
 .seg-mode.transit::before { border-top-style: dotted; }
+/* 跨城两种：颜色和地图上的线一一对应，卡片和线是同一套语言 */
+.seg-mode.riding { color: #0ca678; }
+.seg-mode.rail { color: #c2255c; }
+.seg-mode.flight { color: #0891b2; }
+.seg-mode.flight::before { border-top-style: dashed; }
 .seg-path { font-size: 13px; color: var(--ink); margin-top: 2px; line-height: 1.4; }
 .seg-meta { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
 
@@ -670,6 +675,40 @@ body.lb-open { overflow: hidden; }
 }
 .route-stop.end { background: var(--accent); border-color: #fff; color: #fff; }
 .route-stop.start { background: var(--ok); border-color: #fff; color: #fff; }
+
+/* 地图上的标签层：和蓝点一样是 DOM，靠 transform 钉像素位置。
+   为什么不用 BMapGL.Label：这版 SDK 的 removeOverlay 摘不掉 Label 的 div，
+   重画几次就叠出好几个同名标签。`pointer-events:none` 是必须的 ——
+   否则一个文字框会把地图拖动吃掉。 */
+.route-pin {
+  position: absolute; left: 0; top: 0; z-index: 4;
+  pointer-events: none; white-space: nowrap;
+  will-change: transform;
+}
+.route-name {
+  color: #33404f; font-size: 11px; font-weight: 600; line-height: 1.25;
+  text-shadow: 0 0 2px #fff, 0 1px 2px #fff, 0 -1px 2px #fff, 0 0 6px #fff;
+}
+.route-station-name {
+  color: #5a6675; font-size: 10.5px; line-height: 1.2;
+  text-shadow: 0 0 2px #fff, 0 1px 2px #fff, 0 -1px 2px #fff;
+}
+
+/* 公交沿线的站：实心小点 = 沿途经过；环点 = 在这里换乘。
+   两种含义两种形状 —— 都用「点」表达，是用户明确要的"用点区分换乘"。 */
+.route-station {
+  box-sizing: border-box; display: block;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: #fff; border: 2px solid #8250df;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .9);
+}
+.route-station.big { width: 10px; height: 10px; border-width: 2.5px; }
+.route-transfer {
+  box-sizing: border-box; display: block;
+  width: 15px; height: 15px; border-radius: 50%;
+  border: 3px solid #fff; background: transparent;
+  box-shadow: 0 0 0 2.5px #2f3a48, 0 1px 4px rgba(23, 32, 46, .35);
+}
 
 /* 搜索面板 */
 .search-result {

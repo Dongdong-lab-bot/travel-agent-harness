@@ -28,7 +28,23 @@
   var lastRouteKey = "";       // 浮层是否需要重绘
   var loadSeq = 0;             // 并发 load 守卫：后发的那次为准
 
-  var MODE_CN = { driving: "驾车", walking: "步行", transit: "公交" };
+  var MODE_CN = {
+    driving: "驾车", walking: "步行", transit: "公交",
+    riding: "骑行", rail: "高铁", flight: "航班"
+  };
+
+  /* 产物里的 ``mode`` 认这几种写法。``plan_route`` 只暴露 driving/walking/transit，
+     但跨城行程里"高铁/航班"是真实存在的交通方式，模型会写成 rail/flight；
+     这里统一归一，认不出的一律按驾车 —— 颜色可能不准，但**绝不能因为不在枚举里
+     就把整段丢掉**（丢掉的那段在地图上会消失，用户只会觉得"路线缺了一块"）。 */
+  var MODE_ALIAS = {
+    driving: "driving", drive: "driving", car: "driving", taxi: "driving",
+    walking: "walking", walk: "walking", foot: "walking",
+    transit: "transit", bus: "transit", subway: "transit", metro: "transit",
+    riding: "riding", bike: "riding", cycling: "riding",
+    rail: "rail", train: "rail", hsr: "rail", highspeed: "rail", "high-speed": "rail",
+    flight: "flight", plane: "flight", air: "flight", fly: "flight"
+  };
 
   var SLOT_LABEL = { morning: "上午", afternoon: "下午", evening: "晚上" };
   var BUD_LABEL = {
@@ -293,7 +309,7 @@
       var t = p.to && p.to.location;
       if (!validLoc(f) || !validLoc(t)) return;
 
-      var mode = p.mode === "walking" || p.mode === "transit" ? p.mode : "driving";
+      var mode = MODE_ALIAS[String(p.mode || "").trim().toLowerCase()] || "driving";
       var key = mode + "|" + q5(f.lat) + "," + q5(f.lng) + "|" + q5(t.lat) + "," + q5(t.lng);
       if (seen[key]) return;      // 模型重试会产生完全相同的段
       seen[key] = true;
@@ -414,6 +430,9 @@
       var meta = [];
       if (s.km != null) meta.push(s.km + " km");
       if (s.mode === "transit") meta.push("换乘 " + s.transfer + " 次");
+      // 跨城段没有"沿路"的几何，直接连线 —— 卡片上说清楚，
+      // 免得用户以为是地图画得糙
+      if (s.mode === "rail" || s.mode === "flight") meta.push("跨城 · 直线");
       return '<button type="button" class="seg-card" data-seg="' + i + '">' +
         '<span class="seg-mode ' + s.mode + '">' + (MODE_CN[s.mode] || s.mode) +
         (s.minutes != null ? " · " + s.minutes + " 分钟" : "") + "</span>" +

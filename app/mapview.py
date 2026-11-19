@@ -32,9 +32,12 @@ __all__ = [
     "route_path",
     "reset_cache",
     "stats",
+    "transit_path",
 ]
 
-#: 折线只支持这三种（公交只给换乘汇总，没有站点几何）。
+#: 折线只支持这三种。公交**不走这里** —— 它的 `steps[].lines[].polyline`
+#: 结构与驾车完全不同（见 :func:`transit_path`），硬塞进同一条通路会让"哪段是
+#: 步行、哪段是地铁"这层信息丢掉。有意的分工，不是遗漏。
 MODES: tuple[str, ...] = tuple(_baidu.PATH_MODES)
 
 #: 缓存条数。一条行程十几段，256 足够覆盖十几个会话；再多就是内存换不到命中率。
@@ -103,8 +106,27 @@ def route_path(mode: str, origin: str, destination: str) -> dict[str, Any]:
     失败都只是"这一段退回直线示意"，**不整块报错**。
     """
     mode = str(mode or "driving")
-    key = (mode, str(origin), str(destination))
+    return _cached((mode, str(origin), str(destination)),
+                   lambda: _fetch(mode, str(origin), str(destination)))
 
+
+def transit_path(origin: str, destination: str) -> dict[str, Any]:
+    """一段公交方案的**逐段几何**（步行接驳 + 每趟车 + 途经站）。
+
+    与 ``route_path`` 的区别只在返回形状：公交一段里有"走 2 公里 → 坐 5 站 →
+    再走 600 米"，每种交通方式要各自上色，所以给的是 ``legs`` 而不是一串点。
+    前端拿到 ``legs`` 就一段一条线地画；拿不到就退回原来的直线示意。
+    """
+    return _cached(("transit", str(origin), str(destination)),
+                   lambda: _fetch_transit(str(origin), str(destination)))
+
+
+def _cached(key: tuple[str, ...], build: Any) -> dict[str, Any]:
+    """缓存口径：成功永久有效，失败只钉 ``FAIL_TTL`` 秒。
+
+    折线与公交几何共用这一个入口 —— 两条通路如果各自抄一遍淘汰逻辑，
+    "失败要不要过期"这种口径迟早会分叉。
+    """
     with _lock:
         hit = _cache.get(key)
     if hit is not None and not _expired(hit):
@@ -112,7 +134,7 @@ def route_path(mode: str, origin: str, destination: str) -> dict[str, Any]:
         result["cached"] = True
         return result
 
-    result = _fetch(mode, str(origin), str(destination))
+    result = build()
 
     with _lock:
         _cache[key] = {"ts": time.time(), "result": result}
@@ -183,6 +205,116 @@ def _fetch(mode: str, origin: str, destination: str) -> dict[str, Any]:
         "source": _geo.source_name(payload),
         "points": points,
     }
+
+
+def _fetch_transit(origin: str, destination: str) -> dict[str, Any]:
+    """公交几何的真正取数（唯一联网的一步，测试直接换掉它）。"""
+    # 与 ``path_available()`` 同理，这里必须用**公交几何专用**的闸：
+    # 只配百度时"能算公交方案"成立、"能画公交"不成立。
+    if not _geo.transit_path_available():
+        return {
+            "ok": False,
+            "reason": "no_key",
+            "error": "公交逐段路线只有腾讯地图提供（TENCENT_MAP_KEY），当前没有可用来源；"
+                     "这一段会用直线示意。",
+        }
+
+    payload, request_error = _geo.transit_path(origin, destination)
+    if request_error:
+        return {"ok": False, "reason": "network_error", "error": f"公交路线请求失败（{request_error}）"}
+    if payload is None:
+        return {"ok": False, "reason": "unexpected_response", "error": "公交接口没有返回内容。"}
+
+    message, hint = _geo.check_status(payload)
+    if message:
+        out = {
+            "ok": False,
+            "reason": _geo.outcome_of(payload) or "unexpected_response",
+            "error": message,
+        }
+        if hint:
+            out["hint"] = hint
+        return out
+
+    raw_legs = (payload.get("result") or {}).get("legs") or []
+    legs: list[dict[str, Any]] = []
+    for raw in raw_legs:
+        leg = _clean_leg(raw)
+        if leg is not None:
+            legs.append(leg)
+    if not legs:
+        return {
+            "ok": False,
+            "reason": "no_geometry",
+            "error": "这次没有取到公交方案的逐段路径（接口只给了距离与耗时）。",
+        }
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "mode": "transit",
+        "source": _geo.source_name(payload),
+        "legs": legs,
+    }
+    distance = (payload.get("result") or {}).get("distance")
+    if isinstance(distance, int) and distance > 0:
+        result["distance_meters"] = distance
+    duration = (payload.get("result") or {}).get("duration")
+    if isinstance(duration, int) and duration > 0:
+        result["duration_minutes"] = duration
+    return result
+
+
+def _ok_point(raw: Any) -> bool:
+    """一个点是否在服务范围内（与 ``parse_latlng`` 同一道校验，只是不走字符串）。"""
+    if not isinstance(raw, dict):
+        return False
+    try:
+        lat = float(raw["lat"])
+        lng = float(raw["lng"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return False
+    return LAT_MIN <= lat <= LAT_MAX and LNG_MIN <= lng <= LNG_MAX
+
+
+def _clean_leg(raw: Any) -> dict[str, Any] | None:
+    """过一道坐标校验再交给前端。
+
+    坏点**逐点剔除**而不是整段丢弃：一条地铁线中间有一个越界点，
+    丢掉整段等于让这段路从地图上消失；剔掉那一个点，线还是连的。
+    """
+    if not isinstance(raw, dict):
+        return None
+    points = [p for p in (raw.get("points") or []) if _ok_point(p)]
+    if len(points) < 2:
+        return None
+
+    leg: dict[str, Any] = {
+        "kind": "ride" if raw.get("kind") == "ride" else "walk",
+        "points": points,
+    }
+    for field in ("line", "vehicle", "from_stop", "to_stop",
+                  "distance_meters", "duration_minutes", "station_count"):
+        if raw.get(field) not in (None, "", []):
+            leg[field] = raw[field]
+
+    stops = []
+    for stop in raw.get("stops") or []:
+        if isinstance(stop, dict) and _ok_point(stop):
+            stops.append({
+                "name": str(stop.get("name") or ""),
+                "lat": float(stop["lat"]),
+                "lng": float(stop["lng"]),
+            })
+    if stops:
+        leg["stops"] = stops
+
+    for side in ("from_stop", "to_stop"):
+        stop = leg.get(side)
+        if isinstance(stop, dict) and not _ok_point(stop):
+            leg.pop(side, None)
+    return leg
 
 
 def city_point(name: str) -> dict[str, Any]:

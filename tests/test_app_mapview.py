@@ -239,3 +239,122 @@ def test_city_point_classifies_provider_errors(monkeypatch):
     out = mapview.city_point("深圳")
     assert out["reason"] == "quota_exhausted"
     assert out["hint"] == "明天再试"
+
+
+# ---------------------------------------------------------------- 公交逐段几何
+
+
+def _transit_payload(legs=None, provider="tencent"):
+    raw = legs if legs is not None else [
+        {
+            "kind": "walk",
+            "points": [{"lat": 30.6598, "lng": 104.0633}, {"lat": 30.6574, "lng": 104.0657}],
+            "distance_meters": 143,
+            "duration_minutes": 2,
+        },
+        {
+            "kind": "ride",
+            "vehicle": "subway",
+            "line": "地铁1号线",
+            "points": [{"lat": 30.6574, "lng": 104.0657}, {"lat": 30.6334, "lng": 104.0665}],
+            "stops": [{"name": "锦江宾馆", "lat": 30.652, "lng": 104.065}],
+            "from_stop": {"name": "天府广场", "lat": 30.6574, "lng": 104.0657},
+            "to_stop": {"name": "省体育馆", "lat": 30.6334, "lng": 104.0665},
+        },
+    ]
+    return {
+        "status": 0,
+        "_provider": provider,
+        "result": {"legs": raw, "distance": 6337, "duration": 35},
+    }
+
+
+def test_transit_path_returns_legs(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "transit_path", lambda *a, **k: (_transit_payload(), None))
+
+    out = mapview.transit_path(ORIGIN, DEST)
+    assert out["ok"] is True
+    assert out["mode"] == "transit"
+    assert out["source"] == "tencent_lbs"
+    assert [leg["kind"] for leg in out["legs"]] == ["walk", "ride"]
+    assert out["legs"][1]["vehicle"] == "subway"
+    assert out["distance_meters"] == 6337
+    assert out["cached"] is False
+
+
+def test_transit_path_caches_and_shares_one_bucket(monkeypatch):
+    """公交与折线共用一个缓存入口：淘汰口径不能分叉。"""
+    calls = []
+
+    def fake(origin, destination, session=None):
+        calls.append((origin, destination))
+        return _transit_payload(), None
+
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "transit_path", fake)
+
+    first = mapview.transit_path(ORIGIN, DEST)
+    second = mapview.transit_path(ORIGIN, DEST)
+    assert first["cached"] is False and second["cached"] is True
+    assert len(calls) == 1
+    assert mapview.stats()["ok"] == 1
+
+
+def test_transit_path_uses_its_own_gate(monkeypatch):
+    """只配百度时"能算公交方案"成立、"能画公交"不成立。
+
+    用 ``transit_available`` 顶替会让前端一直请求、一直拿不到几何，
+    每条公交都退化成直线 —— 看起来像"我们没做公交"。
+    """
+    monkeypatch.setattr(mapview._geo, "transit_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: False)
+    monkeypatch.setattr(
+        mapview._geo,
+        "transit_path",
+        lambda *a, **k: pytest.fail("没有几何能力就不该发请求"),
+    )
+
+    out = mapview.transit_path(ORIGIN, DEST)
+    assert out["ok"] is False
+    assert out["reason"] == "no_key"
+
+
+def test_transit_path_reports_empty_legs_as_no_geometry(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "transit_path", lambda *a, **k: (_transit_payload([]), None))
+
+    out = mapview.transit_path(ORIGIN, DEST)
+    assert out["ok"] is False
+    assert out["reason"] == "no_geometry"
+
+
+def test_bad_points_are_dropped_one_by_one(monkeypatch):
+    """一条线中间有一个越界点：剔掉那一个，别把整段扔掉。"""
+    legs = _transit_payload()["result"]["legs"]
+    legs[1]["points"].insert(1, {"lat": 113.9, "lng": 30.6})     # 经纬写反
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo, "transit_path", lambda *a, **k: (_transit_payload(legs), None)
+    )
+
+    out = mapview.transit_path(ORIGIN, DEST)
+    points = out["legs"][1]["points"]
+    assert len(points) == 2
+    assert all(p["lat"] < 54 for p in points)
+
+
+def test_leg_with_too_few_points_is_dropped(monkeypatch):
+    legs = [
+        {"kind": "walk", "points": [{"lat": 30.66, "lng": 104.06}]},
+        {"kind": "ride", "vehicle": "bus", "points": [
+            {"lat": 30.66, "lng": 104.06}, {"lat": 30.64, "lng": 104.08}]},
+    ]
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo, "transit_path", lambda *a, **k: (_transit_payload(legs), None)
+    )
+
+    out = mapview.transit_path(ORIGIN, DEST)
+    assert len(out["legs"]) == 1
+    assert out["legs"][0]["kind"] == "ride"

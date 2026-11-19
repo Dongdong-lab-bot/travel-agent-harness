@@ -152,7 +152,7 @@ def test_my_location_is_pinned_with_projection():
 def test_route_is_cased_with_two_polylines():
     """导航软件那种"路线包边"是两条线叠出来的：下层宽浅、上层窄深。"""
     assert RM.count("new BMapGL.Polyline") >= 2
-    assert "style.weight + 5" in RM
+    assert "weight + 5" in RM
     assert 'strokeColor: "#ffffff"' in RM
 
 
@@ -164,13 +164,20 @@ def test_fit_whole_route_with_margins():
 
 
 def test_dashed_fallback_is_visually_distinct():
-    assert 'strokeStyle: dashed ? "dashed" : "solid"' in RM
-    assert "strokeOpacity: dashed ? 0.45 : 0.95" in RM
+    assert 'strokeStyle: opt.dashed ? "dashed" : "solid"' in RM
+    assert "opacity: dashed ? 0.45 : 0.95" in RM
 
 
-def test_transit_never_requests_geometry():
-    """公交只有换乘汇总，没有站点几何；硬请求白烧一次配额。"""
-    assert 'if (seg.mode === "transit") return;' in RM
+def test_transit_now_fetches_leg_geometry():
+    """公交改走 ``/api/transit_path``：一段行程里有多种交通方式，一串点表达不了。
+
+    这条断言是**反向**的：以前这里守着"公交不许请求几何"，因为接口只给站名；
+    现在腾讯给了 polyline + 站点坐标，再守住旧行为就等于把功能锁死在"一条直线"。
+    """
+    assert "/api/transit_path" in RM
+    assert "function fetchTransit" in RM
+    assert "transitCache" in RM
+    assert 'if (seg.mode === "transit") return;' not in RM
 
 
 def test_caps_and_serialises_path_requests():
@@ -291,7 +298,8 @@ def test_path_requests_are_throttled():
 def test_rate_limited_is_retried_once():
     """限流/断网重试有用；没 Key、没路可走重试只是白烧配额。"""
     assert re.search(r"PATH_RETRYABLE = \{[^}]*rate_limited", RM)
-    assert "fetchPathWithRetry" in RM
+    assert "PATH_RETRYABLE = {" in RM and "rate_limited" in RM
+    assert "fetchGeomWithRetry" in RM
     assert "PATH_RETRY_DELAY" in RM, "立刻重试等于在同一个时间窗里再撞一次"
 
 
@@ -340,3 +348,160 @@ def test_status_list_is_rendered_not_overwritten():
 def test_status_list_has_style():
     assert ".route-status-list" in CSS
     assert ".route-status-more" in CSS
+
+
+# ---------------------------------------------------------------- 公交逐段几何
+# 一条公交方案里混着"走 2 公里 → 坐 5 站 → 再走 600 米"。画一根线表达不了
+# 这层结构，所以后端给 ``legs``、前端一段交通方式一条线。
+
+
+def test_each_transport_mode_has_its_own_colour():
+    """颜色本身是信息：蓝车、绿走、橙地铁、玫红高铁、青航班。"""
+    block = RM.split("var MODE = {", 1)[1].split("};", 1)[0]
+    for mode in ("driving", "walking", "transit", "rail", "flight"):
+        assert mode + ":" in block, f"MODE 缺 {mode}"
+
+    leg = RM.split("var LEG = {", 1)[1].split("};", 1)[0]
+    for kind in ("walk", "bus", "subway", "rail", "flight"):
+        assert kind + ":" in leg, f"LEG 缺 {kind}"
+
+    # 地铁和高铁必须是**不同**颜色，否则"这段是地铁还是高铁"看不出来
+    assert 'subway: { color: "#e8590c"' in leg
+    assert 'rail: { color: "#c2255c"' in leg
+
+
+def test_long_distance_modes_are_straight_lines():
+    """高铁/航班是跨城的：接口给不出沿路几何，直接连直线。"""
+    assert re.search(r"STRAIGHT_MODES = \{ rail: 1, flight: 1 \}", RM)
+    block = RM.split("function drawSegLine", 1)[1][:700]
+    assert "STRAIGHT_MODES[seg.mode]" in block
+    # 跨城段不画虚线：虚线在这张图上的含义是"没取到真实路线"，两件事不能混
+    assert "dashed: false" not in block
+
+
+def test_transit_legs_draw_one_line_each_with_station_dots():
+    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "legs.forEach" in block
+    assert "pushLine(points, style, i" in block, "每一段都要各自成线"
+    assert "drawStations" in block
+    assert "markTransfers" in block
+    assert "LEG[kind] || LEG.bus" in block
+
+
+def test_transfers_use_a_ring_not_another_solid_dot():
+    """实心点 = 沿途的站，环点 = 在这里换乘 —— 两种含义不能长得一样。"""
+    assert ".route-station" in CSS and ".route-transfer" in CSS
+    assert "border-radius: 50%" in CSS.split(".route-transfer", 1)[1][:200]
+    node = CSS.split(".route-transfer", 1)[1].split("}", 1)[0]
+    assert "background: transparent" in node, "换乘点必须是空心的"
+    assert 'class="route-transfer"' in RM
+
+
+def test_station_names_are_capped_for_long_lines():
+    """跨省高铁三十几站，全写出来地图就是电话簿。"""
+    block = RM.split("function drawStations", 1)[1][:1200]
+    assert "stops.length <= 8" in block
+    assert "labelAll" in block
+
+
+def test_transit_failure_falls_back_to_a_straight_line():
+    """拿不到 legs 时仍然画原来那根示意线，不能留一片空白。"""
+    block = RM.split("function drawAll", 1)[1].split("function applyActive", 1)[0]
+    assert 'seg.mode === "transit" && transitCache[seg.key]' in block
+    # 没有 legs 就落到 drawSegLine，走 MODE.transit 的虚线兜底
+    assert "drawSegLine(seg, i);" in block
+
+
+# ---------------------------------------------------------------- tabs 侧
+
+
+def test_segment_modes_accept_rail_and_flight():
+    """``plan_route`` 只认三种模式，但跨城行程里高铁/航班是真实存在的。
+
+    认不出的 mode 一律按驾车 —— 颜色可能不准，但整段不能从地图上消失。
+    """
+    assert "MODE_ALIAS" in TABS
+    block = TABS.split("var MODE_ALIAS", 1)[1].split("};", 1)[0]
+    for alias in ("rail", "flight", "train", "plane"):
+        assert alias in block
+    assert 'rail: "高铁"' in TABS and 'flight: "航班"' in TABS
+    assert '|| "driving";' in TABS
+
+
+def test_cross_city_cards_say_why_it_is_a_straight_line():
+    """卡片上写"跨城 · 直线"，免得用户以为是地图画得糙。"""
+    assert "跨城 · 直线" in TABS
+
+
+def test_map_labels_are_dom_pins_not_bmap_labels():
+    """标签必须是 DOM 层：这版 SDK 的 ``removeOverlay`` 摘不掉 Label 的 div。
+
+    实测症状：每次 ``drawAll`` 都重新 add 一遍，旧标签留在容器里；数据一换
+    （比如从深圳行程切到跨城演示）旧标签全浮出来，地图上同时两个"起"。
+    和"我的位置"用 DOM + ``pointToPixel`` 是同一个理由。
+    """
+    assert "new BMapGL.Label" not in RM
+    for fn in ("addPin", "syncPins", "clearPins"):
+        assert "function " + fn in RM, f"缺 {fn}"
+
+    block = RM.split("function clearAllOverlays", 1)[1][:900]
+    assert "clearPins()" in block, "重画前必须把上一批 pin 摘干净"
+
+    # 地图一动就要重钉像素位置，否则标签会留在原地
+    bind = RM.split('["moveend", "zoomend", "moving", "zooming"]', 1)[1][:220]
+    assert "syncPins()" in bind
+
+
+def test_pins_do_not_swallow_map_drag():
+    """标签层盖在地图上：没有 ``pointer-events:none`` 就拖不动地图。"""
+    node = CSS.split(".route-pin", 1)[1].split("}", 1)[0]
+    assert "position: absolute" in node
+    assert "pointer-events: none" in node
+
+
+def test_map_labels_are_dom_pins_not_bmap_labels():
+    """标签必须是 DOM 层：这版 SDK 的 ``removeOverlay`` 摘不掉 Label 的 div。
+
+    实测症状：每次 ``drawAll`` 都重新 add 一遍，旧标签留在容器里；数据一换
+    （比如从深圳行程切到跨城演示）旧标签全浮出来，地图上同时两个"起"。
+    和"我的位置"用 DOM + ``pointToPixel`` 是同一个理由。
+    """
+    assert "new BMapGL.Label" not in RM
+    for fn in ("addPin", "syncPins", "clearPins"):
+        assert "function " + fn in RM, f"缺 {fn}"
+
+    block = RM.split("function clearAllOverlays", 1)[1][:900]
+    assert "clearPins()" in block, "重画前必须把上一批 pin 摘干净"
+
+    # 地图一动就要重钉像素位置，否则标签会留在原地
+    bind = RM.split('["moveend", "zoomend", "moving", "zooming"]', 1)[1][:220]
+    assert "syncPins()" in bind
+
+
+def test_pins_do_not_swallow_map_drag():
+    """标签层盖在地图上：没有 ``pointer-events:none`` 就拖不动地图。"""
+    node = CSS.split(".route-pin", 1)[1].split("}", 1)[0]
+    assert "position: absolute" in node
+    assert "pointer-events: none" in node
+
+
+def test_pins_are_deduped_within_one_draw():
+    """两条分段常常共用同一段地铁（来回都坐 2 号线）。
+
+    同一个站画两遍，白描边叠两层，那几颗圆点会比别处粗一圈。
+    """
+    block = RM.split("function addPin", 1)[1][:700]
+    assert "PIN_KEYS" in block
+    assert "if (PIN_KEYS[key]) return null;" in block
+    assert "PIN_KEYS = {};" in RM.split("function clearPins", 1)[1][:300]
+
+
+def test_pins_are_deduped_within_one_draw():
+    """两条分段常常共用同一段地铁（来回都坐 2 号线）。
+
+    同一个站画两遍，白描边叠两层，那几颗圆点会比别处粗一圈。
+    """
+    block = RM.split("function addPin", 1)[1][:700]
+    assert "PIN_KEYS" in block
+    assert "if (PIN_KEYS[key]) return null;" in block
+    assert "PIN_KEYS = {};" in RM.split("function clearPins", 1)[1][:300]
