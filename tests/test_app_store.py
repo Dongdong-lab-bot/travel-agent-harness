@@ -1,0 +1,495 @@
+"""数据层测试：建库、隔离、检索、产物、记忆。
+
+**这个文件守的是"越权"这条线**。API 层能不能查别人的东西，取决于这里每个
+``get_for_user`` / ``list_for_user`` 是否真的带了 ``user_id``。所以断言直接写在
+SQL 出口上，而不是只测 API 状态码。
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+
+from app import db, store
+from app.config import AppConfig
+
+
+@pytest.fixture
+def appdb(tmp_path):
+    cfg = replace(AppConfig(), db_path=tmp_path / "t.db")
+    db.init_db(cfg)
+    yield cfg
+    db.reset_connections()
+
+
+@pytest.fixture
+def other_user():
+    """第二个用户：用来证明"看不见别人的会话"。"""
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (id, email, nickname, created_at)"
+            " VALUES ('u_other','other@x.local','另一个人',0)",
+        )
+    return "u_other"
+
+
+# --------------------------------------------------------------------------- #
+# 建库
+# --------------------------------------------------------------------------- #
+
+
+def test_init_is_idempotent_and_seeds_the_demo_user(appdb):
+    db.init_db(appdb)  # 第二次
+    row = db.get_conn().execute(
+        "SELECT nickname FROM users WHERE id = ?", (appdb.demo_user_id,)
+    ).fetchone()
+    assert row["nickname"] == "旅小游体验号"
+
+
+def test_seed_does_not_overwrite_a_renamed_demo_user(appdb):
+    with db.tx() as conn:
+        conn.execute("UPDATE users SET nickname = '改过的名字' WHERE id = ?", (appdb.demo_user_id,))
+    db.init_db(appdb)
+    row = db.get_conn().execute("SELECT nickname FROM users WHERE id = ?", (appdb.demo_user_id,)).fetchone()
+    assert row["nickname"] == "改过的名字"
+
+
+# --------------------------------------------------------------------------- #
+# 会话隔离
+# --------------------------------------------------------------------------- #
+
+
+def test_a_conversation_belongs_to_one_user(appdb, other_user):
+    conv = store.create_conversation("u_demo", title="深圳两天")
+
+    assert store.get_conversation("u_demo", conv["id"]) is not None
+    # 别人拿同一个 id 查不到 —— API 层据此返回 404（不许 403，403 会泄露存在性）
+    assert store.get_conversation(other_user, conv["id"]) is None
+
+
+def test_listing_only_returns_my_own(appdb, other_user):
+    store.create_conversation("u_demo", title="我的")
+    store.create_conversation(other_user, title="他的")
+
+    mine = store.list_conversations("u_demo")
+    assert [c["title"] for c in mine] == ["我的"]
+
+
+def test_rename_and_delete_are_scoped_to_the_owner(appdb, other_user):
+    conv = store.create_conversation("u_demo")
+    assert store.rename_conversation(other_user, conv["id"], "偷改") is False
+    assert store.delete_conversation(other_user, conv["id"]) is False
+    assert store.get_conversation("u_demo", conv["id"])["title"] == "新对话"
+
+
+def test_soft_delete_hides_it_from_the_list_but_keeps_rows(appdb):
+    conv = store.create_conversation("u_demo", title="待删")
+    assert store.delete_conversation("u_demo", conv["id"]) is True
+    assert store.list_conversations("u_demo") == []
+    # 软删只是 archived=1，消息还在（用户可能想恢复）
+    assert store.get_conversation("u_demo", conv["id"])["archived"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# 消息
+# --------------------------------------------------------------------------- #
+
+
+def test_seq_increases_and_listing_is_newest_first(appdb):
+    conv = store.create_conversation("u_demo")
+    a = store.append_message(conv["id"], "user", "第一句")
+    b = store.append_message(conv["id"], "assistant", "回答")
+    c = store.append_message(conv["id"], "user", "第二句")
+
+    assert (a["seq"], b["seq"], c["seq"]) == (1, 2, 3)
+    rows = store.list_messages("u_demo", conv["id"])
+    assert [r["seq"] for r in rows] == [3, 2, 1], "倒序取，前端翻转"
+
+
+def test_messages_of_another_user_are_invisible(appdb, other_user):
+    conv = store.create_conversation("u_demo")
+    msg = store.append_message(conv["id"], "user", "私密")
+    assert store.list_messages(other_user, conv["id"]) == []
+    assert store.get_message(other_user, msg["id"]) is None
+
+
+def test_meta_round_trips_as_json(appdb):
+    conv = store.create_conversation("u_demo")
+    msg = store.append_message(
+        conv["id"], "assistant", "好了", meta={"tokens": {"total": 12}, "steps": 2}
+    )
+    back = store.get_message("u_demo", msg["id"])
+    assert back["meta"]["tokens"]["total"] == 12
+
+
+# --------------------------------------------------------------------------- #
+# 搜索
+# --------------------------------------------------------------------------- #
+
+
+def test_chinese_substring_search_works_with_trigram(appdb):
+    conv = store.create_conversation("u_demo")
+    store.append_message(conv["id"], "user", "深圳技术大学图书馆怎么走")
+
+    hits = store.search_messages("u_demo", "技术大学")
+    assert len(hits) == 1
+    assert hits[0]["conversation_id"] == conv["id"]
+
+
+def test_two_character_query_falls_back_to_like(appdb):
+    """trigram 按 3 字符切，两字查询必须走 LIKE，否则「西湖」永远搜不到。"""
+    conv = store.create_conversation("u_demo")
+    store.append_message(conv["id"], "user", "西湖怎么玩")
+
+    assert len(store.search_messages("u_demo", "西湖")) == 1
+
+
+def test_a_quote_in_the_query_does_not_blow_up(appdb):
+    conv = store.create_conversation("u_demo")
+    store.append_message(conv["id"], "user", '他说"这里不错"然后走了')
+
+    hits = store.search_messages("u_demo", '"这里不错"')
+    assert isinstance(hits, list)  # 不抛就是通过
+
+
+def test_search_does_not_leak_other_users_messages(appdb, other_user):
+    conv = store.create_conversation("u_demo")
+    store.append_message(conv["id"], "user", "我的秘密行程")
+    assert store.search_messages(other_user, "秘密行程") == []
+
+
+# --------------------------------------------------------------------------- #
+# 产物 / 出处
+# --------------------------------------------------------------------------- #
+
+
+def test_artifacts_are_scoped_and_filterable(appdb, other_user):
+    conv = store.create_conversation("u_demo")
+    store.add_artifact(conv["id"], None, "itinerary", {"days": 2}, title="深圳")
+    store.add_artifact(conv["id"], None, "budget", {"total": 100})
+
+    assert len(store.list_artifacts("u_demo", conv["id"])) == 2
+    assert len(store.list_artifacts("u_demo", conv["id"], kind="budget")) == 1
+    assert store.list_artifacts(other_user, conv["id"]) == []
+
+
+def test_citations_are_kept_in_order(appdb):
+    conv = store.create_conversation("u_demo")
+    msg = store.append_message(conv["id"], "assistant", "答")
+    store.add_citations(
+        msg["id"],
+        [
+            {"tool": "search", "url": "https://a.example/1", "title": "一", "kind": "web"},
+            {"tool": "search", "url": "https://b.example/2", "title": "二", "kind": "web"},
+        ],
+    )
+    rows = store.list_citations(msg["id"])
+    assert [r["url"] for r in rows] == ["https://a.example/1", "https://b.example/2"]
+
+
+# --------------------------------------------------------------------------- #
+# 画像 / 记忆
+# --------------------------------------------------------------------------- #
+
+
+def test_profile_patch_only_touches_given_fields(appdb):
+    store.update_profile("u_demo", {"home_city": "深圳", "transport_pref": "transit"})
+    store.update_profile("u_demo", {"home_city": "广州"})
+    profile = store.get_profile("u_demo")
+    assert profile["home_city"] == "广州"
+    assert profile["transport_pref"] == "transit"
+
+
+def test_companions_is_stored_as_json_object(appdb):
+    store.update_profile("u_demo", {"companions": {"with": "family", "count": 3}})
+    assert store.get_profile("u_demo")["companions"]["count"] == 3
+
+
+def test_memory_add_and_delete_are_scoped(appdb, other_user):
+    mem = store.add_memory("u_demo", "作息", "喜欢早起")
+    assert store.delete_memory(other_user, mem["id"]) is False
+    assert len(store.list_memories("u_demo")) == 1
+    assert store.delete_memory("u_demo", mem["id"]) is True
+    assert store.list_memories("u_demo") == []
+
+
+def test_inferred_memories_keep_their_source(appdb):
+    store.add_memory("u_demo", "爬山", "不太喜欢", source="inferred", confidence=0.6)
+    rows = store.list_memories("u_demo")
+    assert rows[0]["source"] == "inferred"
+    assert rows[0]["confidence"] == 0.6
+
+
+def test_search_500_messages_stays_under_50ms(appdb):
+    """契约 M6 的可执行验收：500 条消息下搜索 < 50ms。
+
+    计时用 ``perf_counter`` 取中位数（跑 5 次），单次抖动不至于让用例变红 ——
+    但也别放到慢机器上硬跑：这里的意义是"没有走全表扫描"，不是精确基准。
+    """
+    import time
+
+    conv = store.create_conversation("u_demo", title="性能")
+    now = 0.0
+    with db.tx() as conn:
+        for i in range(500):
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, seq, role, content, status,"
+                " meta_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (f"m_perf{i}", conv["id"], i, "user",
+                 f"第 {i} 条：想去深圳湾公园看日落" if i % 7 else f"第 {i} 条：杭州西湖怎么走",
+                 "done", "{}", now + i),
+            )
+
+    timings = []
+    for _ in range(5):
+        started = time.perf_counter()
+        rows = store.search_messages("u_demo", "深圳湾公园", limit=20)
+        timings.append((time.perf_counter() - started) * 1000)
+    timings.sort()
+    assert rows, "500 条里应该能搜到"
+    assert timings[len(timings) // 2] < 50, timings
+
+
+def test_search_finds_two_char_chinese_query(appdb):
+    """trigram 索引按 3 字符切，「西湖」这种两字词必须靠 LIKE 兜底。"""
+    conv = store.create_conversation("u_demo", title="短词")
+    store.append_message(conv["id"], "user", "杭州西湖怎么走最省力")
+    hits = store.search_messages("u_demo", "西湖")
+    assert hits and "西湖" in hits[0]["snippet"]
+
+
+# --------------------------------------------------------------------------- #
+# 「这张图给用户看过」的记录（跨会话去重靠它）
+# --------------------------------------------------------------------------- #
+
+
+def _photo_row(file="a.jpg", **kw):
+    row = {
+        "file": file,
+        "origin": "https://img.example.com/a.jpg",
+        "sha1": "0123456789abcdef",
+        "ahash": "003eff3c3c181800",
+        "dhash": "0f0f0f0f0f0e0f0f",
+        "caption": "深圳湾公园",
+        "page": "https://sz.example.com/tour.htm",
+        "page_title": "深圳湾公园怎么玩",
+        "page_index": 2,
+    }
+    row.update(kw)
+    return row
+
+
+def test_shown_photos_roundtrip_with_traceability(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    wrote = store.add_shown_photos(
+        appdb.demo_user_id, conv["id"], "m_1", [_photo_row()]
+    )
+    assert wrote == 1
+
+    got = store.list_shown_photos(appdb.demo_user_id)
+    assert len(got) == 1
+    # 溯源三件套必须原样带回来：出问题时才能答"哪篇文章第几幅"
+    assert got[0]["page_title"] == "深圳湾公园怎么玩"
+    assert got[0]["page_index"] == 2
+    assert got[0]["sha1"] == "0123456789abcdef"
+
+
+def test_shown_photos_are_scoped_per_user(appdb, other_user):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    store.add_shown_photos(appdb.demo_user_id, conv["id"], "m_1", [_photo_row()])
+
+    assert store.list_shown_photos(other_user) == []
+
+
+def test_shown_photos_dedupe_inside_one_batch(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    wrote = store.add_shown_photos(
+        appdb.demo_user_id,
+        conv["id"],
+        "m_1",
+        [_photo_row(), _photo_row(), _photo_row("b.jpg")],
+    )
+    assert wrote == 2
+
+
+def test_shown_photos_skip_rows_without_fingerprint(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    wrote = store.add_shown_photos(
+        appdb.demo_user_id,
+        conv["id"],
+        "m_1",
+        [{"file": "", "sha1": ""}, {"caption": "没有文件"}],
+    )
+    assert wrote == 0
+
+
+def test_expired_shown_photos_are_pruned_on_write(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    store.add_shown_photos(appdb.demo_user_id, conv["id"], "m_1", [_photo_row()])
+    # 往回拨 8 天：超过 SHOWN_TTL_DAYS
+    with db.tx() as conn:
+        conn.execute(
+            "UPDATE shown_photos SET shown_at = shown_at - ?",
+            (8 * 86400,),
+        )
+    assert store.list_shown_photos(appdb.demo_user_id) == []
+
+    store.add_shown_photos(appdb.demo_user_id, conv["id"], "m_2", [_photo_row("c.jpg")])
+    rows = db.get_conn().execute("SELECT file FROM shown_photos").fetchall()
+    assert [r["file"] for r in rows] == ["c.jpg"], "过期行要顺手清掉，别让表无限长"
+
+
+def test_remember_shown_photos_only_counts_what_the_answer_shows(appdb, monkeypatch):
+    """口径：**正文里真的出现**才算看过。工具返回过、模型漏抄，就不算。"""
+    from app import runs
+
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    run = runs.Run(
+        run_id="r_1",
+        conversation_id=conv["id"],
+        user_id=appdb.demo_user_id,
+        assistant_message_id="m_1",
+    )
+    run.artifacts.append(
+        {
+            "kind": "photos",
+            "payload": {
+                "photos": [
+                    {
+                        "url": "/assets/spots/a.jpg",
+                        "origin": "https://img/a.jpg",
+                        "caption": "深圳湾公园",
+                        "page": "https://p/1.htm",
+                        "page_title": "第一篇",
+                        "page_index": 1,
+                    },
+                    {"url": "/assets/spots/b.jpg", "origin": "https://img/b.jpg"},
+                ]
+            },
+        }
+    )
+    runs._remember_shown_photos(run, "深圳湾公园在这儿：![图](/assets/spots/a.jpg)")
+
+    got = store.list_shown_photos(appdb.demo_user_id)
+    assert [row["file"] for row in got] == ["a.jpg"]
+    assert got[0]["origin"] == "https://img/a.jpg"
+    assert got[0]["page_title"] == "第一篇"
+
+
+# --------------------------------------------------------------------------- #
+# 「这张图给用户看过」的记录（跨会话去重靠它）
+# --------------------------------------------------------------------------- #
+
+
+def _photo_row(file="a.jpg", **kw):
+    row = {
+        "file": file,
+        "origin": "https://img.example.com/a.jpg",
+        "sha1": "0123456789abcdef",
+        "ahash": "003eff3c3c181800",
+        "dhash": "0f0f0f0f0f0e0f0f",
+        "caption": "深圳湾公园",
+        "page": "https://sz.example.com/tour.htm",
+        "page_title": "深圳湾公园怎么玩",
+        "page_index": 2,
+    }
+    row.update(kw)
+    return row
+
+
+def test_shown_photos_roundtrip_with_traceability(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    wrote = store.add_shown_photos(
+        appdb.demo_user_id, conv["id"], "m_1", [_photo_row()]
+    )
+    assert wrote == 1
+
+    got = store.list_shown_photos(appdb.demo_user_id)
+    assert len(got) == 1
+    # 溯源三件套必须原样带回来：出问题时才能答"哪篇文章第几幅"
+    assert got[0]["page_title"] == "深圳湾公园怎么玩"
+    assert got[0]["page_index"] == 2
+    assert got[0]["sha1"] == "0123456789abcdef"
+
+
+def test_shown_photos_are_scoped_per_user(appdb, other_user):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    store.add_shown_photos(appdb.demo_user_id, conv["id"], "m_1", [_photo_row()])
+
+    assert store.list_shown_photos(other_user) == []
+
+
+def test_shown_photos_dedupe_inside_one_batch(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    wrote = store.add_shown_photos(
+        appdb.demo_user_id,
+        conv["id"],
+        "m_1",
+        [_photo_row(), _photo_row(), _photo_row("b.jpg")],
+    )
+    assert wrote == 2
+
+
+def test_shown_photos_skip_rows_without_fingerprint(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    wrote = store.add_shown_photos(
+        appdb.demo_user_id,
+        conv["id"],
+        "m_1",
+        [{"file": "", "sha1": ""}, {"caption": "没有文件"}],
+    )
+    assert wrote == 0
+
+
+def test_expired_shown_photos_are_pruned_on_write(appdb):
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    store.add_shown_photos(appdb.demo_user_id, conv["id"], "m_1", [_photo_row()])
+    # 往回拨 8 天：超过 SHOWN_TTL_DAYS
+    with db.tx() as conn:
+        conn.execute(
+            "UPDATE shown_photos SET shown_at = shown_at - ?",
+            (8 * 86400,),
+        )
+    assert store.list_shown_photos(appdb.demo_user_id) == []
+
+    store.add_shown_photos(appdb.demo_user_id, conv["id"], "m_2", [_photo_row("c.jpg")])
+    rows = db.get_conn().execute("SELECT file FROM shown_photos").fetchall()
+    assert [r["file"] for r in rows] == ["c.jpg"], "过期行要顺手清掉，别让表无限长"
+
+
+def test_remember_shown_photos_only_counts_what_the_answer_shows(appdb, monkeypatch):
+    """口径：**正文里真的出现**才算看过。工具返回过、模型漏抄，就不算。"""
+    from app import runs
+
+    conv = store.create_conversation(appdb.demo_user_id, title="t")
+    run = runs.Run(
+        run_id="r_1",
+        conversation_id=conv["id"],
+        user_id=appdb.demo_user_id,
+        assistant_message_id="m_1",
+    )
+    run.artifacts.append(
+        {
+            "kind": "photos",
+            "payload": {
+                "photos": [
+                    {
+                        "url": "/assets/spots/a.jpg",
+                        "origin": "https://img/a.jpg",
+                        "caption": "深圳湾公园",
+                        "page": "https://p/1.htm",
+                        "page_title": "第一篇",
+                        "page_index": 1,
+                    },
+                    {"url": "/assets/spots/b.jpg", "origin": "https://img/b.jpg"},
+                ]
+            },
+        }
+    )
+    runs._remember_shown_photos(run, "深圳湾公园在这儿：![图](/assets/spots/a.jpg)")
+
+    got = store.list_shown_photos(appdb.demo_user_id)
+    assert [row["file"] for row in got] == ["a.jpg"]
+    assert got[0]["origin"] == "https://img/a.jpg"
+    assert got[0]["page_title"] == "第一篇"

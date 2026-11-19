@@ -1,0 +1,651 @@
+/**
+ * 对话流：消息渲染、SSE 进度、元信息条。
+ *
+ * 关键取舍：**SSE 只是加速，不是唯一通道**。每次发送后还有一个低速轮询兜底，
+ * 因为代理吞掉 SSE、休眠断网都会让"回复中"永远转圈；轮询发现 running=false
+ * 就把结果补上。宁可多几次请求，也不要让用户对着转圈干等。
+ */
+(function () {
+  "use strict";
+
+  var S = window.App.S;
+  var api = window.App.api;
+  var $ = window.App.$;
+  var $$ = window.App.$$;
+  var esc = window.App.esc;
+
+  var es = null;
+  var activeRunId = null;
+  var awaitingRun = false;
+  var currentAssistantId = null;
+  var steps = [];
+  var pollTimer = 0;
+  var pendingOpen = null;
+  var stickBottom = true;
+  // message_id -> [photo]：模型漏贴 markdown 时的兜底图带（产物里已经有图）。
+  var photoByMsg = {};
+
+  var TOOL_LABEL = {
+    search: "搜索网页",
+    spot_photos: "找图片",
+    plan_itinerary: "排行程",
+    estimate_budget: "算预算",
+    search_hotels: "找酒店",
+    find_stay: "找住宿",
+    flight_deals: "查机票",
+    search_train: "查火车",
+    plan_route: "算路线",
+    get_weather: "查天气",
+    poi_info: "查景点",
+    fetch: "读取网页",
+    fetch_js: "读取网页",
+    calculator: "算一下",
+    convert_currency: "换汇率",
+    get_current_time: "看时间",
+  };
+
+  function toolLabel(name) {
+    return TOOL_LABEL[name] || name || "查资料";
+  }
+
+  function setState(text, ok) {
+    var el = $("#chat-state");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("ok", !!ok);
+  }
+
+  // ------------------------------------------------------------ 打开会话
+
+  function opened(id) {
+    if (pendingOpen && pendingOpen.id === id) return pendingOpen.promise;
+    return Promise.resolve();
+  }
+
+  function open(id) {
+    // **先登记 promise，再做事**。反过来的话，调用方 `await Chat.opened(id)`
+    // 会在 GET 还没发出时就拿到 resolved，接着发的消息会被这次 GET 的返回覆盖掉
+    // （用户气泡凭空消失，只剩助手回复）。
+    if (pendingOpen && pendingOpen.id === id) return pendingOpen.promise;
+    var promise = openInner(id);
+    pendingOpen = { id: id, promise: promise };
+    return promise;
+  }
+
+  async function openInner(id) {
+    closeStream();
+    stopPolling();
+    S.currentId = id;
+    window.App.markActiveConv();
+
+    var conv;
+    try {
+      conv = await api("/conversations/" + id);
+    } catch (e) {
+      window.App.toast("这个对话打不开了");
+      window.App.go("/");
+      return;
+    }
+
+    S.convCity = conv.city || "";
+
+    $("#chat-title").textContent = conv.title || "对话";
+    document.title = (conv.title || "对话") + " · 旅小游";
+    // 只带**本会话**还没被服务端确认的本地气泡；否则 A 会话的占位会跑到 B 会话里
+    S.messages = mergeLocal(conv.messages, id);
+    S.running = !!conv.running;
+
+    activeRunId = null;
+    awaitingRun = false;
+    steps = [];
+    currentAssistantId = null;
+
+    if (S.running) {
+      var running = lastRunning();
+      if (running) {
+        activeRunId = (running.meta && running.meta.run_id) || null;
+        currentAssistantId = running.id;
+      }
+    }
+
+    setState(S.running ? "回复中" : "已就绪", !S.running);
+    // 先取产物里的图再渲染，避免"先出文字、图带后补"造成的跳动。
+    // 取不到就静默 —— 图带是增强，不能连累消息本身。
+    await loadPhotos(id);
+    renderMessages();
+    window.Tabs.reset(conv.id);
+    scrollBottom(true);
+
+    connectStream(id, S.running);
+    await window.Tabs.load(id);
+  }
+
+  /** 服务器消息 + 本会话尚未确认的本地气泡；同一 id 只留一条。 */
+  function mergeLocal(serverMessages, convId) {
+    var pending = S.messages.filter(function (m) {
+      return m.local && m.conv === convId;
+    });
+    var out = (serverMessages || []).slice();
+    var seen = {};
+    out.forEach(function (m) { seen[m.id] = true; });
+    pending.forEach(function (m) {
+      if (!seen[m.id]) out.push(m);
+    });
+    return out;
+  }
+
+  /**
+   * 拉本会话的配图产物，按 message_id 分组。
+   *
+   * 为什么要有这一层：正文里的图靠模型把工具给的 `markdown` 原样抄一遍，
+   * 模型漏抄时用户就一张都看不到（2026-11-16 实测）。产物已经入库，这里
+   * 按"哪个回答产生的图"补回去 —— 只补正文里没有的那几张。
+   */
+  async function loadPhotos(convId) {
+    photoByMsg = {};
+    if (!convId) return;
+    var list;
+    try {
+      list = await api("/conversations/" + convId + "/artifacts?kind=photos");
+    } catch (e) {
+      return;
+    }
+    var items = (list.items || []).slice(0, 12);
+    var full = await Promise.all(
+      items.map(function (a) {
+        return api("/artifacts/" + a.id)
+          .then(function (x) {
+            return { mid: a.message_id, photos: (x.payload && x.payload.photos) || [] };
+          })
+          .catch(function () { return null; });
+      })
+    );
+    full.forEach(function (row) {
+      if (!row || !row.mid) return;
+      var box = photoByMsg[row.mid] || (photoByMsg[row.mid] = []);
+      var seen = {};
+      box.forEach(function (p) { seen[p.url] = true; });
+      row.photos.forEach(function (p) {
+        if (!p || !p.url || p.url.indexOf("/assets/") !== 0 || seen[p.url]) return;
+        seen[p.url] = true;
+        box.push(p);
+      });
+    });
+  }
+
+  /** 产物里、但**正文没贴**的图，收进图集。贴过的不能再补一遍。 */
+  function lastRunning() {
+    for (var i = S.messages.length - 1; i >= 0; i--) {
+      if (S.messages[i].role === "assistant" && S.messages[i].status === "running") {
+        return S.messages[i];
+      }
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------ 渲染
+
+  function renderMessages() {
+    var box = $("#messages");
+    var html = S.messages.map(renderMessage).join("");
+    if (S.running && !lastRunning()) {
+      html += renderRunningCard();
+    }
+    box.innerHTML = html || emptyHint();
+    bindMessageEvents(box);
+    scrollBottom();
+  }
+
+  function emptyHint() {
+    return (
+      '<div class="empty-tab" style="padding-top:18vh">' +
+      "想问什么都可以，比如「深圳一日游怎么排」「带爸妈去杭州三天」" +
+      "</div>"
+    );
+  }
+
+  function renderMessage(m) {
+    if (m.role === "user") {
+      return (
+        '<div class="msg-wrap user"><div class="bubble-user">' +
+        esc(m.content) +
+        "</div></div>"
+      );
+    }
+    if (m.status === "running") {
+      return '<div class="msg-wrap bot" data-mid="' + esc(m.id) + '">' + runningCardHtml() + "</div>";
+    }
+    return '<div class="msg-wrap bot" data-mid="' + esc(m.id) + '">' + botHtml(m) + "</div>";
+  }
+
+  /** 产物里、但**正文没贴**的图。贴过的不能再补一遍。 */
+  function botHtml(m) {
+    var body = "";
+    if (m.content) body = window.MD.render(m.content);
+    else if (m.status === "error") body = '<p style="color:var(--danger)">这次没答上来，要不再问一次？</p>';
+    else if (m.status === "stopped") body = '<p style="color:var(--muted)">已经停下了。</p>';
+    else body = '<p style="color:var(--muted)">（没有内容）</p>';
+
+    // 一条回复只出一个图集：正文里贴的图 + 产物里漏贴的图都收进同一个容器
+    // （见 gallery.js）。以前是每张一个 figure 竖着排，五张就占两三屏。
+    if (body && window.Gallery) {
+      body = window.Gallery.decorate(body, photoByMsg[m.id] || []);
+    }
+
+    return '<div class="bubble-bot"><div class="body">' + body + "</div>" + metaBar(m) + "</div>";
+  }
+
+  function metaBar(m) {
+    var meta = m.meta || {};
+    var bits = [];
+    var sources = meta.sources || 0;
+    if (sources) {
+      bits.push(
+        '<span class="chipm" data-sources="' + esc(m.id) + '">来源 ' + sources + "</span>"
+      );
+    }
+    var total = meta.total_ms || 0;
+    if (total) {
+      var think = meta.thinking_ms || 0;
+      bits.push("<span>耗时 " + window.App.fmtDuration(total) + "</span>");
+    }
+    var tk = (meta.tokens && meta.tokens.total) || 0;
+    if (tk) bits.push("<span>" + window.App.fmtTokens(tk) + " tokens</span>");
+    if ((meta.cost_est && meta.cost_est.priced) || false) {
+      bits.push("<span>约 ￥" + (meta.cost_est.amount || 0).toFixed(4) + "</span>");
+    }
+    if (meta.error) bits.push('<span style="color:var(--danger)">有一步失败了</span>');
+
+    if (!bits.length) return "";
+    bits.push('<span class="chipm" data-more="' + esc(m.id) + '">详情</span>');
+
+    return (
+      '<div class="meta-bar">' + bits.join("") + "</div>" +
+      '<div class="meta-detail" id="detail-' + esc(m.id) + '">' + detailHtml(meta) + "</div>"
+    );
+  }
+
+  function detailHtml(meta) {
+    var parts = [];
+    var tools = meta.tools || [];
+    if (tools.length) {
+      parts.push("<h5>过程（" + tools.length + " 次工具调用）</h5><ul>");
+      parts.push(
+        tools
+          .map(function (t) {
+            var mark = t.ok ? '<span style="color:var(--ok)">√</span>' : '<span style="color:var(--danger)">×</span>';
+            return "<li>" + mark + " " + esc(toolLabel(t.name)) + " · " + window.App.fmtDuration(t.ms) + "</li>";
+          })
+          .join("")
+      );
+      parts.push("</ul>");
+    }
+    var tk = meta.tokens || {};
+    if (tk.total) {
+      parts.push(
+        "<h5>用量</h5><div>" +
+          "输入 " + window.App.fmtTokens(tk.prompt) +
+          " · 输出 " + window.App.fmtTokens(tk.completion) +
+          "</div>"
+      );
+    }
+    if (meta.thinking_ms || meta.tool_ms) {
+      parts.push(
+        "<div style='margin-top:6px;color:var(--muted)'>思考 " +
+          window.App.fmtDuration(meta.thinking_ms) + " · 工具 " +
+          window.App.fmtDuration(meta.tool_ms) + "</div>"
+      );
+    }
+    if (meta.error) parts.push("<div style='margin-top:6px;color:var(--danger)'>" + esc(meta.error) + "</div>");
+    if (!parts.length) parts.push('<div class="empty-tab">这一条没有额外记录</div>');
+    return parts.join("");
+  }
+
+  // ------------------------------------------------------------ 运行卡片
+
+  function currentActivity() {
+    if (!steps.length) return "想一想";
+    var last = steps[steps.length - 1];
+    if (last.state === "run") return toolLabel(last.name);
+    return "整理一下";
+  }
+
+  function stepsHtml() {
+    if (!steps.length) {
+      return '<li><span class="spinner"></span> 正在理解你的问题</li>';
+    }
+    return steps
+      .slice(-6)
+      .map(function (s) {
+        if (s.state === "run") {
+          return '<li><span class="spinner"></span> ' + esc(toolLabel(s.name)) + "…</li>";
+        }
+        var mark = s.ok ? '<span class="ok">√</span>' : '<span class="bad">×</span>';
+        return "<li>" + mark + " " + esc(toolLabel(s.name)) +
+          ' <span style="margin-left:auto">' + window.App.fmtDuration(s.ms) + "</span></li>";
+      })
+      .join("");
+  }
+
+  function runningCardHtml() {
+    return (
+      '<div class="running-card" id="running-card">' +
+      '<div class="running-line"><span class="spinner"></span>正在' +
+      esc(currentActivity()) +
+      "…</div>" +
+      '<ul class="steps" id="running-steps">' + stepsHtml() + "</ul>" +
+      "</div>"
+    );
+  }
+
+  function renderRunningCard() {
+    return '<div class="msg-wrap bot" id="running-slot">' + runningCardHtml() + "</div>";
+  }
+
+  function updateRunningCard() {
+    var card = $("#running-card");
+    if (!card) {
+      // 还没有占位就插一条（刷新后正在跑的场景）
+      var box = $("#messages");
+      box.insertAdjacentHTML("beforeend", renderRunningCard());
+      card = $("#running-card");
+      if (!card) return;
+    }
+    var line = card.querySelector(".running-line");
+    if (line) {
+      line.innerHTML = '<span class="spinner"></span>正在' + esc(currentActivity()) + "…";
+    }
+    var ul = $("#running-steps");
+    if (ul) ul.innerHTML = stepsHtml();
+    scrollBottom();
+  }
+
+  function removeRunningCard() {
+    var slot = $("#running-slot");
+    if (slot) slot.remove();
+  }
+
+  // ------------------------------------------------------------ SSE
+
+  function connectStream(id, replay) {
+    closeStream();
+    es = new EventSource(
+      "/api/conversations/" + id + "/stream?replay=" + (replay ? "1" : "0")
+    );
+    es.onmessage = function (ev) {
+      var data;
+      try { data = JSON.parse(ev.data); } catch (e) { return; }
+      handleEvent(id, data);
+    };
+    es.onerror = function () {
+      /* EventSource 会自己重连；断线期间靠轮询兜底 */
+    };
+  }
+
+  function closeStream() {
+    if (es) {
+      try { es.close(); } catch (e) { /* 忽略 */ }
+      es = null;
+    }
+  }
+
+  function handleEvent(id, data) {
+    if (data.type === "message_done") {
+      if (data.run_id && activeRunId && data.run_id !== activeRunId) return;
+      onDone(data);
+      return;
+    }
+
+    if (!activeRunId && awaitingRun && data.run_id) {
+      activeRunId = data.run_id;
+    }
+    if (!activeRunId || data.run_id !== activeRunId) return;
+
+    if (data.type === "step_start") {
+      updateRunningCard();
+    } else if (data.type === "llm_response") {
+      updateRunningCard();
+    } else if (data.type === "tool_result") {
+      var p = data.payload || {};
+      // 上一件"进行中"的标记为完成
+      for (var i = steps.length - 1; i >= 0; i--) {
+        if (steps[i].state === "run") { steps[i] = null; break; }
+      }
+      steps = steps.filter(Boolean);
+      steps.push({
+        name: p.name || "",
+        ms: p.elapsed_ms || 0,
+        ok: !p.is_error,
+        state: "done",
+      });
+      updateRunningCard();
+    } else if (data.type === "error") {
+      updateRunningCard();
+    }
+  }
+
+  function onDone(d) {
+    S.running = false;
+    awaitingRun = false;
+    stopPolling();
+    removeRunningCard();
+
+    var found = null;
+    for (var i = S.messages.length - 1; i >= 0; i--) {
+      if (S.messages[i].id === d.message_id) { found = S.messages[i]; break; }
+    }
+    if (found) {
+      found.content = d.content || "";
+      found.status = d.status || "done";
+      found.meta = d.meta || {};
+    } else {
+      S.messages.push({
+        id: d.message_id,
+        role: "assistant",
+        content: d.content || "",
+        status: d.status || "done",
+        meta: d.meta || {},
+      });
+    }
+    steps = [];
+    refreshTitle();
+    setState("已就绪", true);
+    renderMessages();
+    // 产物在 message_done 之前已经入库（runs.py 的顺序）：补一次图带再重渲染，
+    // 模型漏贴 markdown 时用户也不至于什么都看不到。
+    loadPhotos(S.currentId).then(renderMessages);
+    window.Tabs.load(S.currentId);
+    window.App.loadConvs();
+    scrollBottom();
+  }
+
+  async function refreshTitle() {
+    if (!S.currentId) return;
+    try {
+      var conv = await api("/conversations/" + S.currentId);
+      var title = conv.title || "对话";
+      var el = $("#chat-title");
+      if (el) el.textContent = title;
+      document.title = title + " · 旅小游";
+      window.App.S.convs.forEach(function (c) {
+        if (c.id === conv.id) c.title = title;
+      });
+      window.App.markActiveConv();
+    } catch (e) { /* 标题同步失败不重要 */ }
+  }
+
+  // ------------------------------------------------------------ 轮询兜底
+
+  function startPolling(id) {
+    stopPolling();
+    pollTimer = setInterval(async function () {
+      if (!S.running) { stopPolling(); return; }
+      try {
+        var conv = await api("/conversations/" + id);
+        S.messages = mergeLocal(conv.messages, id);
+        if (!conv.running) {
+          S.running = false;
+          awaitingRun = false;
+          stopPolling();
+          steps = [];
+          removeRunningCard();
+          renderMessages();
+          window.Tabs.load(id);
+          window.App.loadConvs();
+        }
+      } catch (e) { /* 网络抖动，下次再来 */ }
+    }, 4000);
+  }
+
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
+  }
+
+  // ------------------------------------------------------------ 发送
+
+  async function send(text) {
+    text = (text || "").trim();
+    if (!text || !S.currentId) return;
+    if (S.running) { window.App.toast("这一条还在回复中"); return; }
+
+    var localId = "local-" + Date.now();
+    S.messages.push({ id: localId, role: "user", content: text, local: true, conv: S.currentId });
+    S.running = true;
+    awaitingRun = true;
+    activeRunId = null;
+    steps = [];
+    setState("思考中");
+    renderMessages();
+    scrollBottom(true);
+
+    try {
+      var res = await api("/conversations/" + S.currentId + "/messages", {
+        method: "POST",
+        body: { text: text },
+      });
+      // **把本地气泡换成服务器的消息**：服务端已经落库了这一条，占位气泡留着
+      // 就会和 GET / 轮询回来的同一句话叠成两条（用户看到自己的问题出现了两次）。
+      adoptLocal(localId, res.user_message_id);
+      awaitingRun = false;
+      activeRunId = res.run_id;
+      currentAssistantId = res.assistant_message_id;
+      connectStream(S.currentId, true);
+      startPolling(S.currentId);
+      window.App.loadConvs();
+    } catch (e) {
+      S.messages = S.messages.filter(function (m) { return m.id !== localId; });
+      S.running = false;
+      awaitingRun = false;
+      setState("已就绪", true);
+      removeRunningCard();
+      renderMessages();
+      window.App.toast(e.status === 409 ? "这一条还在回复中，等一下呀" : e.message || "发送失败");
+    }
+  }
+
+  /** 本地占位 → 服务端消息（同 id 就只清标记，避免本地列表里出现两条）。 */
+  function adoptLocal(localId, realId) {
+    S.messages.forEach(function (m) {
+      if (m.id === localId) {
+        m.id = realId || localId;
+        m.local = false;
+      } else if (realId && m.id === realId) {
+        m.local = false;
+      }
+    });
+    // 服务端可能已经通过轮询把同一条塞进来了：按 id 去重，保留后者
+    var seen = {};
+    S.messages = S.messages.filter(function (m) {
+      if (seen[m.id]) return false;
+      seen[m.id] = true;
+      return true;
+    });
+  }
+
+  async function stop() {
+    if (!S.currentId || !S.running) return;
+    try {
+      await api("/conversations/" + S.currentId + "/stop", { method: "POST", body: {} });
+      window.App.toast("正在停下");
+    } catch (e) {
+      window.App.toast("没能停下");
+    }
+  }
+
+  // ------------------------------------------------------------ 交互绑定
+
+  function bindMessageEvents(root) {
+    $$("[data-more]", root).forEach(function (el) {
+      el.addEventListener("click", function () {
+        var box = document.getElementById("detail-" + el.dataset.more);
+        if (box) box.classList.toggle("on");
+      });
+    });
+    $$("[data-sources]", root).forEach(function (el) {
+      el.addEventListener("click", function () {
+        window.Tabs.showSources(el.dataset.sources);
+      });
+    });
+  }
+
+  function scrollBottom(force) {
+    var box = $("#messages");
+    if (!box) return;
+    if (force) stickBottom = true;
+    if (stickBottom) box.scrollTop = box.scrollHeight + 400;
+  }
+
+  // ------------------------------------------------------------ 初始化
+
+  function init() {
+    var input = $("#chat-input");
+    var sendBtn = $("#chat-send");
+
+    input.addEventListener("input", function () { window.App.autoGrow(input); });
+    input.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        var t = input.value;
+        input.value = "";
+        window.App.autoGrow(input);
+        send(t);
+      }
+    });
+    sendBtn.addEventListener("click", function () {
+      var t = input.value;
+      input.value = "";
+      window.App.autoGrow(input);
+      send(t);
+    });
+    $("#chat-stop").addEventListener("click", stop);
+
+    $("#messages").addEventListener("scroll", function () {
+      var box = $("#messages");
+      stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+    });
+  }
+
+  // 破图兜底：图被清理或路径变了时，别留一个裂图标。资源错误不冒泡，
+  // 只能用捕获阶段；统一挂一次，图带和选项卡里的图都覆盖到。
+  document.addEventListener(
+    "error",
+    function (ev) {
+      var img = ev.target;
+      if (!img || img.tagName !== "IMG") return;
+      var fig = img.closest ? img.closest("figure") : null;
+      if (fig) fig.classList.add("img-fail");
+    },
+    true
+  );
+
+  window.Chat = {
+    open: open,
+    opened: opened,
+    send: send,
+    stop: stop,
+    renderMessages: renderMessages,
+    scrollBottom: scrollBottom,
+  };
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

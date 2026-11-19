@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" width="44" height="44" role="img" aria-label="旅小游">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f7aec"/>
+      <stop offset="1" stop-color="#4fb3ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="44" height="44" rx="12" fill="url(#g)"/>
+  <path d="M33 12.5 L11.5 21.2 a1 1 0 0 0 .05 1.85 L20 25.3 L22.6 33 a1 1 0 0 0 1.85.06 Z"
+        fill="#fff" fill-opacity="0.96"/>
+  <path d="M20 25.3 L32.6 13.2" stroke="url(#g)" stroke-opacity="0.45" stroke-width="1.2" stroke-linecap="round"/>
+</svg>

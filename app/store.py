@@ -1,0 +1,703 @@
+"""仓储层：所有 SQL 只出现在这里。
+
+**这是安全边界的唯一入口**（契约 6.4）。对外只暴露
+``list_for_user(user_id, ...)`` / ``get_for_user(user_id, id)`` 这类方法，
+**不提供** ``get(id)`` 的裸接口 —— 只要 API 层拿不到裸接口，就不可能漏写
+``WHERE user_id``。M7 接上真实登录后，这一层一行都不用改。
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import string
+import time
+from typing import Any, Iterable
+
+from app import db
+from app.text import normalize_markdown
+
+__all__ = [
+    "new_id",
+    "create_conversation",
+    "list_conversations",
+    "get_conversation",
+    "rename_conversation",
+    "delete_conversation",
+    "touch_conversation",
+    "append_message",
+    "update_message",
+    "list_messages",
+    "get_message",
+    "next_seq",
+    "append_event",
+    "list_events_after",
+    "add_artifact",
+    "list_artifacts",
+    "get_artifact",
+    "add_shown_photos",
+    "list_shown_photos",
+    "add_citations",
+    "list_citations",
+    "get_profile",
+    "update_profile",
+    "list_memories",
+    "add_memory",
+    "delete_memory",
+    "search_messages",
+    "title_from_text",
+]
+
+_ALPHABET = string.ascii_lowercase + string.digits
+
+
+def new_id(prefix: str) -> str:
+    """``c_3f9a2b7c1d4e`` 这种。12 位 base36 够用到天荒地老。"""
+    return f"{prefix}_{''.join(secrets.choice(_ALPHABET) for _ in range(12))}"
+
+
+def _now() -> float:
+    return time.time()
+
+
+# --------------------------------------------------------------------------- #
+# 对话
+# --------------------------------------------------------------------------- #
+
+
+def create_conversation(
+    user_id: str, *, title: str = "新对话", city: str | None = None
+) -> dict[str, Any]:
+    cid = new_id("c")
+    now = _now()
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO conversations (id, user_id, title, city, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?)",
+            (cid, user_id, title, city, now, now),
+        )
+    return {
+        "id": cid,
+        "title": title,
+        "city": city,
+        "archived": 0,
+        "created_at": now,
+        "updated_at": now,
+        "message_count": 0,
+    }
+
+
+def list_conversations(
+    user_id: str, *, limit: int = 20, cursor: float | None = None
+) -> list[dict[str, Any]]:
+    """按最近更新倒序。游标是上一页最后一条的 ``updated_at``。
+
+    用游标不用 offset：一边聊一边有新消息插到最前面，offset 会重复/漏项。
+    """
+    sql = (
+        "SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id)"
+        " AS message_count FROM conversations c"
+        " WHERE c.user_id = ? AND c.archived = 0"
+    )
+    args: list[Any] = [user_id]
+    if cursor is not None:
+        sql += " AND c.updated_at < ?"
+        args.append(cursor)
+    sql += " ORDER BY c.updated_at DESC LIMIT ?"
+    args.append(int(limit))
+    rows = db.get_conn().execute(sql, args).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_conversation(user_id: str, conversation_id: str) -> dict[str, Any] | None:
+    """**带 user_id 条件**。他人的会话在这里就查不到，API 层只需处理 None。"""
+    row = db.get_conn().execute(
+        "SELECT * FROM conversations WHERE id = ? AND user_id = ?",
+        (conversation_id, user_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def rename_conversation(user_id: str, conversation_id: str, title: str) -> bool:
+    with db.tx() as conn:
+        cur = conn.execute(
+            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (title.strip()[:60] or "新对话", _now(), conversation_id, user_id),
+        )
+    return cur.rowcount > 0
+
+
+def delete_conversation(user_id: str, conversation_id: str, *, hard: bool = False) -> bool:
+    with db.tx() as conn:
+        if hard:
+            cur = conn.execute(
+                "DELETE FROM conversations WHERE id = ? AND user_id = ?",
+                (conversation_id, user_id),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE conversations SET archived = 1, updated_at = ?"
+                " WHERE id = ? AND user_id = ?",
+                (_now(), conversation_id, user_id),
+            )
+    return cur.rowcount > 0
+
+
+def touch_conversation(conversation_id: str, *, title: str | None = None) -> None:
+    with db.tx() as conn:
+        if title:
+            conn.execute(
+                "UPDATE conversations SET updated_at = ?, title = ? WHERE id = ?",
+                (_now(), title[:60], conversation_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                (_now(), conversation_id),
+            )
+
+
+def title_from_text(text: str) -> str:
+    """第一句用户输入当标题。太长就截断 —— 侧栏一行放不下。"""
+    clean = " ".join((text or "").split())
+    return (clean[:18] + "…") if len(clean) > 18 else (clean or "新对话")
+
+
+# --------------------------------------------------------------------------- #
+# 消息
+# --------------------------------------------------------------------------- #
+
+
+def next_seq(conversation_id: str) -> int:
+    row = db.get_conn().execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM messages WHERE conversation_id = ?",
+        (conversation_id,),
+    ).fetchone()
+    return int(row["n"])
+
+
+def append_message(
+    conversation_id: str,
+    role: str,
+    content: str,
+    *,
+    status: str = "done",
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    mid = new_id("m")
+    seq = next_seq(conversation_id)
+    now = _now()
+    # 落库前把字面 ``<br>`` 规整成换行：content 会被导出、转发、被搜索结果读到，
+    # 不能指望每个消费方都先跑一遍前端渲染（见 app/text.py 的说明）。
+    if role == "assistant":
+        content = normalize_markdown(content)
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO messages"
+            " (id, conversation_id, seq, role, content, status, meta_json, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (mid, conversation_id, seq, role, content, status,
+             json.dumps(meta or {}, ensure_ascii=False), now),
+        )
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?", (now, conversation_id)
+        )
+    return {
+        "id": mid,
+        "conversation_id": conversation_id,
+        "seq": seq,
+        "role": role,
+        "content": content,
+        "status": status,
+        "meta": meta or {},
+        "created_at": now,
+    }
+
+
+def get_message(user_id: str, message_id: str) -> dict[str, Any] | None:
+    row = db.get_conn().execute(
+        "SELECT m.* FROM messages m JOIN conversations c ON c.id = m.conversation_id"
+        " WHERE m.id = ? AND c.user_id = ?",
+        (message_id, user_id),
+    ).fetchone()
+    return _row_to_message(row) if row else None
+
+
+def update_message(
+    message_id: str,
+    *,
+    content: str | None = None,
+    status: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    sets: list[str] = []
+    args: list[Any] = []
+    if content is not None:
+        sets.append("content = ?")
+        # 与 append_message 同一条口径：回答正文入库前先规整字面 ``<br>``。
+        # 这个方法只被 run 收尾（写 assistant 回答）调用，不改用户消息。
+        args.append(normalize_markdown(content))
+    if status is not None:
+        sets.append("status = ?")
+        args.append(status)
+    if meta is not None:
+        sets.append("meta_json = ?")
+        args.append(json.dumps(meta, ensure_ascii=False))
+    if not sets:
+        return
+    args.append(message_id)
+    with db.tx() as conn:
+        conn.execute(f"UPDATE messages SET {', '.join(sets)} WHERE id = ?", args)
+
+
+def list_messages(
+    user_id: str, conversation_id: str, *, before_seq: int | None = None, limit: int = 30
+) -> list[dict[str, Any]]:
+    """**倒序取最近 N 条**，前端翻转成正序。
+
+    为什么要倒序：长对话打开时要先看到最后一屏，正序取第一页会让人等很久才看到最新内容。
+    """
+    sql = (
+        "SELECT m.* FROM messages m JOIN conversations c ON c.id = m.conversation_id"
+        " WHERE m.conversation_id = ? AND c.user_id = ?"
+    )
+    args: list[Any] = [conversation_id, user_id]
+    if before_seq is not None:
+        sql += " AND m.seq < ?"
+        args.append(int(before_seq))
+    sql += " ORDER BY m.seq DESC LIMIT ?"
+    args.append(int(limit))
+    rows = db.get_conn().execute(sql, args).fetchall()
+    return [_row_to_message(row) for row in rows]
+
+
+def _row_to_message(row: Any) -> dict[str, Any]:
+    try:
+        meta = json.loads(row["meta_json"] or "{}")
+    except (json.JSONDecodeError, ValueError):
+        meta = {}
+    return {
+        "id": row["id"],
+        "conversation_id": row["conversation_id"],
+        "seq": row["seq"],
+        "role": row["role"],
+        "content": row["content"],
+        "status": row["status"],
+        "meta": meta,
+        "created_at": row["created_at"],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 事件
+# --------------------------------------------------------------------------- #
+
+
+def append_event(
+    conversation_id: str, run_id: str, type_: str, step: int, payload: dict, ts: float
+) -> int:
+    """写一条事件，返回自增 id（同时作为 SSE 的 ``id:``）。"""
+    with db.tx() as conn:
+        cur = conn.execute(
+            "INSERT INTO events"
+            " (conversation_id, run_id, type, step, payload_json, ts)"
+            " VALUES (?,?,?,?,?,?)",
+            (conversation_id, run_id, type_, int(step),
+             json.dumps(payload, ensure_ascii=False), ts),
+        )
+        return int(cur.lastrowid or 0)
+
+
+def list_events_after(
+    user_id: str, conversation_id: str, *, after_id: int = 0, limit: int = 500
+) -> list[dict[str, Any]]:
+    rows = db.get_conn().execute(
+        "SELECT e.* FROM events e JOIN conversations c ON c.id = e.conversation_id"
+        " WHERE e.conversation_id = ? AND c.user_id = ? AND e.id > ?"
+        " ORDER BY e.id ASC LIMIT ?",
+        (conversation_id, user_id, int(after_id), int(limit)),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (json.JSONDecodeError, ValueError):
+            payload = {}
+        out.append(
+            {
+                "id": row["id"],
+                "run_id": row["run_id"],
+                "type": row["type"],
+                "step": row["step"],
+                "ts": row["ts"],
+                "payload": payload,
+            }
+        )
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# 产物 / 出处
+# --------------------------------------------------------------------------- #
+
+
+def add_artifact(
+    conversation_id: str,
+    message_id: str | None,
+    kind: str,
+    payload: Any,
+    *,
+    title: str = "",
+) -> dict[str, Any]:
+    aid = new_id("a")
+    now = _now()
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO artifacts"
+            " (id, conversation_id, message_id, kind, title, payload_json, created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (aid, conversation_id, message_id, kind, title,
+             json.dumps(payload, ensure_ascii=False), now),
+        )
+    return {"id": aid, "kind": kind, "title": title, "created_at": now}
+
+
+def list_artifacts(
+    user_id: str, conversation_id: str, *, kind: str | None = None, limit: int = 50
+) -> list[dict[str, Any]]:
+    sql = (
+        # message_id 给前端"把产物挂回对应气泡"用（配图兜底），不暴露 payload：
+        # 列表可能几十条，正文按需再单条取。
+        "SELECT a.id, a.kind, a.title, a.message_id, a.created_at FROM artifacts a"
+        " JOIN conversations c ON c.id = a.conversation_id"
+        " WHERE a.conversation_id = ? AND c.user_id = ?"
+    )
+    args: list[Any] = [conversation_id, user_id]
+    if kind:
+        sql += " AND a.kind = ?"
+        args.append(kind)
+    sql += " ORDER BY a.created_at DESC LIMIT ?"
+    args.append(int(limit))
+    return [dict(row) for row in db.get_conn().execute(sql, args).fetchall()]
+
+
+def get_artifact(user_id: str, artifact_id: str) -> dict[str, Any] | None:
+    row = db.get_conn().execute(
+        "SELECT a.* FROM artifacts a JOIN conversations c ON c.id = a.conversation_id"
+        " WHERE a.id = ? AND c.user_id = ?",
+        (artifact_id, user_id),
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except (json.JSONDecodeError, ValueError):
+        payload = {}
+    return {
+        "id": row["id"],
+        "conversation_id": row["conversation_id"],
+        "message_id": row["message_id"],
+        "kind": row["kind"],
+        "title": row["title"],
+        "payload": payload,
+        "created_at": row["created_at"],
+    }
+
+
+#: 「看过这张图」保留多久。超过就自然解封 —— 一周前看过的图不该永久封杀，
+#: 但同一张市民中心在两个会话里各出现一次，用户观感上和"重复"没区别。
+SHOWN_TTL_DAYS = 7
+
+#: 一次种入最多取多少条。一次行程 5 张、一天十几轮，800 条够一个月；
+#: 再多也没意义 —— 判重是"最近看过"，不是"这辈子看过"。
+SHOWN_SEED_LIMIT = 800
+
+
+def add_shown_photos(
+    user_id: str,
+    conversation_id: str,
+    message_id: str | None,
+    photos: Iterable[dict[str, Any]],
+) -> int:
+    """记下这一轮**真的贴进正文**的图。
+
+    调用点在 ``app/runs.py`` 的 run 收尾：正文是从最终 answer 里解析出来的，
+    所以"工具给了但模型漏抄"的图不会被记上 —— 那种情况下用户没看到，下一轮
+    必须还能给。
+
+    同一次调用内按 ``file``/``sha1`` 去重（同一张图可能在两个 point 下都出现），
+    顺手清掉过期的行，避免表无限增长。
+    """
+    rows: list[tuple[Any, ...]] = []
+    seen: set[str] = set()
+    now = _now()
+    for photo in photos:
+        if not isinstance(photo, dict):
+            continue
+        file = str(photo.get("file") or "").strip()
+        sha1 = str(photo.get("sha1") or "").strip()
+        if not file and not sha1:
+            continue
+        token = file or sha1
+        if token in seen:
+            continue
+        seen.add(token)
+        rows.append(
+            (
+                new_id("p"),
+                user_id,
+                conversation_id or "",
+                message_id,
+                file,
+                str(photo.get("origin") or "")[:500],
+                sha1,
+                str(photo.get("ahash") or ""),
+                str(photo.get("dhash") or ""),
+                str(photo.get("caption") or "")[:120],
+                str(photo.get("page") or "")[:500],
+                str(photo.get("page_title") or "")[:120],
+                int(photo.get("page_index") or 0),
+                now,
+            )
+        )
+    if not rows:
+        return 0
+    cutoff = now - SHOWN_TTL_DAYS * 86400
+    with db.tx() as conn:
+        conn.execute(
+            "DELETE FROM shown_photos WHERE user_id = ? AND shown_at < ?",
+            (user_id, cutoff),
+        )
+        conn.executemany(
+            "INSERT INTO shown_photos"
+            " (id, user_id, conversation_id, message_id, file, origin, sha1,"
+            "  ahash, dhash, caption, page, page_title, page_index, shown_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+    return len(rows)
+
+
+def list_shown_photos(
+    user_id: str, *, days: int = SHOWN_TTL_DAYS, limit: int = SHOWN_SEED_LIMIT
+) -> list[dict[str, Any]]:
+    """最近 ``days`` 天这个用户看过的图（**跨会话**）。给 harness 种入去重集合。
+
+    只返回判重与溯源需要的列：正文、payload 都不在这儿，别让一次种子查询把
+    几十 MB 的东西读进内存。
+    """
+    cutoff = _now() - max(1, int(days)) * 86400
+    rows = db.get_conn().execute(
+        "SELECT file, origin, sha1, ahash, dhash, caption, page, page_title,"
+        "       page_index, conversation_id, message_id, shown_at"
+        " FROM shown_photos WHERE user_id = ? AND shown_at >= ?"
+        " ORDER BY shown_at DESC LIMIT ?",
+        (user_id, cutoff, max(1, int(limit))),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_citations(message_id: str, items: Iterable[dict[str, Any]]) -> int:
+    rows = [
+        (message_id, it.get("tool") or "", it.get("title") or "", it.get("url") or "",
+         it.get("kind") or "", _now())
+        for it in items
+        if it.get("url")
+    ]
+    if not rows:
+        return 0
+    with db.tx() as conn:
+        conn.executemany(
+            "INSERT INTO citations (message_id, tool, title, url, kind, fetched_at)"
+            " VALUES (?,?,?,?,?,?)",
+            rows,
+        )
+    return len(rows)
+
+
+def list_citations(message_id: str) -> list[dict[str, Any]]:
+    rows = db.get_conn().execute(
+        "SELECT tool, title, url, kind FROM citations WHERE message_id = ? ORDER BY id",
+        (message_id,),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+# --------------------------------------------------------------------------- #
+# 画像 / 记忆
+# --------------------------------------------------------------------------- #
+
+
+_PROFILE_FIELDS = (
+    "home_city",
+    "home_place",
+    "wake_habit",
+    "transport_pref",
+    "budget_level",
+    "companions",
+    "diet",
+)
+
+
+def get_profile(user_id: str) -> dict[str, Any]:
+    row = db.get_conn().execute(
+        "SELECT * FROM profiles WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    if not row:
+        return {field: None for field in _PROFILE_FIELDS}
+    out: dict[str, Any] = {}
+    for field in _PROFILE_FIELDS:
+        value = row[field]
+        if field == "companions" and value:
+            try:
+                out[field] = json.loads(value)
+                continue
+            except (json.JSONDecodeError, ValueError):
+                pass
+        out[field] = value
+    return out
+
+
+def update_profile(user_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    fields = [f for f in _PROFILE_FIELDS if f in patch]
+    if fields:
+        sets = ", ".join(f"{f} = ?" for f in fields)
+        args: list[Any] = []
+        for f in fields:
+            value = patch[f]
+            if f == "companions" and not isinstance(value, str):
+                value = json.dumps(value, ensure_ascii=False)
+            args.append(value)
+        args.extend([_now(), user_id])
+        with db.tx() as conn:
+            # **先补齐行**：注册出来的新用户还没有 profiles 记录，只 UPDATE 的话
+            # 第一次保存永远静默失败（页面显示"已保存"，重进就没了）。
+            conn.execute(
+                "INSERT OR IGNORE INTO profiles (user_id, updated_at) VALUES (?, ?)",
+                (user_id, _now()),
+            )
+            conn.execute(
+                f"UPDATE profiles SET {sets}, updated_at = ? WHERE user_id = ?", args
+            )
+    return get_profile(user_id)
+
+
+def list_memories(user_id: str, *, limit: int = 200) -> list[dict[str, Any]]:
+    rows = db.get_conn().execute(
+        "SELECT * FROM memories WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+        (user_id, int(limit)),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_memory(
+    user_id: str, key: str, value: str, *, source: str = "user", confidence: float = 1.0
+) -> dict[str, Any]:
+    mid = new_id("mem")
+    now = _now()
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO memories (id, user_id, key, value, source, confidence, created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (mid, user_id, key.strip()[:40], value.strip()[:200], source,
+             float(confidence), now),
+        )
+    return {
+        "id": mid,
+        "key": key,
+        "value": value,
+        "source": source,
+        "confidence": confidence,
+        "created_at": now,
+    }
+
+
+def delete_memory(user_id: str, memory_id: str) -> bool:
+    with db.tx() as conn:
+        cur = conn.execute(
+            "DELETE FROM memories WHERE id = ? AND user_id = ?", (memory_id, user_id)
+        )
+    return cur.rowcount > 0
+
+
+def clear_memories(user_id: str) -> int:
+    """一键清空（契约 9「可删」）。返回删掉几条，方便前端给个反馈。"""
+    with db.tx() as conn:
+        cur = conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
+    return cur.rowcount
+
+
+# --------------------------------------------------------------------------- #
+# 搜索
+# --------------------------------------------------------------------------- #
+
+
+def search_messages(
+    user_id: str, query: str, *, limit: int = 20
+) -> list[dict[str, Any]]:
+    """全文检索。中文靠 trigram 子串匹配。
+
+    **少于 3 个字符时 trigram 索引没有命中**（它按 3 字符切），此时退回 LIKE ——
+    用户搜「西湖」只有两个字，不能因此搜不到。
+    """
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    if len(q) < 3:
+        rows = db.get_conn().execute(
+            "SELECT m.id, m.conversation_id, m.seq, m.content, m.role, m.created_at,"
+            " c.title AS conversation_title"
+            " FROM messages m JOIN conversations c ON c.id = m.conversation_id"
+            " WHERE c.user_id = ? AND c.archived = 0 AND m.content LIKE ?"
+            " ORDER BY m.created_at DESC LIMIT ?",
+            (user_id, f"%{q}%", int(limit)),
+        ).fetchall()
+        return [
+            {
+                "message_id": row["id"],
+                "conversation_id": row["conversation_id"],
+                "conversation_title": row["conversation_title"],
+                "seq": row["seq"],
+                "role": row["role"],
+                "snippet": _snippet(row["content"], q),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    # FTS5 的查询串有语法（引号、NEAR、*）。用户输入一律当**短语**处理，
+    # 内部双引号翻倍转义 —— 否则搜「"深圳"」会直接报 SQL 错误。
+    phrase = '"' + q.replace('"', '""') + '"'
+    rows = db.get_conn().execute(
+        "SELECT m.id, m.conversation_id, m.seq, m.content, m.role, m.created_at,"
+        " c.title AS conversation_title,"
+        " snippet(messages_fts, 0, '[[', ']]', '…', 16) AS snip"
+        " FROM messages_fts f"
+        " JOIN messages m ON m.rowid = f.rowid"
+        " JOIN conversations c ON c.id = m.conversation_id"
+        " WHERE messages_fts MATCH ? AND c.user_id = ? AND c.archived = 0"
+        " ORDER BY m.created_at DESC LIMIT ?",
+        (phrase, user_id, int(limit)),
+    ).fetchall()
+    return [
+        {
+            "message_id": row["id"],
+            "conversation_id": row["conversation_id"],
+            "conversation_title": row["conversation_title"],
+            "seq": row["seq"],
+            "role": row["role"],
+            "snippet": row["snip"] or _snippet(row["content"], q),
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+def _snippet(text: str, query: str, *, width: int = 40) -> str:
+    idx = (text or "").lower().find(query.lower())
+    if idx < 0:
+        return (text or "")[:width * 2]
+    start = max(0, idx - width)
+    end = min(len(text), idx + len(query) + width)
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")

@@ -1,0 +1,628 @@
+"""HTTP API（FastAPI）。
+
+分工：``api.py`` 只管"取参数、判权限、拼响应"，业务都在 ``store`` / ``runs``。
+
+三条约定（对应契约第 4 节）：
+1. 除认证类接口外全部要登录；开发期由 ``DEV_AUTO_LOGIN`` 直接视为 demo 用户（D-5）；
+2. 他人的资源一律 404，不返回 403（403 会泄露"这个 id 存在"）；
+3. 错误统一 ``{"error": 机器码, "message": 中文}``。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import mimetypes
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from app import auth
+from app import home as app_home
+from app import mapview
+from app import store
+from app.config import AppConfig, ROOT
+from app.runs import Busy, manager
+
+__all__ = ["create_app"]
+
+
+# --------------------------------------------------------------------------- #
+# 入参模型
+# --------------------------------------------------------------------------- #
+
+
+class CreateConversation(BaseModel):
+    title: str = ""
+    city: str | None = None
+
+
+class RegisterBody(BaseModel):
+    email: str = Field(min_length=3, max_length=120)
+    password: str = Field(min_length=1, max_length=200)
+    nickname: str = Field("", max_length=40)
+
+
+class LoginBody(BaseModel):
+    email: str = Field(min_length=3, max_length=120)
+    password: str = Field(min_length=1, max_length=200)
+
+
+class AskBody(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class RenameBody(BaseModel):
+    title: str = Field(min_length=1, max_length=60)
+
+
+class ProfilePatch(BaseModel):
+    home_city: str | None = None
+    home_place: str | None = None
+    wake_habit: str | None = None
+    transport_pref: str | None = None
+    budget_level: str | None = None
+    companions: dict | None = None
+    diet: str | None = None
+
+
+class MemoryBody(BaseModel):
+    key: str = Field(min_length=1, max_length=40)
+    value: str = Field(min_length=1, max_length=200)
+
+
+class PlanBody(BaseModel):
+    """表单直出规划（契约 4.5）：参数拼成一句话交给同一个 Agent，不另写算法。"""
+
+    city: str = Field(min_length=1, max_length=40)
+    days: int = Field(2, ge=1, le=15)
+    people: int = Field(2, ge=1, le=30)
+    budget_level: str | None = None
+    transport: str | None = None
+    must_go: list[str] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# 应用
+# --------------------------------------------------------------------------- #
+
+
+def create_app(config: AppConfig | None = None) -> FastAPI:
+    cfg = config or AppConfig.from_env(ROOT / ".env")
+    manager.configure(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # 工作线程要把事件推回事件循环，必须先把 loop 记下来
+        manager.set_loop(asyncio.get_running_loop())
+        yield
+
+    app = FastAPI(
+        title="旅小游",
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+        lifespan=lifespan,
+    )
+    app.state.config = cfg
+
+    # ---- 依赖 ----
+
+    def current_user(request: Request) -> dict[str, Any]:
+        """先看 Cookie，再退回开发期的 demo 用户（契约 D-5）。
+
+        **有 Cookie 但已失效就 401**，不静默退回 demo —— 否则"退出登录"在开发
+        模式下看起来完全没效果（用户以为自己退出了，一问还是 demo 的历史）。
+        """
+        token = request.cookies.get(auth.COOKIE_NAME, "")
+        if token:
+            user = auth.resolve(token)
+            if user:
+                return user
+            raise HTTPException(status_code=401, detail="unauthorized")
+        if cfg.dev_auto_login:
+            return {
+                "id": cfg.demo_user_id,
+                "nickname": cfg.demo_user_nick,
+                "email": cfg.demo_user_email,
+            }
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    def user_id(user: dict = Depends(current_user)) -> str:
+        return str(user["id"])
+
+    # ---- 认证 ----
+
+    def _set_cookie(response: Response, token: str) -> None:
+        """HttpOnly + SameSite=Lax：SSE（EventSource）能自动带上，JS 读不到。
+
+        ``secure`` 在本地 http 下必须关掉，否则浏览器直接不存这条 Cookie。
+        """
+        response.set_cookie(
+            auth.COOKIE_NAME,
+            token,
+            max_age=auth.SESSION_TTL,
+            httponly=True,
+            samesite="lax",
+            secure=cfg.cookie_secure,  # 本机 http 必须 False，否则浏览器不存
+            path="/",
+        )
+
+    @app.exception_handler(auth.AuthError)
+    async def _auth_error_handler(_request: Request, exc: auth.AuthError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status,
+            content={"error": exc.code, "message": exc.message},
+        )
+
+    @app.post("/api/auth/register")
+    async def register(body: RegisterBody, request: Request, response: Response) -> dict[str, Any]:
+        user, token = auth.register(
+            body.email, body.password, body.nickname or ""
+        )
+        _set_cookie(response, token)
+        return {"ok": True, "user": user}
+
+    @app.post("/api/auth/login")
+    async def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
+        user, token = auth.login(body.email, body.password)
+        _set_cookie(response, token)
+        return {"ok": True, "user": user}
+
+    @app.post("/api/auth/logout")
+    async def logout(request: Request, response: Response) -> dict[str, Any]:
+        token = request.cookies.get(auth.COOKIE_NAME, "")
+        removed = auth.logout(token)
+        response.delete_cookie(auth.COOKIE_NAME, path="/")
+        return {"ok": True, "removed": removed}
+
+    @app.get("/api/auth/me")
+    async def me(user: dict = Depends(current_user)) -> dict[str, Any]:
+        return {"user": user}
+
+    # ---- 通用 ----
+
+    @app.exception_handler(Busy)
+    async def _busy_handler(_request: Request, exc: Busy) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={"error": "busy", "message": "这一条还在回复中，稍等一下呀"},
+        )
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        return {"ok": True, "ready": manager.ready, "dev_auto_login": cfg.dev_auto_login}
+
+    @app.get("/api/state")
+    async def state(user: dict = Depends(current_user)) -> dict[str, Any]:
+        """前端启动时要知道的元信息：模型名、工具表、地图 AK。"""
+        from agent_harness.config import Config as AgentConfig
+        from agent_harness.tools import build_default_registry
+        from agent_harness.tools import fetch_js
+
+        agent_config = AgentConfig.from_env(str(ROOT / ".env"))
+        registry = build_default_registry()
+        # 地图定位全失败时要落回"所在城市"，前端得知道用户在哪个城市
+        try:
+            home_city = str((store.get_profile(str(user["id"])) or {}).get("home_city") or "")
+        except Exception:  # noqa: BLE001
+            home_city = ""
+        return {
+            "user": user,
+            "model": agent_config.model,
+            "home_city": home_city,
+            # 前端据此隐藏"退出登录"：开发模式下没有 Cookie，退出等于没退
+            "dev_auto_login": cfg.dev_auto_login,
+            # 地图底图用的**浏览器端** AK（Referer 白名单保护）。
+            # 服务端 AK 永远不从任何接口出去 —— see app/mapview.py。
+            "map_key": mapview.browser_key(),
+            "browser_search": _safe_bool(fetch_js.chromium_available),
+            "tools": [
+                {"name": spec.name, "description": (spec.description or "")[:160]}
+                for spec in registry.specs()
+            ],
+        }
+
+    # ---- 首页 ----
+
+    @app.get("/api/home")
+    async def home(
+        city: str | None = Query(None, max_length=40),
+        user: dict = Depends(current_user),
+    ) -> dict[str, Any]:
+        """首页数据（契约 4.5）。按 ``city`` → 画像 ``home_city`` → 默认城市取。
+
+        缓存键用 ``(city, nickname)``：推荐内容只跟城市有关，把 ``user_id``
+        拼进去会让每个用户都 miss 一次，命中率永远上不去。
+        """
+        try:
+            profile = store.get_profile(str(user["id"]))
+        except Exception:  # noqa: BLE001
+            profile = {}
+        resolved = (city or profile.get("home_city") or "").strip()
+        nickname = str(user.get("nickname") or "")
+
+        def build() -> dict[str, Any]:
+            return app_home.build_payload(
+                city=resolved or None,
+                home_city=profile.get("home_city"),
+                nickname=nickname,
+            )
+
+        payload = app_home.cached_payload(f"home:{resolved}:{nickname}", build)
+        return {**payload, "cache": app_home.stats()}
+
+    # ---- 品牌资源 ----
+
+    @app.get("/api/brand")
+    async def brand() -> dict[str, Any]:
+        """左上角 logo 的实际地址。
+
+        两个刻意的选择：
+
+        * **不鉴权**。登录页也要显示 logo，那时候还没有 Cookie，加 ``user_id``
+          依赖会让未登录用户看到破图。
+        * **不把文件名写死在前端**。你在 ``webapp/brand/`` 下放 ``logo.png`` /
+          ``logo.svg`` / ``logo.webp`` / ``logo.jpg`` 任意一种都能被认出来，
+          换图只需覆盖文件、刷新页面，不用改 HTML 也不用重启服务（每次请求都
+          现扫一遍目录，只有 6 次 ``is_file``，比加缓存省事）。
+        """
+        for name in BRAND_CANDIDATES:
+            if (cfg.webapp_dir / "brand" / name).is_file():
+                return {"logo": f"/brand/{name}", "custom": name != BRAND_FALLBACK}
+        return {"logo": None, "custom": False}
+
+    # ---- 地图 ----
+
+    @app.get("/api/route_path")
+    async def route_path(
+        mode: str = Query("driving", max_length=16),
+        origin: str = Query(..., alias="from", max_length=64),
+        destination: str = Query(..., alias="to", max_length=64),
+        _uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """一段路线的折线几何（地图画线用，**不进模型上下文**）。
+
+        ``from`` / ``to`` 一律 **``纬度,经度``**，与 ``plan_route`` 的入参一致；
+        返回的 ``points`` 是 ``{"lat","lng"}`` 对象数组（GCJ-02），由前端转 BD-09 后上图。
+
+        为什么不用 ``async def`` 直接调：``_geo.route_path`` 是同步 HTTP，
+        放到事件循环里会卡住整站的 SSE。``to_thread`` 是最小改动。
+        """
+        start = mapview.parse_latlng(origin)
+        end = mapview.parse_latlng(destination)
+        if start is None or end is None:
+            raise HTTPException(status_code=400, detail="bad_coords")
+
+        return await asyncio.to_thread(
+            mapview.route_path, mode, mapview.fmt(*start), mapview.fmt(*end)
+        )
+
+    @app.get("/api/city_center")
+    async def city_center(
+        name: str = Query(..., min_length=1, max_length=40),
+        _uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """城市名 -> 城市中心坐标（定位全失败时地图落回哪座城市用）。
+
+        与折线同一条分工：走服务端 AK、结果缓存、失败只返回 ``ok=False``，
+        前端拿到失败就保持默认视野，不做任何报错弹窗。
+        """
+        return await asyncio.to_thread(mapview.city_point, name)
+
+    @app.post("/api/plan", status_code=202)
+    async def plan(body: PlanBody, uid: str = Depends(user_id)) -> dict[str, Any]:
+        """表单直出规划：把表单拼成一句自然语言，交给同一个 Agent（契约 4.5）。
+
+        不在这里排行程 —— 两套算法必然分叉，``plan_itinerary`` 才是唯一出口。
+        """
+        bits = [f"帮我排一个{body.city}{body.days}天的行程", f"{body.people}个人"]
+        if body.budget_level:
+            bits.append(f"预算档位 {body.budget_level}")
+        if body.transport:
+            bits.append(f"交通偏好 {body.transport}")
+        if body.must_go:
+            bits.append("想去的地方：" + "、".join(body.must_go[:10]))
+        text = "，".join(bits) + "。"
+
+        conv = store.create_conversation(
+            uid, title=store.title_from_text(text), city=body.city
+        )
+        result = manager.start(uid, conv["id"], text)
+        return {"ok": True, "conversation_id": conv["id"], **result}
+
+    # ---- 会话 ----
+
+    @app.get("/api/conversations")
+    async def list_conversations(
+        limit: int = Query(20, ge=1, le=100),
+        cursor: float | None = None,
+        uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        items = store.list_conversations(uid, limit=limit, cursor=cursor)
+        return {
+            "items": items,
+            "next_cursor": items[-1]["updated_at"] if len(items) == limit else None,
+        }
+
+    @app.post("/api/conversations")
+    async def create_conversation(
+        body: CreateConversation, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        return store.create_conversation(
+            uid, title=body.title.strip() or "新对话", city=body.city
+        )
+
+    @app.get("/api/conversations/search")
+    async def search_conversations(
+        q: str = Query("", max_length=60),
+        limit: int = Query(20, ge=1, le=50),
+        uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """**必须注册在 `/{conversation_id}` 之前**。
+
+        FastAPI 按注册顺序匹配，``/api/conversations/search`` 会被
+        ``/{conversation_id}`` 先吃掉（把 "search" 当成会话 id），表现为搜什么
+        都 404。这类"字面量路由压在参数路由下面"的坑在 4.2 表里是隐性的，
+        这里显式挪到最前。
+        """
+        return {"items": store.search_messages(uid, q, limit=limit), "query": q}
+
+    @app.get("/api/conversations/{conversation_id}")
+    async def get_conversation(
+        conversation_id: str,
+        before_seq: int | None = None,
+        limit: int = Query(30, ge=1, le=200),
+        uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        conv = store.get_conversation(uid, conversation_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail="not_found")
+        messages = store.list_messages(
+            uid, conversation_id, before_seq=before_seq, limit=limit
+        )
+        messages.reverse()  # 库是倒序取的，返回给前端统一正序
+        conv["messages"] = messages
+        conv["running"] = manager.busy(conversation_id)
+        return conv
+
+    @app.patch("/api/conversations/{conversation_id}")
+    async def rename_conversation(
+        conversation_id: str, body: RenameBody, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        if not store.rename_conversation(uid, conversation_id, body.title):
+            raise HTTPException(status_code=404, detail="not_found")
+        return {"ok": True}
+
+    @app.delete("/api/conversations/{conversation_id}")
+    async def delete_conversation(
+        conversation_id: str, hard: bool = False, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        if not store.delete_conversation(uid, conversation_id, hard=hard):
+            raise HTTPException(status_code=404, detail="not_found")
+        manager.drop_harness(conversation_id)
+        return {"ok": True}
+
+    # ---- 发消息 / 事件流 ----
+
+    @app.post("/api/conversations/{conversation_id}/messages", status_code=202)
+    async def ask(
+        conversation_id: str, body: AskBody, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        conv = store.get_conversation(uid, conversation_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail="not_found")
+
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="empty_text")
+
+        # 第一句用户输入当标题（侧栏要显示），已改过名的不动
+        if conv["title"] in ("新对话", "", None):
+            store.rename_conversation(uid, conversation_id, store.title_from_text(text))
+
+        result = manager.start(uid, conversation_id, text)
+        return {"ok": True, **result}
+
+    @app.post("/api/conversations/{conversation_id}/stop")
+    async def stop(conversation_id: str, uid: str = Depends(user_id)) -> dict[str, Any]:
+        if not store.get_conversation(uid, conversation_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        return {"ok": manager.stop(uid, conversation_id)}
+
+    @app.get("/api/conversations/{conversation_id}/stream")
+    async def stream(
+        conversation_id: str,
+        request: Request,
+        last_event_id: int = Query(0, ge=0),
+        replay: bool = Query(True),
+        uid: str = Depends(user_id),
+    ) -> StreamingResponse:
+        """SSE。``Last-Event-ID`` 优先于 query 参数（EventSource 自动带前者）。
+
+        ``replay=0`` 表示**不回放历史**：前端打开一个早已跑完的老会话时用这个，
+        否则每打开一次都要把几十轮的事件全传一遍（几万行 JSON，白等）。
+        只有在会话还在跑、需要补齐当前进度时才回放。
+        """
+        if not store.get_conversation(uid, conversation_id):
+            raise HTTPException(status_code=404, detail="not_found")
+
+        header_last = request.headers.get("last-event-id")
+        if header_last and header_last.isdigit():
+            last_event_id = int(header_last)
+
+        # **先订阅再回放**：反过来的话，回放与订阅之间产生的事件会永久丢失
+        # （表现为"进度条卡在某一步"）。去重靠 seen。
+        queue = manager.subscribe(conversation_id)
+
+        async def gen() -> AsyncIterator[bytes]:
+            seen = last_event_id
+            try:
+                if replay:
+                    for event in store.list_events_after(uid, conversation_id, after_id=seen):
+                        seen = max(seen, int(event["id"]))
+                        yield _sse(event)
+                while True:
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield b": ping\n\n"
+                        continue
+                    item_id = int(item.get("id") or 0)
+                    if item_id and item_id <= seen:
+                        continue
+                    if item_id:
+                        seen = item_id
+                    yield _sse(item)
+            finally:
+                manager.unsubscribe(conversation_id, queue)
+
+        return StreamingResponse(
+            gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # ---- 产物 ----
+
+    @app.get("/api/conversations/{conversation_id}/artifacts")
+    async def list_artifacts(
+        conversation_id: str,
+        kind: str | None = None,
+        uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        if not store.get_conversation(uid, conversation_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        return {"items": store.list_artifacts(uid, conversation_id, kind=kind)}
+
+    @app.get("/api/artifacts/{artifact_id}")
+    async def get_artifact(artifact_id: str, uid: str = Depends(user_id)) -> dict[str, Any]:
+        item = store.get_artifact(uid, artifact_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="not_found")
+        return item
+
+    @app.get("/api/messages/{message_id}/citations")
+    async def message_citations(
+        message_id: str, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        if not store.get_message(uid, message_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        return {"items": store.list_citations(message_id)}
+
+    # ---- 画像 / 记忆 ----
+
+    @app.get("/api/me/profile")
+    async def get_profile(uid: str = Depends(user_id)) -> dict[str, Any]:
+        return store.get_profile(uid)
+
+    @app.patch("/api/me/profile")
+    async def patch_profile(
+        body: ProfilePatch, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        patch = {k: v for k, v in body.model_dump().items() if v is not None}
+        return store.update_profile(uid, patch)
+
+    @app.get("/api/me/memories")
+    async def list_memories(uid: str = Depends(user_id)) -> dict[str, Any]:
+        return {"items": store.list_memories(uid)}
+
+    @app.post("/api/me/memories")
+    async def add_memory(body: MemoryBody, uid: str = Depends(user_id)) -> dict[str, Any]:
+        return store.add_memory(uid, body.key, body.value, source="user")
+
+    @app.delete("/api/me/memories")
+    async def clear_memories(uid: str = Depends(user_id)) -> dict[str, Any]:
+        """一键清空。**必须注册在 ``/{memory_id}`` 之前**，否则 "全部" 会被
+        当成一个 id 去删（和搜索路由同一个坑）。"""
+        return {"ok": True, "deleted": store.clear_memories(uid)}
+
+    @app.delete("/api/me/memories/{memory_id}")
+    async def delete_memory(memory_id: str, uid: str = Depends(user_id)) -> dict[str, Any]:
+        if not store.delete_memory(uid, memory_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        return {"ok": True}
+
+    # ---- 静态资源 ----
+
+    assets = ROOT / "web" / "assets"
+    if assets.exists():
+        from fastapi.staticfiles import StaticFiles
+
+        # 图片是既有能力产出的本地资产（web/assets/spots），新前端直接复用
+        app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
+
+    @app.get("/demo")
+    @app.get("/demo/{path:path}")
+    async def legacy_demo(path: str = "") -> FileResponse:
+        """老演示页原样保留（契约 Q-7）：验收脚本与演示脚本依赖它。"""
+        legacy = ROOT / "web"
+        target = (legacy / (path or "index.html")).resolve()
+        if target.is_file() and str(target).startswith(str(legacy.resolve())):
+            return FileResponse(target, media_type=_media_type(target))
+        return FileResponse(legacy / "index.html", media_type="text/html")
+
+    @app.get("/{full_path:path}")
+    async def spa(full_path: str) -> FileResponse:
+        """History API 单页：能命中静态文件就发文件，否则发 shell。"""
+        webapp = cfg.webapp_dir.resolve()
+        if full_path:
+            target = (webapp / full_path).resolve()
+            if target.is_file() and str(target).startswith(str(webapp)):
+                return FileResponse(target, media_type=_media_type(target))
+        index = webapp / "index.html"
+        if not index.exists():
+            raise HTTPException(status_code=503, detail="webapp_not_built")
+        return FileResponse(index, media_type="text/html")
+
+    return app
+
+
+# --------------------------------------------------------------------------- #
+# 小工具
+# --------------------------------------------------------------------------- #
+
+
+def _sse(item: dict[str, Any]) -> bytes:
+    """SSE 一帧。带 ``id`` 才能断线续传（浏览器重连会带 Last-Event-ID）。"""
+    body = json.dumps(item, ensure_ascii=False)
+    prefix = f"id: {item['id']}\n" if item.get("id") else ""
+    return f"{prefix}data: {body}\n\n".encode("utf-8")
+
+
+#: 找 logo 的顺序。用户放的文件必须排在**兜底图前面**，否则你放了 ``logo.png``
+#: 也永远显示兜底那张，还以为"我的图没生效"。
+BRAND_CANDIDATES: tuple[str, ...] = (
+    "logo.png",
+    "logo.svg",
+    "logo.webp",
+    "logo.jpg",
+    "logo.jpeg",
+    "logo-default.svg",
+)
+BRAND_FALLBACK = "logo-default.svg"
+
+
+def _media_type(path: Path) -> str:
+    guessed = mimetypes.guess_type(str(path))[0]
+    if guessed:
+        return guessed
+    if path.suffix == ".js":
+        return "application/javascript"
+    if path.suffix == ".css":
+        return "text/css"
+    return "application/octet-stream"
+
+
+def _safe_bool(fn: Any) -> bool:
+    try:
+        return bool(fn())
+    except Exception:  # noqa: BLE001
+        return False

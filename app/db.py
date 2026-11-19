@@ -1,0 +1,112 @@
+"""SQLite 连接与建库。
+
+**为什么每线程一个连接**：``sqlite3.Connection`` 默认不允许跨线程使用。我们的写法里
+API 跑在事件循环的主线程，Agent 的 run 跑在工作线程（它要阻塞几十秒，不能占主线程）。
+把 ``check_same_thread=False`` 打开共享一个连接，就需要自己加锁把并发写串起来 ——
+那等于把 SQLite 的 WAL 优势扔掉。每线程一个连接最省事，也最不容易出隐蔽 bug。
+
+**为什么用 WAL**：读不阻塞写。SSE 连接在不停地读 ``events``，同时 run 在写 ——
+rollback journal 模式下这两件事会互相等，表现为"对话时页面卡住"。
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from app.config import AppConfig
+
+__all__ = ["init_db", "get_conn", "tx", "reset_connections", "SCHEMA_PATH"]
+
+SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
+
+_local = threading.local()
+_db_path: Path | None = None
+_init_lock = threading.Lock()
+
+
+def _configure(conn: sqlite3.Connection) -> None:
+    conn.row_factory = sqlite3.Row
+    # 外键**每个连接**都要开（这是连接级开关，不是库级）
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+
+
+def init_db(config: AppConfig) -> Path:
+    """建库 + 播种，幂等。返回库路径。"""
+    global _db_path
+
+    path = Path(config.db_path)
+    with _init_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _db_path = path
+
+        conn = sqlite3.connect(path)
+        try:
+            _configure(conn)
+            conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
+            _seed_demo(conn, config)
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 已存在的线程连接指向旧库时要丢掉，否则测试里换库不生效
+        reset_connections()
+    return path
+
+
+def _seed_demo(conn: sqlite3.Connection, config: AppConfig) -> None:
+    """开发期固定用户（契约 D-5）。已存在就不动 —— 昵称可能被用户改过。"""
+    import time
+
+    now = time.time()
+    conn.execute(
+        "INSERT OR IGNORE INTO users (id, email, nickname, created_at) VALUES (?,?,?,?)",
+        (config.demo_user_id, config.demo_user_email, config.demo_user_nick, now),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO profiles (user_id, updated_at) VALUES (?,?)",
+        (config.demo_user_id, now),
+    )
+
+
+def get_conn() -> sqlite3.Connection:
+    conn: sqlite3.Connection | None = getattr(_local, "conn", None)
+    if conn is None:
+        if _db_path is None:
+            raise RuntimeError("数据库尚未初始化：先调用 init_db()")
+        conn = sqlite3.connect(_db_path, timeout=10)
+        _configure(conn)
+        _local.conn = conn
+    return conn
+
+
+@contextmanager
+def tx() -> Iterator[sqlite3.Connection]:
+    """写事务。异常回滚，正常提交。
+
+    读操作不要用它 —— 多开一次 BEGIN 只会增加锁竞争。
+    """
+    conn = get_conn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def reset_connections() -> None:
+    """关掉当前线程的连接（测试换库、或进程优雅退出时用）。"""
+    conn: sqlite3.Connection | None = getattr(_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+        _local.conn = None

@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f7aec">
+  <title>旅小游</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app">
+    <!-- 左侧：会话列表 -->
+    <aside id="sidebar">
+      <div class="brand">
+        <img class="brand-logo" id="brand-logo" alt="" width="26" height="26" hidden>
+        <span class="dot"></span><span class="brand-name">旅小游</span>
+        <button class="icon-btn brand-collapse" id="collapse-sidebar" title="收起对话列表" aria-label="收起对话列表">
+          <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+      <button class="btn-new" id="btn-new">＋ 新对话</button>
+      <div class="search-box">
+        <input id="search-input" type="search" placeholder="搜索聊天记录" autocomplete="off">
+      </div>
+      <div id="conv-list"></div>
+      <div class="sidebar-foot">
+        <a href="/me" data-link>我的</a>
+        <span id="model-name" style="font-size:11.5px;color:var(--muted)"></span>
+      </div>
+    </aside>
+
+    <div class="gutter" id="gutter-left" role="separator" aria-orientation="vertical" aria-label="拖拽调整对话列表宽度"></div>
+
+    <!-- 中间：页面 -->
+    <main id="main">
+      <!-- 首页 -->
+      <section class="view" id="view-home">
+        <div class="home-inner">
+          <h1 class="home-hello" id="home-hello">你好呀</h1>
+          <p class="home-sub" id="home-sub">想去哪儿？说一句就行。</p>
+
+          <div class="hero-composer">
+            <textarea id="hero-input" rows="1" placeholder="例如：深圳周末两天，带爸妈，预算 2000"></textarea>
+            <button class="btn-send" id="hero-send">出发</button>
+          </div>
+
+          <div class="chips">
+            <span class="chip" data-q="深圳一日游怎么安排？">深圳一日游</span>
+            <span class="chip" data-q="故宫的更多图片">故宫看看</span>
+            <span class="chip" data-q="带爸妈去杭州三天，走慢一点">杭州三日慢游</span>
+            <span class="chip" data-q="两个人去成都三天，预算 3000 够吗？">成都预算</span>
+            <span class="chip" data-q="上海到北京坐高铁还是飞机？">交通比较</span>
+          </div>
+
+          <div id="home-recs-wrap">
+            <div class="section-title" id="home-recs-title">推荐</div>
+            <div class="rec-grid" id="home-recs"></div>
+          </div>
+
+          <div class="section-title">从这几句开始</div>
+          <div class="tpl-grid" id="home-tpls"></div>
+
+          <div class="section-title" style="margin-top:26px">最近的对话</div>
+          <div class="recent-grid" id="home-recents"></div>
+        </div>
+      </section>
+
+      <!-- 对话工作区 -->
+      <section class="view" id="view-chat">
+        <header id="chat-header">
+          <button class="icon-btn" id="toggle-sidebar" title="收起对话列表" aria-label="收起或展开对话列表"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M1 3h12M1 7h12M1 11h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+          <div class="title" id="chat-title">对话</div>
+          <span class="pill" id="chat-state">已就绪</span>
+          <button class="icon-btn" id="toggle-panel" title="收起行程面板" aria-label="收起或展开行程面板"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1" y="2" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M9 2v10" stroke="currentColor" stroke-width="1.4"/></svg></button>
+        </header>
+
+        <div id="messages"></div>
+
+        <div id="composer">
+          <div class="composer-inner">
+            <textarea id="chat-input" rows="1" placeholder="说一句，比如「这个湖多给几个角度」"></textarea>
+            <button class="btn-stop" id="chat-stop" title="停止本轮">停止</button>
+            <button class="btn-send" id="chat-send">发送</button>
+          </div>
+          <div class="hint-line">Enter 发送 · Shift+Enter 换行</div>
+        </div>
+      </section>
+
+      <!-- 登录 / 注册 -->
+      <section class="view" id="view-auth">
+        <div class="auth-inner">
+          <h1 class="home-hello" id="auth-title" style="font-size:26px">登录</h1>
+          <p class="home-sub" id="auth-sub">用邮箱登录，你的对话和偏好会跟着账号走。</p>
+
+          <div class="card" style="text-align:left">
+            <div class="field">
+              <label>邮箱</label>
+              <input id="auth-email" type="email" autocomplete="username" placeholder="you@example.com">
+            </div>
+            <div class="field">
+              <label>密码</label>
+              <input id="auth-password" type="password" autocomplete="current-password" placeholder="至少 8 位">
+            </div>
+            <div class="field" id="auth-nick-wrap" style="display:none">
+              <label>昵称（可选）</label>
+              <input id="auth-nickname" placeholder="怎么称呼你">
+            </div>
+            <div id="auth-error" style="color:var(--danger);font-size:13px;min-height:18px"></div>
+            <div style="margin-top:10px;display:flex;gap:10px;align-items:center">
+              <button class="btn-send" id="auth-submit">登录</button>
+              <button class="btn-ghost" id="auth-switch">没有账号？去注册</button>
+            </div>
+          </div>
+          <p style="font-size:12px;color:var(--muted);margin-top:14px">
+            不收集手机号，也不写精确门牌；密码只存哈希。
+          </p>
+        </div>
+      </section>
+
+      <!-- 个人页 -->
+      <section class="view" id="view-me">
+        <div class="me-inner">
+          <h1 class="home-hello" style="font-size:24px">我的</h1>
+          <p class="home-sub">这些信息只用来让推荐更合适，不写精确门牌。</p>
+
+          <div class="card">
+            <h3>出行偏好</h3>
+            <div id="me-fields"></div>
+            <div style="margin-top:12px"><button class="btn-send" id="me-save">保存</button></div>
+          </div>
+
+          <div class="card">
+            <h3>记忆</h3>
+            <p style="font-size:12.5px;color:var(--muted);margin:0 0 10px">
+              我只会记住你明确说过的偏好；「我猜的」需要你确认。任何一条都能删。
+            </p>
+            <div id="me-memories"></div>
+            <div class="field" style="margin-top:12px">
+              <input id="mem-key" placeholder="比如 作息" style="max-width:110px">
+              <input id="mem-value" placeholder="比如 喜欢早起">
+              <button class="btn-ghost" id="mem-add">添加</button>
+              <button class="btn-ghost" id="mem-clear" title="清空全部记忆">清空</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>关于</h3>
+            <p style="font-size:13px;color:var(--ink-2);margin:0 0 12px">
+              旅小游 · Agent 行程助手。行程与预算为估算，购票请以官方页面为准；
+              本产品不代下单、不收款。
+            </p>
+            <div id="me-account" style="font-size:12.5px;color:var(--muted)"></div>
+            <div style="margin-top:10px"><button class="btn-ghost" id="btn-logout">退出登录</button></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div class="gutter" id="gutter-right" role="separator" aria-orientation="vertical" aria-label="拖拽调整行程面板宽度"></div>
+
+    <!-- 右侧：选项卡 -->
+    <aside id="panel">
+      <nav id="tabs">
+        <button data-tab="itinerary" class="on">规划</button>
+        <button data-tab="route">路线</button>
+        <button data-tab="photos">图片</button>
+        <button data-tab="budget">预算</button>
+        <button data-tab="flow">流程</button>
+        <button data-tab="sources">来源</button>
+      </nav>
+      <!-- 地图是「路线」页的背景层，**必须是 #tab-body 的兄弟**：
+           #tab-body 每次切页都 innerHTML 重建，地图放进去就会被销毁。 -->
+      <div id="panel-body">
+        <div id="tab-body"></div>
+        <div id="route-map" aria-hidden="true">
+          <div id="route-canvas"></div>
+          <div id="route-overlay"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="scrim" id="scrim"></div>
+  <div class="toast" id="toast"></div>
+
+  <script src="/md.js"></script>
+  <script src="/app.js"></script>
+  <script src="/gallery.js"></script>
+  <script src="/route_map.js"></script>
+  <script src="/tabs.js"></script>
+  <script src="/chat.js"></script>
+</body>
+</html>

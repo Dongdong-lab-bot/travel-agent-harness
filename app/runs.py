@@ -1,0 +1,437 @@
+"""run 管理：一次提问 = 一个 run。
+
+三件事必须同时发生，且顺序不能错：
+
+1. **事件落库**（``events`` 表）—— 页面刷新、断线重连、跨天复盘都靠它；
+2. **事件广播**（内存队列 → SSE）—— 实时进度；
+3. **结果归档**（``messages`` / ``artifacts`` / ``citations``）—— 前端选项卡的数据源。
+
+**为什么 run 跑在工作线程**：``AgentHarness.run()`` 是同步阻塞的，一次真实行程
+要 20~60 秒。放事件循环里会卡死所有人的 SSE。所以用线程跑，事件通过
+``loop.call_soon_threadsafe`` 送回事件循环 —— 这是 asyncio 里唯一安全的跨线程入口。
+
+**为什么 harness 要按会话缓存**：多轮上下文在 ``harness.messages`` 里。每次重新
+构造就得把历史从库里读回来；更糟的是，模型会"忘记"上一轮说过什么（上下文断了）。
+缓存 Map 有上限，超了丢最久未用的那个，下次用时从库恢复纯文本历史。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any
+
+from agent_harness import AgentHarness, Config as AgentConfig, EventBus, LLMClient
+from agent_harness import photo_gate
+from agent_harness.models import Message
+from agent_harness.tools import build_default_registry
+
+from app import memory, persona, store
+from app.config import AppConfig, ROOT
+from app.project import RunAccumulator, artifact_from_tool, citations_from_tool
+
+__all__ = ["RunManager", "Busy", "manager"]
+
+#: 同一个进程里保留几个会话的上下文。50 个会话 × 几十条消息，内存可忽略；
+#: 太小会让老会话频繁"失忆"，太大没必要 —— 历史还能从库里恢复。
+HARNESS_CACHE = 50
+
+#: 从库里恢复多少条历史（倒序取最近 N 条）。20 条 ≈ 10 轮，足够接上话。
+HISTORY_LIMIT = 20
+
+#: 单个 SSE 订阅者的队列上限。超了丢最旧的一条 —— 图表进度条丢一帧无所谓，
+#: 但绝不能因为某个卡住的页面把 run 线程堵死。
+QUEUE_MAX = 500
+
+#: 正文里的本地配图。只认同源 ``/assets/spots/``：外链图既没下载也没法判重。
+_IMG_RE = re.compile(r"/assets/spots/([A-Za-z0-9._%-]+)")
+
+
+class Busy(Exception):
+    """同一会话已有 run 在跑。"""
+
+
+@dataclass
+class Run:
+    run_id: str
+    conversation_id: str
+    user_id: str
+    assistant_message_id: str
+    started_at: float = field(default_factory=time.time)
+    stop_requested: bool = False
+    acc: RunAccumulator | None = None
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _remember_shown_photos(run: "Run", answer: str) -> None:
+    """把这一轮**正文里真的出现**的图记进 ``shown_photos``。
+
+    口径只有一句：用户看到的是回答正文。工具返回过、模型漏抄，就不算看过 ——
+    否则下一轮会把用户从没见过的图判成"刚给过"，那正是 2026-11-16 的事故。
+
+    溯源字段（page/title/index）从本轮 ``photos`` 产物里取：那张表本来就有，
+    不需要再抓一次页面。
+    """
+    files = list(dict.fromkeys(_IMG_RE.findall(answer or "")))
+    if not files:
+        return
+
+    meta: dict[str, dict[str, Any]] = {}
+    for art in run.artifacts:
+        if str(art.get("kind") or "") != "photos":
+            continue
+        payload = art.get("payload") or {}
+        photos = payload.get("photos") if isinstance(payload, dict) else None
+        for photo in photos or []:
+            if not isinstance(photo, dict):
+                continue
+            name = str(photo.get("url") or "").rsplit("/", 1)[-1]
+            if name and name not in meta:
+                meta[name] = photo
+
+    rows: list[dict[str, Any]] = []
+    for name in files:
+        photo = meta.get(name) or {}
+        fp = photo_gate.fingerprint_of({"url": f"/assets/spots/{name}"})
+        rows.append(
+            {
+                "file": name,
+                "origin": str(photo.get("origin") or ""),
+                "sha1": fp.get("sha1") or "",
+                "ahash": fp.get("ahash") or "",
+                "dhash": fp.get("dhash") or "",
+                "caption": str(photo.get("caption") or photo.get("name") or ""),
+                "page": str(photo.get("page") or ""),
+                "page_title": str(photo.get("page_title") or ""),
+                "page_index": int(photo.get("page_index") or 0),
+            }
+        )
+    store.add_shown_photos(
+        run.user_id, run.conversation_id, run.assistant_message_id, rows
+    )
+
+
+class RunManager:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._runs: dict[str, Run] = {}
+        self._harnesses: "OrderedDict[str, AgentHarness]" = OrderedDict()
+        self._subscribers: dict[str, list[asyncio.Queue]] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._llm: LLMClient | None = None
+        self._registry = None
+        self._agent_config: AgentConfig | None = None
+        self._app_config: AppConfig | None = None
+
+    # ------------------------------------------------------------------ #
+    # 生命周期
+    # ------------------------------------------------------------------ #
+
+    def configure(self, app_config: AppConfig) -> None:
+        self._app_config = app_config
+        self._agent_config = AgentConfig.from_env(str(ROOT / ".env"))
+        self._llm = LLMClient(self._agent_config)
+        self._registry = build_default_registry()
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        """记住事件循环，供工作线程回推事件用。"""
+        self._loop = loop
+
+    @property
+    def ready(self) -> bool:
+        return self._llm is not None and self._registry is not None
+
+    # ------------------------------------------------------------------ #
+    # 启动 / 停止
+    # ------------------------------------------------------------------ #
+
+    def start(self, user_id: str, conversation_id: str, text: str) -> dict[str, Any]:
+        """写两条消息、起一个线程，立刻返回。真正的答案靠 SSE 送。"""
+        if not self.ready:
+            raise RuntimeError("RunManager 未初始化：先调用 configure()")
+
+        with self._lock:
+            if conversation_id in self._runs:
+                raise Busy(conversation_id)
+
+            # **先恢复 harness，再写库**：顺序反了的话，恢复出来的历史里会包含
+            # 本轮这条 user 消息，而 ``harness.run()`` 还会再加一次 —— 同一条
+            # 提问出现两遍，模型会以为用户催了一次。
+            harness = self._harness_for(user_id, conversation_id)
+
+            # 画像与记忆每轮重拼（契约 9）：/me 里刚删掉的那条，这一轮就不能再出现。
+            try:
+                harness.set_persona(persona.for_user(user_id))
+            except Exception:  # noqa: BLE001 —— 个性化失败不能挡住对话
+                harness.set_persona("")
+
+            user_message = store.append_message(conversation_id, "user", text)
+
+            # run_id 先定下来，并写进 assistant 消息的 meta：前端要靠它把
+            # SSE 事件流里的"本轮进度"与"历史回放"分开。否则打开一个跑过十轮
+            # 的老会话，页面会把十轮的步骤全画一遍。
+            run_id = store.new_id("r")
+            assistant = store.append_message(
+                conversation_id,
+                "assistant",
+                "",
+                status="running",
+                meta={"run_id": run_id},
+            )
+
+            run = Run(
+                run_id=run_id,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                assistant_message_id=assistant["id"],
+                acc=RunAccumulator(
+                    price_in_per_m=(self._app_config.price_in_per_m if self._app_config else 0.0),
+                    price_out_per_m=(self._app_config.price_out_per_m if self._app_config else 0.0),
+                ),
+            )
+            run.acc.started_at = run.started_at
+            self._runs[conversation_id] = run
+
+        threading.Thread(
+            target=self._worker,
+            args=(run, harness, text),
+            name=f"run-{run.run_id}",
+            daemon=True,
+        ).start()
+
+        return {
+            "run_id": run.run_id,
+            "user_message_id": user_message["id"],
+            "assistant_message_id": assistant["id"],
+        }
+
+    def stop(self, user_id: str, conversation_id: str) -> bool:
+        with self._lock:
+            run = self._runs.get(conversation_id)
+            if run is None or run.user_id != user_id:
+                return False
+            run.stop_requested = True
+            return True
+
+    def busy(self, conversation_id: str) -> bool:
+        with self._lock:
+            return conversation_id in self._runs
+
+    # ------------------------------------------------------------------ #
+    # 订阅（SSE）
+    # ------------------------------------------------------------------ #
+
+    def subscribe(self, conversation_id: str) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX)
+        with self._lock:
+            self._subscribers.setdefault(conversation_id, []).append(q)
+        return q
+
+    def unsubscribe(self, conversation_id: str, q: asyncio.Queue) -> None:
+        with self._lock:
+            items = self._subscribers.get(conversation_id)
+            if not items:
+                return
+            try:
+                items.remove(q)
+            except ValueError:
+                pass
+            if not items:
+                self._subscribers.pop(conversation_id, None)
+
+    # ------------------------------------------------------------------ #
+    # 内部：跑
+    # ------------------------------------------------------------------ #
+
+    def _worker(self, run: Run, harness: AgentHarness, text: str) -> None:
+        bus = EventBus()
+        bus.subscribe(self._make_handler(run))
+        harness.bus = bus
+        harness.should_stop = lambda: run.stop_requested
+
+        started = time.perf_counter()
+        answer = ""
+        error = ""
+        try:
+            answer = harness.run(text)
+        except Exception as exc:  # noqa: BLE001 —— 绝不能让线程静默死掉
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            total_ms = int((time.perf_counter() - started) * 1000)
+            status = "stopped" if run.stop_requested else ("error" if error else "done")
+
+            # 产物与出处先入库，再更新消息 —— 消息状态一旦变成 done，前端会立刻
+            # 去拉产物；反过来的话会出现"消息好了但选项卡是空的"。
+            for art in run.artifacts:
+                try:
+                    store.add_artifact(
+                        run.conversation_id,
+                        run.assistant_message_id,
+                        art["kind"],
+                        art["payload"],
+                        title=art.get("title") or "",
+                    )
+                except Exception:  # noqa: BLE001 —— 单个产物失败不影响回答
+                    pass
+            try:
+                store.add_citations(run.assistant_message_id, run.citations)
+            except Exception:  # noqa: BLE001
+                pass
+
+            meta = run.acc.meta(run_id=run.run_id, total_ms=total_ms) if run.acc else {}
+            if error:
+                meta["error"] = error
+            try:
+                store.update_message(
+                    run.assistant_message_id,
+                    content=answer or "",
+                    status=status,
+                    meta=meta,
+                )
+                store.touch_conversation(run.conversation_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+            # 「这张图给用户看过」落库（跨会话去重靠它）。**必须放在正文落库之后**
+            # —— 记的是最终 answer 里真实出现的图，不是工具返回的候选。
+            try:
+                _remember_shown_photos(run, answer)
+            except Exception:  # noqa: BLE001 —— 记不上只是少一层去重，不能砸回答
+                pass
+
+            # 偏好抽取放在回答落库之后：记记忆只是"顺手"，不能拖慢/拖垮这一轮。
+            # 抽到的是 inferred，下一轮 persona 才会带上，用户可在 /me 删掉。
+            try:
+                memory.remember_from_turn(run.user_id, text)
+            except Exception:  # noqa: BLE001
+                pass
+
+            self._broadcast(
+                run.conversation_id,
+                {
+                    "type": "message_done",
+                    "run_id": run.run_id,
+                    "message_id": run.assistant_message_id,
+                    "status": status,
+                    "content": answer or "",
+                    "meta": meta,
+                },
+            )
+
+            with self._lock:
+                self._runs.pop(run.conversation_id, None)
+
+    def _make_handler(self, run: Run):
+        def handle(event: Any) -> None:
+            payload = getattr(event, "payload", {}) or {}
+            citations: list[dict[str, Any]] = []
+            artifact = None
+
+            if getattr(event, "type", "") == "tool_result" and not payload.get("is_error"):
+                tool = str(payload.get("name") or "")
+                content = str(payload.get("content") or "")
+                citations = citations_from_tool(tool, content)
+                artifact = artifact_from_tool(tool, content)
+                if artifact:
+                    run.artifacts.append(artifact)
+                if citations:
+                    run.citations.extend(citations)
+
+            if run.acc:
+                run.acc.on_event(event, citations=citations)
+
+            try:
+                event_id = store.append_event(
+                    run.conversation_id,
+                    run.run_id,
+                    str(getattr(event, "type", "")),
+                    int(getattr(event, "step", 0) or 0),
+                    payload,
+                    float(getattr(event, "ts", time.time())),
+                )
+            except Exception:  # noqa: BLE001 —— 落库失败不能中断对话
+                event_id = 0
+
+            self._broadcast(
+                run.conversation_id,
+                {
+                    "id": event_id,
+                    "run_id": run.run_id,
+                    "type": str(getattr(event, "type", "")),
+                    "step": int(getattr(event, "step", 0) or 0),
+                    "ts": float(getattr(event, "ts", time.time())),
+                    "payload": payload,
+                },
+            )
+
+        return handle
+
+    def _broadcast(self, conversation_id: str, item: dict[str, Any]) -> None:
+        with self._lock:
+            queues = list(self._subscribers.get(conversation_id) or ())
+        if not queues:
+            return
+
+        def put(q: asyncio.Queue) -> None:
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                try:
+                    q.get_nowait()  # 丢最旧的，保住最新的
+                    q.put_nowait(item)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        loop = self._loop
+        for q in queues:
+            # 工作线程不能直接操作 asyncio.Queue（不是线程安全的）
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(put, q)
+            else:
+                put(q)
+
+    # ------------------------------------------------------------------ #
+    # 内部：harness 缓存
+    # ------------------------------------------------------------------ #
+
+    def _harness_for(self, user_id: str, conversation_id: str) -> AgentHarness:
+        existing = self._harnesses.get(conversation_id)
+        if existing is not None:
+            self._harnesses.move_to_end(conversation_id)
+            return existing
+
+        harness = AgentHarness(self._llm, self._registry, self._agent_config)
+        # 每轮从"这个用户近 7 天看过的图"种入去重集合：换会话、重启进程之后
+        # 仍认得出来。**按用户而不是按会话** —— 同一张市民中心在两个会话里各出现
+        # 一次，用户观感上和"同一个对话里重复"没区别。
+        harness.photo_seed = lambda: store.list_shown_photos(user_id)
+        # 恢复纯文本历史。**不带 tool_calls**：库里 messages 只存 user/assistant
+        # 的最终文本，工具往返在 events 表里。硬塞半截 tool_calls 会造成
+        # "有调用没结果"，下一次请求直接 400（docs/数据契约.md 的老坑）。
+        rows = store.list_messages(user_id, conversation_id, limit=HISTORY_LIMIT)
+        for row in reversed(rows):
+            content = (row.get("content") or "").strip()
+            if not content:
+                continue
+            if row.get("role") == "user":
+                harness.messages.append(Message.user(content))
+            elif row.get("role") == "assistant":
+                harness.messages.append(Message.assistant(content))
+
+        self._harnesses[conversation_id] = harness
+        while len(self._harnesses) > HARNESS_CACHE:
+            self._harnesses.popitem(last=False)
+        return harness
+
+    def drop_harness(self, conversation_id: str) -> None:
+        """会话被删/被改名时清掉上下文，避免下次接着旧记忆聊。"""
+        with self._lock:
+            self._harnesses.pop(conversation_id, None)
+
+
+manager = RunManager()

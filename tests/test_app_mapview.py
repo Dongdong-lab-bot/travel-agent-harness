@@ -1,0 +1,241 @@
+"""地图展示层单测：坐标校验、折线缓存、降级 reason。
+
+**不发真实请求**：``_geo.route_path`` / ``_geo.path_available`` 全部换掉。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from app import mapview
+
+ORIGIN = "30.659800,104.063300"
+DEST = "30.642100,104.083100"
+
+
+@pytest.fixture(autouse=True)
+def _clean_cache():
+    mapview.reset_cache()
+    yield
+    mapview.reset_cache()
+
+
+def _payload(points=None, provider="baidu"):
+    pts = points if points is not None else [
+        {"lat": 30.6598, "lng": 104.0633},
+        {"lat": 30.6421, "lng": 104.0831},
+    ]
+    return {"status": 0, "_provider": provider, "result": {"path": pts}}
+
+
+def test_parse_latlng_is_lat_first():
+    assert mapview.parse_latlng("30.6598,104.0633") == (30.6598, 104.0633)
+    # 很多人会写成"经度,纬度"—— 104 当纬度必须被拦下，而不是安静地画到海里
+    assert mapview.parse_latlng("104.0633,30.6598") is None
+
+
+@pytest.mark.parametrize("text", ["", "30.6", "x,y", "30.6,104.0,1", "nan,104", "0,0"])
+def test_parse_latlng_rejects_junk(text):
+    assert mapview.parse_latlng(text) is None
+
+
+def test_fmt_kills_float_tails():
+    assert mapview.fmt(30.659800000000004, 104.0633) == "30.659800,104.063300"
+    assert mapview.fmt(30.6598, 104.0633) == mapview.fmt(30.659800000000004, 104.0633)
+
+
+def test_route_path_ok(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (_payload(), None))
+
+    out = mapview.route_path("driving", ORIGIN, DEST)
+    assert out["ok"] is True
+    assert out["mode"] == "driving"
+    assert out["source"] == "baidu_lbs"
+    assert len(out["points"]) == 2
+    assert out["cached"] is False
+
+
+def test_route_path_caches_success(monkeypatch):
+    calls = []
+
+    def fake(mode, origin, destination, session=None):
+        calls.append((mode, origin, destination))
+        return _payload(), None
+
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "route_path", fake)
+
+    first = mapview.route_path("driving", ORIGIN, DEST)
+    second = mapview.route_path("driving", ORIGIN, DEST)
+
+    assert first["cached"] is False
+    assert second["cached"] is True
+    assert len(calls) == 1, "同一个点第二次必须命中缓存，不再打上游"
+
+
+def test_transit_is_unsupported_without_touching_upstream(monkeypatch):
+    called = []
+    monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: called.append(1))
+
+    out = mapview.route_path("transit", ORIGIN, DEST)
+    assert out["ok"] is False
+    assert out["reason"] == "unsupported"
+    assert called == []
+
+
+def test_no_key_uses_path_available_gate(monkeypatch):
+    """只配腾讯时 has_any_key() 为真，但折线画不出来 —— 必须报 no_key 而不是 network_error。"""
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: False)
+
+    out = mapview.route_path("driving", ORIGIN, DEST)
+    assert out["ok"] is False
+    assert out["reason"] == "no_key"
+
+
+def test_network_error_and_short_ttl(monkeypatch):
+    calls = []
+
+    def fake(mode, origin, destination, session=None):
+        calls.append(1)
+        return None, "timeout"
+
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "route_path", fake)
+
+    out = mapview.route_path("driving", ORIGIN, DEST)
+    assert out["reason"] == "network_error"
+
+    # 失败结论会缓存（防抖），但过了 FAIL_TTL 必须重新尝试
+    mapview.route_path("driving", ORIGIN, DEST)
+    assert len(calls) == 1
+
+    monkeypatch.setattr(mapview, "FAIL_TTL", -1.0)
+    mapview.reset_cache()
+    mapview.route_path("driving", ORIGIN, DEST)
+    mapview.route_path("driving", ORIGIN, DEST)
+    assert len(calls) == 3
+
+
+def test_no_geometry_when_points_too_few(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo, "route_path", lambda *a, **k: (_payload(points=[]), None)
+    )
+
+    out = mapview.route_path("walking", ORIGIN, DEST)
+    assert out["ok"] is False
+    assert out["reason"] == "no_geometry"
+
+
+def test_provider_error_is_classified(monkeypatch):
+    payload = {"status": 302, "_provider": "baidu", "message": "配额超限"}
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (payload, None))
+    monkeypatch.setattr(mapview._geo, "check_status", lambda _p: ("当日额度用尽", "明天再试"))
+    monkeypatch.setattr(mapview._geo, "outcome_of", lambda _p: "quota_exhausted")
+
+    out = mapview.route_path("driving", ORIGIN, DEST)
+    assert out["ok"] is False
+    assert out["reason"] == "quota_exhausted"
+    assert out["error"] == "当日额度用尽"
+    assert out["hint"] == "明天再试"
+
+
+def test_failed_results_do_not_poison_stats(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (_payload(), None))
+    mapview.route_path("driving", ORIGIN, DEST)
+    assert mapview.stats() == {"cached": 1, "ok": 1, "cities": 0}
+
+
+# ----------------------------------------------------------------------
+# 城市中心（定位全失败时的最后一级兜底）
+# ----------------------------------------------------------------------
+
+
+def _geo_payload(lat=22.5484, lng=114.0645, provider="baidu"):
+    return {"status": 0, "_provider": provider, "result": {"location": {"lat": lat, "lng": lng}}}
+
+
+def _no_network(monkeypatch):
+    """默认把"联网那一步"换成会炸的函数：用例只想验本地逻辑时不该发请求。"""
+
+    def boom(*a, **k):
+        raise AssertionError("不该联网")
+
+    monkeypatch.setattr(mapview._geo, "geocode", boom)
+
+
+def test_city_point_ok_and_cached(monkeypatch):
+    calls = []
+
+    def fake(address, session=None):
+        calls.append(address)
+        return _geo_payload(), None
+
+    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
+    monkeypatch.setattr(mapview._geo, "geocode", fake)
+
+    first = mapview.city_point("深圳")
+    assert first["ok"] is True
+    assert (first["lat"], first["lng"]) == (22.5484, 114.0645)
+    assert first["cached"] is False
+
+    second = mapview.city_point("深圳")
+    assert second["cached"] is True
+    # 第二次必须命中缓存：地名解析是要钱的，而且"城市中心"一天也不会变
+    assert calls == ["深圳"]
+
+
+def test_city_point_needs_a_name(monkeypatch):
+    _no_network(monkeypatch)
+    assert mapview.city_point("")["reason"] == "bad_name"
+    assert mapview.city_point("   ")["reason"] == "bad_name"
+
+
+def test_city_point_without_geocoder_key(monkeypatch):
+    _no_network(monkeypatch)
+    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": False})
+    out = mapview.city_point("深圳")
+    assert out["ok"] is False
+    assert out["reason"] == "no_key"
+    assert "百度" in out["error"]
+
+
+def test_city_point_network_error(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
+    monkeypatch.setattr(mapview._geo, "geocode", lambda *a, **k: (None, "timeout"))
+    out = mapview.city_point("深圳")
+    assert out["ok"] is False
+    assert out["reason"] == "network_error"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"status": 0, "_provider": "baidu", "result": {}},                    # 没 location
+        {"status": 0, "_provider": "baidu", "result": {"location": {"lat": "x"}}},
+        _geo_payload(lat=104.06, lng=30.65),                                   # 经纬度写反
+    ],
+)
+def test_city_point_rejects_unusable_coords(monkeypatch, payload):
+    """坐标写反绝不能上图：宁可"没定位"，也不要把人丢到几百公里外。"""
+    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
+    monkeypatch.setattr(mapview._geo, "geocode", lambda *a, **k: (payload, None))
+
+    out = mapview.city_point("深圳")
+    assert out["ok"] is False
+    assert out["reason"] == "no_geometry"
+
+
+def test_city_point_classifies_provider_errors(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
+    payload = {"status": 302, "_provider": "baidu", "message": "配额超限"}
+    monkeypatch.setattr(mapview._geo, "geocode", lambda *a, **k: (payload, None))
+    monkeypatch.setattr(mapview._geo, "check_status", lambda _p: ("当日额度用尽", "明天再试"))
+    monkeypatch.setattr(mapview._geo, "outcome_of", lambda _p: "quota_exhausted")
+
+    out = mapview.city_point("深圳")
+    assert out["reason"] == "quota_exhausted"
+    assert out["hint"] == "明天再试"

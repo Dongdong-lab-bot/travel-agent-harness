@@ -1,0 +1,232 @@
+"""事件投影层：把 Agent 的原始事件，压成"一条消息该带的元信息"。
+
+**为什么要有这一层**（契约 7.3）：出处、token、耗时这些东西在事件流里是散的 ——
+一条回复可能经过 5 次工具调用、3 次模型往返，而用户看到的是"一条消息"。
+前端如果要自己聚合，就得在浏览器里重放整条事件流，刷新一次算一次，还容易和
+后端统计对不上。所以后端在 run 结束时算一次、存进 ``messages.meta_json``，
+前端只读结果。
+
+**刻意不改工具输出格式**：19 个工具的输出都有测试锚定，为了加"出处"去动它们，
+会连带十几个用例。这里用递归找 URL 的方式兼容所有现有形状；将来某个工具换了
+字段名，最坏情况是"来源"面板少一条，而不是回答坏掉。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+from urllib.parse import urlparse
+
+__all__ = [
+    "TOOL_KIND",
+    "artifact_from_tool",
+    "citations_from_tool",
+    "RunAccumulator",
+    "MAX_CITATIONS",
+]
+
+#: 工具 → 产物类型。前端选项卡按这个取数据。
+TOOL_KIND = {
+    "plan_itinerary": "itinerary",
+    "plan_route": "route",
+    "estimate_budget": "budget",
+    "search_hotels": "stays",
+    "find_stay": "stays",
+    "flight_deals": "flights",
+    "search_train": "trains",
+    "spot_photos": "photos",
+    "poi_info": "poi",
+}
+
+#: 一条消息最多记这么多出处。再多就不是"出处"而是"搜索结果列表"了。
+MAX_CITATIONS = 20
+
+#: **故意不含 ``origin``**：那是别人图床的地址，有防盗链、会过期，
+#: 点开经常是 403。契约 6.5 明确不许把它当图源，这里也不进"来源"面板。
+_URL_KEYS = ("url", "booking_url", "page", "link", "href")
+_NAME_KEYS = ("title", "name", "label", "matched_name", "caption", "spot")
+
+_OFFICIAL_HINTS = (".gov.cn", ".edu.cn", ".org.cn", ".museum", "dpm.org.cn")
+_PHOTO_EXT = re.compile(r"\.(jpe?g|png|webp|gif|avif)(\?|$)", re.I)
+
+
+def _kind_of(url: str, *, from_booking: bool) -> str:
+    if from_booking:
+        return "booking"
+    host = (urlparse(url).hostname or "").lower()
+    path = urlparse(url).path.lower()
+    if _PHOTO_EXT.search(path):
+        return "photo"
+    if any(hint in host for hint in _OFFICIAL_HINTS):
+        return "official"
+    return "web"
+
+
+def _walk(node: Any, tool: str, out: list[dict[str, Any]], depth: int) -> None:
+    if depth > 6 or len(out) >= MAX_CITATIONS * 3:
+        return
+    if isinstance(node, dict):
+        picked_key = ""
+        picked_url = ""
+        for key in _URL_KEYS:
+            value = node.get(key)
+            if isinstance(value, str) and value.startswith("http"):
+                picked_key, picked_url = key, value
+                break
+        if picked_url:
+            title = ""
+            for key in _NAME_KEYS:
+                value = node.get(key)
+                if isinstance(value, str) and value.strip():
+                    title = value.strip()[:80]
+                    break
+            out.append(
+                {
+                    "tool": tool,
+                    "url": picked_url,
+                    "title": title,
+                    "kind": _kind_of(picked_url, from_booking=picked_key == "booking_url"),
+                }
+            )
+        for value in node.values():
+            _walk(value, tool, out, depth + 1)
+    elif isinstance(node, list):
+        for value in node:
+            _walk(value, tool, out, depth + 1)
+
+
+def citations_from_tool(tool: str, content: str) -> list[dict[str, Any]]:
+    """从一条工具结果里抽可点的出处，去重、限流、保序。"""
+    try:
+        data = json.loads(content or "")
+    except (json.JSONDecodeError, ValueError, TypeError):
+        # 非 JSON（少数工具返回纯文本）—— 不猜，直接不产出出处
+        return []
+
+    raw: list[dict[str, Any]] = []
+    _walk(data, tool, raw, 0)
+
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        url = item["url"]
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append(item)
+        if len(out) >= MAX_CITATIONS:
+            break
+    return out
+
+
+def artifact_from_tool(
+    tool: str, content: str, *, is_error: bool = False
+) -> dict[str, Any] | None:
+    """把工具结果变成一个产物。没有对应选项卡的工具返回 None。"""
+    kind = TOOL_KIND.get(tool)
+    if not kind or is_error:
+        return None
+    try:
+        payload = json.loads(content or "")
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, (dict, list)) or not payload:
+        return None
+
+    title = ""
+    if isinstance(payload, dict):
+        for key in ("destination", "city", "area", "name", "title"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                title = value.strip()[:60]
+                break
+    return {"kind": kind, "title": title, "payload": payload}
+
+
+class RunAccumulator:
+    """一轮 run 的计数器。run 结束时 ``meta()`` 一次算完。
+
+    刻意不放进 harness：harness 是"跑对话"的，不该知道"多少钱"。而且这些数
+    只有在 serve 层才有意义（CLI 不看钱）。
+    """
+
+    def __init__(self, *, price_in_per_m: float = 0.0, price_out_per_m: float = 0.0) -> None:
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.thinking_ms = 0
+        self.tool_ms = 0
+        self.tools: list[dict[str, Any]] = []
+        self.sources = 0
+        self.steps = 0
+        self.started_at = 0.0
+        self.ended_at = 0.0
+        self.error: str | None = None
+        self._price_in = price_in_per_m
+        self._price_out = price_out_per_m
+
+    # ---- 事件入口 ----
+
+    def on_event(self, event: Any, *, citations: list[dict[str, Any]] | None = None) -> None:
+        etype = getattr(event, "type", "")
+        payload = getattr(event, "payload", {}) or {}
+        self.steps = max(self.steps, int(getattr(event, "step", 0) or 0))
+
+        if etype == "llm_response":
+            usage = payload.get("usage") or {}
+            if isinstance(usage, dict):
+                self.prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                self.completion_tokens += int(usage.get("completion_tokens") or 0)
+            # llm_ms 由 harness 记（契约 7.1）。没有就按 0 —— 不要拿事件时间戳
+            # 相减来凑，那样会把排队时间算进"思考"。
+            self.thinking_ms += int(payload.get("llm_ms") or 0)
+
+        elif etype == "tool_result":
+            ms = int(payload.get("elapsed_ms") or 0)
+            self.tool_ms += ms
+            self.tools.append(
+                {
+                    "name": payload.get("name") or "",
+                    "ms": ms,
+                    "ok": not bool(payload.get("is_error")),
+                }
+            )
+            # 出处由调用方抽好传进来：同一份内容只解析一次（run 里要拿它入库）。
+            if citations:
+                self.sources += len(citations)
+
+        elif etype == "error":
+            self.error = str(payload.get("message") or "unknown")
+
+    # ---- 出口 ----
+
+    def cost(self) -> dict[str, Any]:
+        total = self.prompt_tokens + self.completion_tokens
+        if self._price_in <= 0 and self._price_out <= 0:
+            return {"currency": "CNY", "amount": 0.0, "priced": False}
+        amount = (
+            self.prompt_tokens / 1_000_000 * self._price_in
+            + self.completion_tokens / 1_000_000 * self._price_out
+        )
+        return {"currency": "CNY", "amount": round(amount, 6), "priced": True}
+
+    def meta(self, *, run_id: str, total_ms: int | None = None) -> dict[str, Any]:
+        total = total_ms
+        if total is None and self.started_at and self.ended_at:
+            total = int((self.ended_at - self.started_at) * 1000)
+        return {
+            "run_id": run_id,
+            "steps": self.steps,
+            "thinking_ms": self.thinking_ms,
+            "tool_ms": self.tool_ms,
+            "total_ms": int(total or 0),
+            "tokens": {
+                "prompt": self.prompt_tokens,
+                "completion": self.completion_tokens,
+                "total": self.prompt_tokens + self.completion_tokens,
+            },
+            "cost_est": self.cost(),
+            "tools": self.tools,
+            "sources": self.sources,
+            "error": self.error,
+        }
