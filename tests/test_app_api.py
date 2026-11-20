@@ -376,3 +376,45 @@ def test_transit_path_rejects_swapped_or_junk_coords(client):
     ]
     for query in bad:
         assert client.get("/api/transit_path" + query).status_code in (400, 422), query
+
+
+def test_intercity_returns_the_whole_chain(client, monkeypatch):
+    """跨城接口把一段"深圳→北京"展开成接驳 + 城际 + 接驳，票据信息一并带回。"""
+    from app import intercity as app_intercity
+
+    monkeypatch.setattr(
+        app_intercity,
+        "intercity_path",
+        lambda origin, destination, mode, date: {
+            "ok": True,
+            "mode": "rail",
+            "legs": [
+                {"kind": "walk", "points": [{"lat": 22.5375, "lng": 113.9733},
+                                            {"lat": 22.54, "lng": 113.98}]},
+                {"kind": "ride", "vehicle": "rail", "line": "G79",
+                 "points": [{"lat": 22.615, "lng": 114.035},
+                            {"lat": 39.8949, "lng": 116.3212}]},
+            ],
+            "option": {"code": "G79", "depart": "08:00", "arrive": "16:08"},
+            "timing": {"must_leave_by": "06:30", "feasible": True},
+            "cached": False,
+        },
+    )
+    res = client.get(
+        "/api/intercity?from=22.5375,113.9733&to=39.9163,116.3972&mode=rail&date=2026-11-22"
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert [leg["kind"] for leg in body["legs"]] == ["walk", "ride"]
+    assert body["option"]["code"] == "G79"
+    assert body["timing"]["must_leave_by"] == "06:30"
+
+
+def test_intercity_rejects_bad_coords(client):
+    for query in [
+        "?from=113.9733,22.5375&to=39.9163,116.3972",   # 经纬度写反
+        "?from=x,y&to=39.9163,116.3972",
+        "?from=22.5375,113.9733",                        # 缺 to
+    ]:
+        assert client.get("/api/intercity" + query).status_code in (400, 422), query

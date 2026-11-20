@@ -139,6 +139,11 @@ def test_requests_without_cookie_are_401(client):
     assert (
         client.get("/api/transit_path?from=30.65,104.06&to=30.64,104.08").status_code == 401
     )
+    # 跨城要打 12306，是最贵的一条，更不能匿名
+    assert (
+        client.get("/api/intercity?from=22.54,113.97&to=39.92,116.40&mode=rail").status_code
+        == 401
+    )
 
 
 # --------------------------------------------------------------------------- #

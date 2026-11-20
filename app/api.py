@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from app import auth
 from app import home as app_home
+from app import intercity as app_intercity
 from app import mapview
 from app import store
 from app.config import AppConfig, ROOT
@@ -323,6 +324,37 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         return await asyncio.to_thread(
             mapview.transit_path, mapview.fmt(*start), mapview.fmt(*end)
+        )
+
+    @app.get("/api/intercity")
+    async def intercity(
+        origin: str = Query(..., alias="from", max_length=64),
+        destination: str = Query(..., alias="to", max_length=64),
+        mode: str = Query("rail", max_length=16),
+        date: str = Query("", max_length=16),
+        _uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """跨城段展开成**门到门三段**：市内接驳 + 城际直线 + 市内接驳。
+
+        与 ``/api/transit_path`` 的分工：那个只走地图厂商的公交库，跨城时它要么
+        给不出方案、要么把城际铁路画成市内地铁。这里换成 12306 的真实车站
+        与时刻（高铁）或机场位置（航班），中间那段**只连直线** ——
+        铁路/航路的走向没有可靠数据源。
+
+        返回的 ``legs`` 与公交同形，前端按 ``kind`` / ``vehicle`` 分别上色；
+        ``option`` / ``timing`` 给抽屉里的卡片用（车次、须几点出发）。
+        """
+        start = mapview.parse_latlng(origin)
+        end = mapview.parse_latlng(destination)
+        if start is None or end is None:
+            raise HTTPException(status_code=400, detail="bad_coords")
+
+        return await asyncio.to_thread(
+            app_intercity.intercity_path,
+            mapview.fmt(*start),
+            mapview.fmt(*end),
+            mode,
+            date,
         )
 
     @app.get("/api/city_center")

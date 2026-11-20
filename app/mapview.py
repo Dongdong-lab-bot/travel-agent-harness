@@ -317,6 +317,12 @@ def _clean_leg(raw: Any) -> dict[str, Any] | None:
     return leg
 
 
+#: 跨城模块也要过同一道清洗（坏点逐点剔除、缺坐标的站不画）。
+#: 公开别名是为了让 ``app/intercity.py`` 复用，而不是再抄一份 —— 两个文件对
+#: "什么算合法坐标"一旦有分歧，图上就会出现"一段连得上、一段断掉"的怪现象。
+clean_leg = _clean_leg
+
+
 def city_point(name: str) -> dict[str, Any]:
     """城市名 -> 城市中心 ``{lat, lng}``（GCJ-02，前端再转 BD-09 上图）。
 

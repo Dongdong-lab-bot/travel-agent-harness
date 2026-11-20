@@ -30,6 +30,9 @@ __all__ = [
 TOOL_KIND = {
     "plan_itinerary": "itinerary",
     "plan_route": "route",
+    # 跨城规划也进"路线"：地图读的字段（from/to/mode）与 plan_route 一致，
+    # 前端不需要为它单开一条通路。
+    "plan_intercity": "route",
     "estimate_budget": "budget",
     "search_hotels": "stays",
     "find_stay": "stays",
