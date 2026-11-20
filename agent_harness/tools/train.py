@@ -60,6 +60,8 @@ __all__ = [
     "search_train",
     "resolve_station",
     "parse_tickets",
+    "parse_station_cities",
+    "load_station_index",
     "normalize_date",
     "parse_price_payload",
     "train_booking_url",
@@ -184,24 +186,71 @@ def _parse_station_js(text: str) -> tuple[dict[str, str], dict[str, str]]:
     return by_name, by_code
 
 
+#: 站名里可能出现的后缀 —— 用于把用户写的"北京站"归到"北京"。
+_CITY_SUFFIXES = ("站", "市", "火车站")
+
+
+def parse_station_cities(text: str) -> dict[str, list[str]]:
+    """解析出 ``城市 -> [站名...]``（12306 字典第 7 字段就是所属城市）。
+
+    为什么需要：``search_train("深圳", ...)`` 会报"车站不明确"（深圳北/深圳/深圳东
+    /福田 都算深圳），而跨城规划必须先把"城市"落到"具体车站"。有了这张表，
+    候选站就能按"离起点多远"排序，而不是让模型猜一个。
+
+    字段数不足 8 的段落直接跳过 —— 首段没有 ``@`` 前缀，``split("|")`` 只有 1 段。
+    """
+    by_city: dict[str, list[str]] = {}
+    for chunk in (text or "").split("@"):
+        parts = chunk.split("|")
+        if len(parts) < 8:
+            continue
+        name = parts[1].strip()
+        city = parts[7].strip()
+        if not name or not city:
+            continue
+        bucket = by_city.setdefault(city, [])
+        if name not in bucket:
+            bucket.append(name)
+    return by_city
+
+
 def _load_stations(session: Any) -> tuple[dict[str, str], dict[str, str], str | None]:
     """取站名字典（带进程内缓存），返回 ``(by_name, by_code, error)``。"""
+    index, error = load_station_index(session)
+    if error:
+        return {}, {}, error
+    assert index is not None
+    return index["by_name"], index["by_code"], None
+
+
+def load_station_index(session: Any) -> tuple[dict[str, Any] | None, str | None]:
+    """取完整的站名字典索引：``{by_name, by_code, by_city, names}``。
+
+    ``by_city`` 是跨城规划要用的那一份（见 :func:`parse_station_cities`）：
+    "从深圳去北京"要先知道深圳有哪些站，才能挑一个离出发点近的。
+    缓存仍是进程级 —— 这份字典 3400 站、约 200 KB，每次重建都是浪费。
+    """
     global _station_index
     with _station_lock:
         if _station_index is not None:
-            return _station_index["by_name"], _station_index["by_code"], None
+            return _station_index, None
 
     text, request_error = _get_text(session, _STATION_URL)
     if request_error:
-        return {}, {}, f"station dictionary unavailable ({request_error})"
+        return None, f"station dictionary unavailable ({request_error})"
 
     by_name, by_code = _parse_station_js(text)
     if not by_name:
-        return {}, {}, "station dictionary parsed to zero entries"
+        return None, "station dictionary parsed to zero entries"
 
+    index = {
+        "by_name": by_name,
+        "by_code": by_code,
+        "by_city": parse_station_cities(text),
+    }
     with _station_lock:
-        _station_index = {"by_name": by_name, "by_code": by_code}
-    return by_name, by_code, None
+        _station_index = index
+    return index, None
 
 
 #: 站名归一化时剥掉的后缀（"杭州东站" / "杭州市" 都要能命中）

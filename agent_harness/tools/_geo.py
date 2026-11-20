@@ -90,6 +90,7 @@ __all__ = [
     "outcome_of",
     "path_available",
     "poi_search",
+    "reverse_geocode",
     "route",
     "route_path",
     "source_extra",
@@ -158,6 +159,7 @@ _BAIDU_PARAM_STATUS = _baidu.PARAM_STATUS
 _INTERFACE: dict[str, dict[str, str]] = {
     "tencent": {
         "geocode": "geocoder/v1",
+        "reverse": "geocoder/v1",
         "poi": "place/v1/search",
         "route": "direction/v1",
         # 公交几何与公交路线是**同一个接口**，两种投影：``route`` 给模型读站名、
@@ -171,6 +173,7 @@ _INTERFACE: dict[str, dict[str, str]] = {
     },
     "baidu": {
         "geocode": "geocoding/v3",
+        "reverse": "reverse_geocoding/v3",
         "poi": "place/v2/search",
         "route": "directionlite/v1",
         # 折线与路线同一个接口（``steps[].path``），只是用途不同：
@@ -184,6 +187,9 @@ _INTERFACE: dict[str, dict[str, str]] = {
 _CAPABILITY: dict[str, str] = {
     "path": "route_path",
     "transit_path": "transit_path",
+    # 逆地理编码只有百度实现了（腾讯/高德不是同一个形状，没人调用就没接）。
+    # 没有这个能力的 provider 由 ``_run`` 跳过，**不记 attempt**。
+    "reverse": "reverse_geocode",
 }
 
 
@@ -535,6 +541,8 @@ def _call_provider(
 
     if kind == "geocode":
         return module.geocode(*args, **kwargs)
+    if kind == "reverse":
+        return module.reverse_geocode(*args, **kwargs)
     if kind == "poi":
         return module.poi_search(*args, **kwargs)
     if kind in ("path", "transit_path"):
@@ -707,6 +715,13 @@ def geocode(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """地址/地名 -> GCJ-02 坐标（当前走百度 ``geocoding/v3``）。"""
     return _run("geocode", (address,), {"session": session})
+
+
+def reverse_geocode(
+    lat: float, lng: float, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """坐标 -> 所在城市（GCJ-02 进、GCJ-02 出；当前只有百度实现）。"""
+    return _run("reverse", (lat, lng), {"session": session})
 
 
 def poi_search(

@@ -55,6 +55,7 @@ __all__ = [
     "poi_search",
     "quota_snapshot",
     "reset_quota_state",
+    "reverse_geocode",
     "route",
     "transit_path",
 ]
@@ -261,6 +262,59 @@ def geocode(
     ``session`` 只为测试注入（离线用例塞假 Session 进来）。
     """
     return _call(GEOCODER_URL, {"address": address}, session)
+
+
+def reverse_geocode(
+    lat: float, lng: float, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """坐标 -> 行政区（**逆地址解析**），用来判断"这个点在哪座城市"。
+
+    与正向共用 ``geocoder/v1``：传 ``address`` 是正查，传 ``location`` 是反查。
+    归一成与 ``_baidu.reverse_geocode`` **同一个形状**，上层不用分 provider::
+
+        {"status": 0, "result": {"city": "深圳市", "province": "广东省",
+                                 "district": "南山区", "address": "..."}}
+
+    ## 为什么在腾讯这边也要有一份
+
+    2026-11-20 实测：百度那把服务端 AK **没有勾「逆地理编码」**，返回
+    ``status=240``。而跨城规划的第一步就是"两端是哪两座城市"。腾讯这把
+    Key 本来就在给公交几何用，反查是同一个 ``geocoder/v1``，零新增依赖。
+
+    城市名**原样保留"市"后缀**（``深圳市``）—— 12306 的站名字典里写的是
+    ``深圳``，剥后缀是调用方（``intercity.city_short``）的事。
+    """
+    payload, error = _call(
+        GEOCODER_URL, {"location": f"{float(lat):.6f},{float(lng):.6f}"}, session
+    )
+    if error or payload is None:
+        return payload, error
+    if as_int(payload.get("status")) != 0:
+        return payload, None
+
+    result = payload.get("result") or {}
+    component = result.get("address_component") or {}
+    if not isinstance(component, dict):
+        component = {}
+    city = str(component.get("city") or "").strip()
+    province = str(component.get("province") or "").strip()
+    # 直辖市在部分响应里 city 为空，只有 province（与百度同一现象）
+    if not city and province in _MUNICIPALITIES:
+        city = province
+
+    return {
+        "status": 0,
+        "result": {
+            "city": city,
+            "province": province,
+            "district": str(component.get("district") or "").strip(),
+            "address": str(result.get("address") or "").strip(),
+        },
+    }, None
+
+
+#: 直辖市：``address_component.city`` 可能为空，此时 province 就是城市名。
+_MUNICIPALITIES = frozenset({"北京市", "上海市", "天津市", "重庆市"})
 
 
 #: 换乘链最多给几段。超过就截断并打 ``truncated`` —— 一条跨城公交方案能有

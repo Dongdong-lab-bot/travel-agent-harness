@@ -77,12 +77,14 @@ __all__ = [
     "poi_search",
     "quota_snapshot",
     "reset_quota_state",
+    "reverse_geocode",
     "route",
     "route_path",
 ]
 
 BASE = "https://api.map.baidu.com"
 GEOCODE_URL = f"{BASE}/geocoding/v3/"
+REVERSE_URL = f"{BASE}/reverse_geocoding/v3/"
 PLACE_URL = f"{BASE}/place/v2/search"
 
 #: 轻量级路线规划（DirectionLite）。比标准版少一些高级功能（多路线、未来出行），
@@ -357,6 +359,58 @@ def geocode(
     if not _ok(payload):
         return payload, None
     return _normalize_geocode(payload), None
+
+
+def reverse_geocode(
+    lat: float, lng: float, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """坐标 -> 行政区（**城市名**为主），用于"这个点在哪座城市"。
+
+    为什么需要它：跨城交通的第一步是"知道两端是哪两座城市" —— 12306 的站名
+    字典按城市归并、机场检索要 ``region(城市)``，都缺不了这一环。靠前端传城市
+    只能覆盖起点（会话城市），目的地那一端拿不到。
+
+    入参是 **GCJ-02**（与项目内部口径一致），百度原生要 BD-09，靠
+    ``ret_coordtype=gcj02`` 让它自己换算 —— **不要在前端再转一次**。
+
+    返回 ``{"status": 0, "result": {"city": "深圳市", "province": "广东省",
+    "district": "南山区", "address": "..."}}``。城市名**原样保留"市"后缀**，
+    剥后缀是调用方的事（``深圳市`` 与 ``深圳`` 在 12306 字典里写法不同）。
+    """
+    payload, error = _call(
+        REVERSE_URL,
+        {"location": f"{float(lat):.6f},{float(lng):.6f}", "ret_coordtype": "gcj02"},
+        session,
+    )
+    if error or payload is None:
+        return payload, error
+    if not _ok(payload):
+        return payload, None
+
+    result = payload.get("result") or {}
+    component = result.get("addressComponent") or {}
+    if not isinstance(component, dict):
+        component = {}
+    city = str(component.get("city") or "").strip()
+    province = str(component.get("province") or "").strip()
+    # 直辖市（北京/上海/天津/重庆）的 city 字段在海淀这类查询里可能是空串，
+    # 此时 province 就是城市名。**不猜**：两个都空就当没解析出来。
+    if not city and province in _MUNICIPALITIES:
+        city = province
+
+    return {
+        "status": 0,
+        "result": {
+            "city": city,
+            "province": province,
+            "district": str(component.get("district") or "").strip(),
+            "address": str(result.get("formatted_address") or "").strip(),
+        },
+    }, None
+
+
+#: 直辖市：``addressComponent.city`` 在部分响应里为空，只有 province。
+_MUNICIPALITIES = frozenset({"北京市", "上海市", "天津市", "重庆市"})
 
 
 def _normalize_poi(payload: dict[str, Any]) -> dict[str, Any]:
