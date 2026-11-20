@@ -14,16 +14,33 @@
 个人开发者默认额度见 ``docs/数据来源策略.md``：
 地理编码 5000/日、地点检索 100/日、公交/驾车/步行/骑行(轻量) 各 5000/日。
 
-## 坐标系：内部口径仍然是 GCJ-02
+## 坐标系：内部口径 GCJ-02，而百度**只认 BD-09**（2026-11-20 实测）
 
-百度原生坐标是 **BD-09**，与 GCJ-02 差几百米，混用会让地图上的点整体偏移。
-好在百度接口自带转换开关：
+百度文档说这两个开关能让它"收 GCJ-02、吐 GCJ-02"：
 
-- 入参 ``coord_type=gcj02``（路线）/ ``ret_coordtype=gcj02``（地理编码、POI、路线出参）；
-- 于是"收 GCJ-02、吐 GCJ-02"，上层一行不用改。
+- ``ret_coordtype=gcj02``（地理编码、POI、路线出参）；
+- ``coord_type=gcj02``（路线入参）。
 
-**BD-09 只在最后一步出现**：浏览器端的百度 JS API GL 要 BD-09，由 ``web/map.js``
-在喂给 SDK 之前转换（纯数学，可离线断言）。这样"内部一套坐标"这条纪律没被打破。
+**实测它们对 geocoding/place 完全无效** —— 传 ``gcj02`` 与传 ``bd09`` 拿回来的
+数字一模一样（同一地名两次请求相差 0 m），而腾讯（原生 GCJ-02）比它偏 892 m，
+偏移方向正是 BD-09 的特征。也就是说：百度吐的是 BD-09，被我们当成 GCJ-02 存了下来，
+浏览器端又按 GCJ-02 转了一次 BD-09 —— **同一个偏移吃了两遍，约 900 m**。
+
+这个错不会报错、也不会让界面看起来"坏掉"：城市级别看不出来，只有贴到海岸线、
+湖边才露馅（"深圳湾公园"明明在绿道上，画出来却在海里 500 m）。
+
+所以现在的口径是：**在这一层的边界上做一次换算，进出都按 BD-09 说话。**
+
+- 出（geocode / poi）：百度给 BD-09 -> ``bd09_to_gcj02`` -> 交 GCJ-02 给上层；
+- 入（route / reverse）：上层给 GCJ-02 -> ``gcj02_to_bd09`` -> ``coord_type=bd09``。
+
+两头都写 ``bd09ll`` 是刻意的：万一哪天百度真的开始认这个开关，我们依然是对的。
+**取值只能是 ``bd09ll``**（不是 ``bd09``）—— 写缩写会被判参数非法（``status=2``），
+表现是"路线算不出来"，而不是"坐标偏了"。``gcj02`` 那个开关也不是没用，只是对
+地理编码 / 地点检索这两个接口无效。
+
+**不要在别处再转一次。** 浏览器端那一次（``webapp/route_map.js``）是唯一的一次，
+它把 GCJ-02 变成 JS API GL 要的 BD-09。
 
 ## 归一化的四处（不多不少）
 
@@ -49,6 +66,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date
 from typing import Any
@@ -68,7 +86,9 @@ __all__ = [
     "PATH_MODES",
     "ROUTE_MODES",
     "check_status",
+    "bd09_to_gcj02",
     "downsample_path",
+    "gcj02_to_bd09",
     "geocode",
     "get_key",
     "is_exhausted",
@@ -98,6 +118,77 @@ DIRECTION_URLS: dict[str, str] = {
 
 #: 真的支持的模式（``riding`` 有接口，但本项目的 ``plan_route`` 只暴露这三种）。
 ROUTE_MODES: tuple[str, ...] = ("driving", "walking", "transit")
+
+
+#: 百度 BD-09 那套公式里的 "x_pi"（= π * 3000 / 180），名字照官方示例保留。
+_X_PI = math.pi * 3000.0 / 180.0
+
+
+def _outside_china(lng: float, lat: float) -> bool:
+    """境外不做偏移：公式只在国内（GCJ-02 的定义域）成立。"""
+    return not (73.66 < lng < 135.05 and 3.86 < lat < 53.55)
+
+
+def gcj02_to_bd09(lng: float, lat: float) -> tuple[float, float]:
+    """GCJ-02 -> BD-09。返回 ``(lng, lat)`` —— **经度在前**，跟上图那套一致。
+
+    公式是百度官方示例的直译：先按极坐标把点转 0.00002 弧度 + 0.000003 弧度，
+    再加固定偏移 ``(+0.0065, +0.006)``。这就是那 900 m 的来源。
+    """
+    lng_f, lat_f = float(lng), float(lat)
+    if _outside_china(lng_f, lat_f):
+        return lng_f, lat_f
+    z = math.sqrt(lng_f * lng_f + lat_f * lat_f) + 0.00002 * math.sin(lat_f * _X_PI)
+    theta = math.atan2(lat_f, lng_f) + 0.000003 * math.cos(lng_f * _X_PI)
+    return z * math.cos(theta) + 0.0065, z * math.sin(theta) + 0.006
+
+
+def bd09_to_gcj02(lng: float, lat: float) -> tuple[float, float]:
+    """BD-09 -> GCJ-02（官方逆变换，误差在 1 m 内，够画图）。
+
+    先减固定偏移、再做反向的极坐标修正。**顺序反了就错**：
+    先转极坐标再减偏移，结果会偏十几米 —— 这种偏差在城市级别看不出来。
+    """
+    lng_f, lat_f = float(lng), float(lat)
+    if _outside_china(lng_f, lat_f):
+        return lng_f, lat_f
+    x = lng_f - 0.0065
+    y = lat_f - 0.006
+    z = math.sqrt(x * x + y * y) - 0.00002 * math.sin(y * _X_PI)
+    theta = math.atan2(y, x) - 0.000003 * math.cos(x * _X_PI)
+    return z * math.cos(theta), z * math.sin(theta)
+
+
+def _bd_pair_to_gcj(location: Any) -> dict[str, float] | None:
+    """``{"lat": .., "lng": ..}``（BD-09）-> 同形状的 GCJ-02；缺字段返回 ``None``。"""
+    if not isinstance(location, dict):
+        return None
+    try:
+        lat = float(location["lat"])
+        lng = float(location["lng"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    gcj_lng, gcj_lat = bd09_to_gcj02(lng, lat)
+    return {"lat": round(gcj_lat, 6), "lng": round(gcj_lng, 6)}
+
+
+def _gcj_pair_to_bd_text(text: Any) -> str:
+    """``"纬度,经度"``（GCJ-02）-> 同样的字符串（BD-09）。
+
+    解析不了就**原样返回**：让百度自己去报参数错，比在这里猜一个点强。
+    """
+    raw = str(text or "").strip()
+    parts = raw.split(",")
+    if len(parts) != 2:
+        return raw
+    try:
+        lat = float(parts[0])
+        lng = float(parts[1])
+    except (TypeError, ValueError):
+        return raw
+    bd_lng, bd_lat = gcj02_to_bd09(lng, lat)
+    return f"{bd_lat:.6f},{bd_lng:.6f}"
+
 
 #: ``status`` -> 人能懂的一句话。**全项目唯一一份**，
 #: 体检脚本 ``scripts/probe_map_key.py`` 直接 import，避免两边各写一套。
@@ -320,8 +411,9 @@ def check_status(payload: Any) -> tuple[str, str]:
 def _normalize_geocode(payload: dict[str, Any]) -> dict[str, Any]:
     """把 ``geocoding/v3`` 的结果收成腾讯 ``geocoder/v1`` 的形状。
 
-    两家的坐标都装在 ``result.location.{lat,lng}``，键名一致，所以这里只做两件事：
-    确保是 float、把百度的 ``level``（"门牌号"/"道路"）换个名字留着给模型看。
+    两家的坐标都装在 ``result.location.{lat,lng}``，键名一致，所以这里只做三件事：
+    确保是 float、**把 BD-09 换成 GCJ-02**（百度不接受 ``ret_coordtype``，见模块开头）、
+    把百度的 ``level``（"门牌号"/"道路"）换个名字留着给模型看。
     """
     result = payload.get("result") or {}
     location = result.get("location") or {}
@@ -330,9 +422,11 @@ def _normalize_geocode(payload: dict[str, Any]) -> dict[str, Any]:
         # 百度偶尔返回 status=0 但没有坐标：当成"没有匹配"交给上层，而不是编一个点。
         return {"status": 0, "result": {}}
 
-    normalized: dict[str, Any] = {
-        "location": {"lat": float(lat), "lng": float(lng)},
-    }
+    point = _bd_pair_to_gcj({"lat": lat, "lng": lng})
+    if point is None:
+        return {"status": 0, "result": {}}
+
+    normalized: dict[str, Any] = {"location": point}
     level = str(result.get("level") or "").strip()
     if level:
         normalized["level"] = level
@@ -352,7 +446,7 @@ def geocode(
     这个函数只管"拿到没拿到 JSON、结构对不对"，不管"业务上成不成功"。
     """
     payload, error = _call(
-        GEOCODE_URL, {"address": str(address), "ret_coordtype": "gcj02"}, session
+        GEOCODE_URL, {"address": str(address), "ret_coordtype": "bd09ll"}, session
     )
     if error or payload is None:
         return payload, error
@@ -370,16 +464,17 @@ def reverse_geocode(
     字典按城市归并、机场检索要 ``region(城市)``，都缺不了这一环。靠前端传城市
     只能覆盖起点（会话城市），目的地那一端拿不到。
 
-    入参是 **GCJ-02**（与项目内部口径一致），百度原生要 BD-09，靠
-    ``ret_coordtype=gcj02`` 让它自己换算 —— **不要在前端再转一次**。
+    入参是 **GCJ-02**（与项目内部口径一致），百度只要 BD-09，所以先
+    ``gcj02_to_bd09`` 再发 —— **别指望 ``coord_type`` 参数**，它对地理编码无效。
 
     返回 ``{"status": 0, "result": {"city": "深圳市", "province": "广东省",
     "district": "南山区", "address": "..."}}``。城市名**原样保留"市"后缀**，
     剥后缀是调用方的事（``深圳市`` 与 ``深圳`` 在 12306 字典里写法不同）。
     """
+    bd_lng, bd_lat = gcj02_to_bd09(float(lng), float(lat))
     payload, error = _call(
         REVERSE_URL,
-        {"location": f"{float(lat):.6f},{float(lng):.6f}", "ret_coordtype": "gcj02"},
+        {"location": f"{bd_lat:.6f},{bd_lng:.6f}", "ret_coordtype": "bd09ll"},
         session,
     )
     if error or payload is None:
@@ -433,11 +528,14 @@ def _normalize_poi(payload: dict[str, Any]) -> dict[str, Any]:
         title = str(raw.get("name") or "").strip()
         if not title:
             continue
+        point = _bd_pair_to_gcj({"lat": lat, "lng": lng})
+        if point is None:
+            continue
 
         item: dict[str, Any] = {
             "title": title,
             "address": str(raw.get("address") or "").strip(),
-            "location": {"lat": float(lat), "lng": float(lng)},
+            "location": point,
             "category": str(detail.get("tag") or detail.get("type") or "").strip(),
             "ad_info": {
                 "city": str(raw.get("city") or "").strip(),
@@ -479,7 +577,7 @@ def poi_search(
         "page_size": max(1, min(int(page_size), 20)),
         "page_num": max(0, int(page_index) - 1),
         "scope": 2,
-        "ret_coordtype": "gcj02",
+        "ret_coordtype": "bd09ll",
     }
     payload, error = _call(PLACE_URL, params, session)
     if error or payload is None:
@@ -669,9 +767,8 @@ def route(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """算两点之间的路线。``origin`` / ``destination`` 是 ``"纬度,经度"`` 字符串。
 
-    传 ``coord_type=gcj02`` 表示"我给你的坐标是 GCJ-02"，``ret_coordtype=gcj02``
-    表示"返回的坐标也要 GCJ-02"。两个都要传 —— 只传一个会让入参或出参其中一头
-    变成 BD-09，而**这种错误不会报错，只会给出偏移几百米的位置**。
+    内部口径是 GCJ-02，而百度只认 BD-09：两端先换算，``coord_type`` 明写 ``bd09``。
+    结果是**距离与耗时**，不含坐标，所以出参不用再换回来（几何在 ``route_path``）。
     """
     url = DIRECTION_URLS.get(mode)
     if url is None:
@@ -680,10 +777,10 @@ def route(
     payload, error = _call(
         url,
         {
-            "origin": origin,
-            "destination": destination,
-            "coord_type": "gcj02",
-            "ret_coordtype": "gcj02",
+            "origin": _gcj_pair_to_bd_text(origin),
+            "destination": _gcj_pair_to_bd_text(destination),
+            "coord_type": "bd09ll",
+            "ret_coordtype": "bd09ll",
         },
         session,
     )
@@ -705,7 +802,11 @@ PATH_MODES: tuple[str, ...] = ("driving", "walking", "riding")
 
 
 def parse_path(text: Any) -> list[dict[str, float]]:
-    """把 ``steps[].path`` 解析成 ``[{"lat": .., "lng": ..}, ...]``（GCJ-02）。
+    """把 ``steps[].path`` 解析成 ``[{"lat": .., "lng": ..}, ...]``。
+
+    注意这里**只是解析，不做坐标系换算**：百度吐的是 BD-09，换回 GCJ-02 在
+    ``route_path`` 里做（也就是唯一知道"这段几何从哪来"的地方）。
+    单独一个函数的好处是它纯粹、可离线断言，坏点也能逐点丢掉。
 
     ## 两个"不报错、但整条线都错"的陷阱
 
@@ -786,10 +887,10 @@ def route_path(
     payload, error = _call(
         url,
         {
-            "origin": origin,
-            "destination": destination,
-            "coord_type": "gcj02",
-            "ret_coordtype": "gcj02",
+            "origin": _gcj_pair_to_bd_text(origin),
+            "destination": _gcj_pair_to_bd_text(destination),
+            "coord_type": "bd09ll",
+            "ret_coordtype": "bd09ll",
         },
         session,
     )
@@ -804,7 +905,10 @@ def route_path(
             continue
         for step in raw.get("steps") or []:
             if isinstance(step, dict):
-                points.extend(parse_path(step.get("path")))
+                for point in parse_path(step.get("path")):
+                    shifted = _bd_pair_to_gcj(point)
+                    if shifted is not None:
+                        points.append(shifted)
         if points:
             # 只画第一条方案：几条备选叠在一起会变成一团乱线
             break

@@ -40,3 +40,4 @@ Thumbs.db
 
 # 课程材料（老师的 PPT，不公开）
 agent_first_meeting.pdf
+data/*.db.bak-*

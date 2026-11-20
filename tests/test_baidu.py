@@ -188,18 +188,91 @@ def test_path_available_only_counts_providers_that_can_draw(monkeypatch):
 
 
 # ----------------------------------------------------------------------
+# 〇、BD-09 <-> GCJ-02：**唯一的换乘站**
+# ----------------------------------------------------------------------
+
+
+def _meters(a: tuple[float, float], b: tuple[float, float]) -> float:
+    """两点球面距离（米）。只给用例用，不做投影。"""
+    import math
+
+    (lat1, lng1), (lat2, lng2) = a, b
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lng2 - lng1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371000 * math.asin(math.sqrt(h))
+
+
+def test_the_offset_is_real_and_about_a_kilometre():
+    """BD-09 与 GCJ-02 在深圳这一带差 700-900 m —— 这就是"公园跑到海里"的量级。
+
+    这条用例存在的意义：**别把换算当装饰**。少了这一步不会报错，只会整体偏移。
+    """
+    gcj = (22.522063, 113.947949)
+    bd_lng, bd_lat = _baidu.gcj02_to_bd09(gcj[1], gcj[0])
+    assert _meters(gcj, (bd_lat, bd_lng)) == pytest.approx(800, abs=180)
+    # 方向固定：BD-09 一定在 GCJ-02 的东北侧（经度、纬度都更大）
+    assert bd_lat > gcj[0] and bd_lng > gcj[1]
+
+
+def test_round_trip_lands_within_a_meter():
+    """换过去再换回来必须回到原点；偏移量的逆运算写反是很常见的错。"""
+    for lat, lng in [(22.5375, 113.9733), (39.9163, 116.3972), (30.6598, 104.0633)]:
+        bd_lng, bd_lat = _baidu.gcj02_to_bd09(lng, lat)
+        back_lng, back_lat = _baidu.bd09_to_gcj02(bd_lng, bd_lat)
+        assert _meters((lat, lng), (back_lat, back_lng)) < 1.0
+
+
+def test_outside_china_is_left_alone():
+    """公式只在国内成立；境外的点原样返回，不要凭空加偏移。"""
+    assert _baidu.gcj02_to_bd09(139.7671, 35.6812) == (139.7671, 35.6812)
+    assert _baidu.bd09_to_gcj02(139.7671, 35.6812) == (139.7671, 35.6812)
+
+
+def test_route_pair_text_is_parsed_leniently():
+    """``"纬度,经度"`` 解析不了就原样发出去 —— 让百度报参数错，别在这里猜一个点。"""
+    assert _baidu._gcj_pair_to_bd_text("30.6,104.0").startswith("30.60")
+    assert _baidu._gcj_pair_to_bd_text("乱写的") == "乱写的"
+    assert _baidu._gcj_pair_to_bd_text(None) == ""
+    assert _baidu._gcj_pair_to_bd_text("1,2,3") == "1,2,3"
+
+
+def test_baidu_never_asks_for_gcj02_coordinates():
+    """不许再回头去要 ``gcj02`` —— 百度不认，写回去等于把偏移再吃一遍。
+
+    这条是给未来的人看的：文档里"传 ret_coordtype=gcj02 就能拿 GCJ-02"的说法
+    曾经存在很久且看起来完全合理，只有拿已知地点往返验证才会发现它是假的。
+    """
+    import inspect
+
+    source = inspect.getsource(_baidu)
+    assert '"ret_coordtype": "gcj02"' not in source
+    assert '"coord_type": "gcj02"' not in source
+    assert '"bd09ll"' in source
+
+
+# ----------------------------------------------------------------------
 # 二、地理编码归一化
 # ----------------------------------------------------------------------
 
 
-def test_geocode_keeps_lat_lng_and_asks_for_gcj02(monkeypatch):
+def test_geocode_converts_bd09_back_to_gcj02(monkeypatch):
+    """百度吐的是 BD-09（``ret_coordtype`` 对它无效），这一层必须换回 GCJ-02。
+
+    反例值得记一笔：不换算时同一地点在图上偏约 900 m 东北。城市级别看不出来，
+    贴到海岸线才露馅 ——"深圳湾公园"明明在绿道上，画出来却在海里 500 m。
+    """
     session = _patch(monkeypatch, [("geocoding/v3", GEOCODE_OK)])
     payload, error = _baidu.geocode("成都宽窄巷子")
     assert error is None
     assert _baidu.check_status(payload) == ("", "")
 
     location = payload["result"]["location"]
-    assert (location["lat"], location["lng"]) == (30.6691, 104.0632)
+    # 30.6691/104.0632 是百度给的 BD-09；换回 GCJ-02 应当是 30.6629/104.0568
+    assert location["lat"] == pytest.approx(30.6629, abs=5e-4)
+    assert location["lng"] == pytest.approx(104.0568, abs=5e-4)
+    assert (location["lat"], location["lng"]) != (30.6691, 104.0632), "不许原样透传"
     # level / confidence 留着给模型看（"门牌号"比"城市"可信）
     assert payload["result"]["level"] == "门牌号"
     assert payload["result"]["confidence"] == 70
@@ -207,8 +280,8 @@ def test_geocode_keeps_lat_lng_and_asks_for_gcj02(monkeypatch):
     params = session.calls[0]["params"]
     assert params["ak"] == "fake-baidu-ak"
     assert params["output"] == "json"
-    # **必须显式要 GCJ-02**：不带这个参数，百度默认返回 BD-09，偏移几百米且不报错
-    assert params["ret_coordtype"] == "gcj02"
+    # 明写 bd09：万一哪天百度真开始认这个开关，我们也还是对的
+    assert params["ret_coordtype"] == "bd09ll"
 
 
 def test_geocode_without_location_returns_empty_result(monkeypatch):
@@ -236,7 +309,9 @@ def test_poi_renames_results_to_data(monkeypatch):
     assert item["title"] == "成都宽窄巷子亚朵酒店"
     assert item["tel"] == "028-88886666"
     assert item["category"] == "经济型酒店"
-    assert item["location"] == {"lat": 30.6695, "lng": 104.0551}
+    assert item["location"]["lat"] == pytest.approx(30.6632, abs=5e-4)
+    assert item["location"]["lng"] == pytest.approx(104.0487, abs=5e-4)
+    assert item["location"] != {"lat": 30.6695, "lng": 104.0551}, "BD-09 不许原样透传"
     assert item["ad_info"] == {"city": "成都市", "district": "青羊区"}
     assert payload["total"] == 2
 
@@ -252,7 +327,7 @@ def test_poi_translates_boundary_to_region(monkeypatch):
     # 百度 page_num **从 0 开始**，调用方传的是 1-based
     assert params["page_num"] == 1
     assert params["scope"] == 2, "scope=2 才有 detail_info.tag（category 的来源）"
-    assert params["ret_coordtype"] == "gcj02"
+    assert params["ret_coordtype"] == "bd09ll"
 
 
 def test_poi_rejects_empty_region():
@@ -292,10 +367,10 @@ def test_route_converts_seconds_to_minutes(monkeypatch, mode):
     assert routes[1]["duration"] == 31, "1860 秒应当是 31 分钟"
 
     params = session.calls[0]["params"]
-    # 两个都要传：只传一个会让入参或出参其中一头变 BD-09
-    assert params["coord_type"] == "gcj02"
-    assert params["ret_coordtype"] == "gcj02"
-    assert params["origin"] == "30.630,104.142"
+    # 入参先换成 BD-09，再明写 bd09 —— 两头对齐，谁也不用猜百度认不认这个开关
+    assert params["coord_type"] == "bd09ll"
+    assert params["ret_coordtype"] == "bd09ll"
+    assert params["origin"] == "30.636189,104.148465"
 
 
 def test_route_rejects_unknown_mode():
@@ -419,7 +494,7 @@ def test_find_stay_works_with_baidu_only(monkeypatch):
     assert data.get("stays"), f"应当有候选，实际: {data}"
     first = data["stays"][0]
     assert first["name"] == "成都宽窄巷子亚朵酒店"
-    assert first["location"]["lat"] == 30.6695
+    assert first["location"]["lat"] == pytest.approx(30.6632, abs=5e-4)
     assert data["source"] == "baidu_lbs"
 
 
@@ -488,7 +563,8 @@ def test_downsample_keeps_first_and_last():
     assert _baidu.downsample_path(points[:5], limit=40) == points[:5]
 
 
-def test_route_path_returns_geometry_and_asks_for_gcj02(monkeypatch):
+def test_route_path_returns_gcj02_geometry(monkeypatch):
+    """折线出参要换回 GCJ-02：百度给的是 BD-09，前端只做最后一次 GCJ->BD。"""
     session = _patch(monkeypatch, [("directionlite/v1/driving", ROUTE_WITH_PATH)])
     payload, error = _baidu.route_path("driving", "30.6598,104.0633", "30.6620,104.0660")
     assert error is None
@@ -496,13 +572,16 @@ def test_route_path_returns_geometry_and_asks_for_gcj02(monkeypatch):
 
     points = payload["result"]["path"]
     assert len(points) == 4
-    assert points[0] == {"lat": 30.6598, "lng": 104.0633}
+    # 样本里的 104.0633,30.6598 是百度原样的 BD-09；出参必须是它的 GCJ-02
+    assert points[0]["lat"] == pytest.approx(30.653599, abs=1e-5)
+    assert points[0]["lng"] == pytest.approx(104.056852, abs=1e-5)
+    assert points[0] != {"lat": 30.6598, "lng": 104.0633}, "BD-09 不许原样透传"
 
     params = session.calls[0]["params"]
-    assert params["coord_type"] == "gcj02"
-    assert params["ret_coordtype"] == "gcj02"
-    # 入参是 lat,lng（与 path 的 lng,lat 相反）——原样透传，不做"聪明"的重排
-    assert params["origin"] == "30.6598,104.0633"
+    assert params["coord_type"] == "bd09ll"
+    assert params["ret_coordtype"] == "bd09ll"
+    # 入参是 lat,lng（与 path 的 lng,lat 相反）——先换成 BD-09，顺序不变
+    assert params["origin"] == "30.665907,104.069769"
 
 
 def test_route_path_without_steps_returns_empty_list(monkeypatch):
