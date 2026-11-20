@@ -13,9 +13,14 @@
  * 4. **先画示意线，再换成真实道路**：真实折线逐段从 /api/route_path 取，
  *    取不到就留着虚线示意，一段失败不影响其他段。
  * 5. **一段交通方式一条线、一个颜色**：步行绿、驾车蓝、公交紫、地铁橙、
- *    高铁玫红、航班青。公交从 /api/transit_path 拿逐段几何后拆开画，
- *    沿线站点打点、换乘打环点；高铁与航班是跨城的，直接连直线。
- * 6. **标签是 DOM 不是 Label**：BMapGL.Label 被 removeOverlay 后 div 会残留，
+ *    高铁玫红、航班青。市内公交从 /api/transit_path 拿逐段几何后拆开画，
+ *    沿线站点打点、换乘打环点。
+ * 6. **跨城不取地图厂商的铁路/航路**：高铁与航班的线路几何没有任何可靠来源
+ *    （腾讯的公交库在跨城时会给城际铁路，画出来是市内地铁的形状）。所以跨城段
+ *    改问 /api/intercity：站点取自 12306 / 机场 POI，中间**只连一条直线**，
+ *    两端各接一段真实的市内公交路线 —— 地图上是"起点 → 高铁站 → 高铁站 → 终点"
+ *    完整的三段，而不是一条悬在两城之间的线。
+ * 7. **标签是 DOM 不是 Label**：BMapGL.Label 被 removeOverlay 后 div 会残留，
  *    重画几次就叠出好几个同样的标签。DOM + pointToPixel 才是这版 SDK 的正解。
  *
  * 合规：只使用百度地图（国内持证地图源），不引入 Google / Mapbox / OSM；
@@ -68,9 +73,12 @@
     flight: { color: "#0891b2", weight: 5 }     // 航班
   };
 
-  /* 跨城的方式：接口给不出"沿铁路 / 沿航路"的几何，硬画折线只会在两座城市
-     之间抖出一堆锯齿。这两种**直接连直线** —— 用户要的是"从哪到哪"，
-     不是"轨道怎么拐弯"。 */
+  /* 跨城的方式：**中间那段只连直线**。
+   *
+   * 不是因为"取不到几何就凑合"，而是因为跨城铁路/航路本来就没有可靠数据源：
+   * 腾讯的公交库在跨城时会返回城际铁路（画出来是市内地铁的形状），百度只给
+   * 距离耗时。用户要看的是"从深圳北到北京西"，不是"铁轨怎么拐弯"。
+   * 站点与时刻改由 /api/intercity 取自 12306，两端接驳仍是真实公交几何。 */
   var STRAIGHT_MODES = { rail: 1, flight: 1 };
 
   var X_PI = (Math.PI * 3000) / 180;
@@ -102,6 +110,11 @@
      与 pathCache 分开存：一个是一个数组，一个是"数组的数组 + 站点"，
      混在同一个字典里，取用方每次都要判断"这个是点还是段"。 */
   var transitCache = {};
+  /* 跨城段的班次信息：段 key -> {option, timing, access, egress}。
+     与几何分开存：几何是"画什么"，这一份是"卡片上写几点的车、几点该出发"。
+     抽屉里那张卡片要靠它才说得清"赶不赶得上"。 */
+  var tripCache = {};
+  var tripCb = null;
   var ro = null;
   var roTimer = 0;
   var tilesOk = false;
@@ -435,6 +448,10 @@
         if (!el || !el.offsetWidth) return;      // 面板收起/抽屉关闭：什么都别做
         if (!map && st.pending) { show(st.pending); return; }
         resize();
+        // 面板被拖宽/窗口变化后，**地图的可见区也变了**：不重新全览的话，
+        // 原来的"抽屉以上正中"会变成偏在左半边（实测拖宽后整条路线歪到左边）。
+        // 用户自己拖过地图（autoFit = false）就不动他的视野。
+        if (autoFit) fitAll();
       }, 140);
     });
     ro.observe(host);
@@ -805,27 +822,42 @@
    *  中间站只打点不写字 —— 一条地铁五站还好，跨省高铁三十几站，
    *  全写出来地图就成电话簿了。 */
   function drawStations(leg, style) {
-    var stops = leg.stops || [];
-    if (!stops.length) return;
-    var labelAll = stops.length <= 8;
-    var ends = {};
-    if (leg.from_stop) ends[q(leg.from_stop.lat) + "," + q(leg.from_stop.lng)] = 1;
-    if (leg.to_stop) ends[q(leg.to_stop.lat) + "," + q(leg.to_stop.lng)] = 1;
-
-    stops.forEach(function (s) {
+    // 上车点/下车点在 `from_stop` / `to_stop`，**跨城段没有中途站**（12306 只给
+    // 上车站与下车站，机场同理）。所以上下车点必须单独画 —— 否则"深圳北站、
+    // 北京西站、机场"一个都不会出现在图上，而这正是跨城段最该让人看见的东西。
+    var list = [];
+    var seen = {};
+    [leg.from_stop, leg.to_stop].forEach(function (s) {
+      if (!s || !isFinite(s.lat) || !isFinite(s.lng)) return;
       var key = q(s.lat) + "," + q(s.lng);
-      var big = !!ends[key];
+      if (seen[key]) return;
+      seen[key] = 1;
+      list.push({ name: s.name, lat: s.lat, lng: s.lng, big: true });
+    });
+
+    var stops = leg.stops || [];
+    stops.forEach(function (s) {
+      if (!s || !isFinite(s.lat) || !isFinite(s.lng)) return;
+      var key = q(s.lat) + "," + q(s.lng);
+      if (seen[key]) return;          // 上下车点已经画过了，别叠第二颗
+      seen[key] = 1;
+      list.push({ name: s.name, lat: s.lat, lng: s.lng, big: false });
+    });
+    if (!list.length) return;
+
+    var labelAll = list.length <= 8;
+    list.forEach(function (s) {
       var pt = toPoint(s.lat, s.lng);
-      var size = big ? -5 : -4;
+      var size = s.big ? -5 : -4;
       addPin(
-        '<span class="route-station' + (big ? " big" : "") + '" style="border-color:' +
+        '<span class="route-station' + (s.big ? " big" : "") + '" style="border-color:' +
           style.color + '"></span>',
         pt,
         size,
         size
       );
       if (!s.name) return;
-      if (!labelAll && !big) return;
+      if (!labelAll && !s.big) return;
       addPin(esc(s.name), pt, 6, -7, "route-station-name");
     });
   }
@@ -834,6 +866,9 @@
    *  实心点是"沿线经过的站"，环点是"在这里换车" —— 两种含义不能长一样。 */
   function markTransfers(rides) {
     for (var k = 0; k + 1 < rides.length; k += 1) {
+      // 跨城段的两端不是"市内换乘"：那里是进站/出站，画空心环点会跟车站圆点
+      // 叠在一起，还会让人以为要在站台上换一条地铁线。
+      if (STRAIGHT_MODES[rides[k].vehicle] || STRAIGHT_MODES[rides[k + 1].vehicle]) continue;
       var off = rides[k].to_stop;
       if (!off || !isFinite(off.lat) || !isFinite(off.lng)) continue;
       addPin(
@@ -848,7 +883,11 @@
   /** 一段公交方案：**一段交通方式一条线**。
    *  以前这里整段画一根紫色虚线 —— 因为接口只给换乘汇总、没有坐标。
    *  现在有逐段几何了（/api/transit_path），就该拆开画：步行绿、公交紫、
-   *  地铁橙、高铁玫红，换乘点用环点标出来。 */
+   *  地铁橙、高铁玫红，换乘点用环点标出来。
+   *
+   *  跨城段（高铁/航班）用**虚线**：它本来就不是一段可以照着走的路，
+   *  而是一条"从深圳北到北京西"的示意连线。虚线在这里表示"这一段是直连的
+   *  示意"，颜色仍按交通方式区分。 */
   function drawTransitSeg(seg, i) {
     var legs = transitCache[seg.key] || [];
     var rides = [];
@@ -858,14 +897,16 @@
       var isWalk = leg.kind !== "ride";
       var kind = isWalk ? "walk" : (leg.vehicle || "bus");
       var style = LEG[kind] || LEG.bus;
+      var hop = !!STRAIGHT_MODES[kind];
 
-      var points = STRAIGHT_MODES[kind] ? straightLeg(leg) : legPoints(leg);
+      var points = hop ? straightLeg(leg) : legPoints(leg);
       if (points.length < 2) points = straightLeg(leg);
       if (points.length < 2) return;
 
       pushLine(points, style, i, {
         // 步行是细线，再包一圈白边就跟主线糊成一条了
         noCasing: isWalk,
+        dashed: hop,
         opacity: isWalk ? 0.9 : 0.95
       });
       drawn += 1;
@@ -893,10 +934,11 @@
       ? pts.map(function (p) { return toPoint(p.lat, p.lng); })
       : [toPoint(seg.from.lat, seg.from.lng), toPoint(seg.to.lat, seg.to.lng)];
 
-    // 跨城段直接直线，且**画实线**：虚线在这张图上的含义是"没取到真实路线"，
-    // 跟"本来就是两城之间一条直线"是两件事，不能共用一个视觉符号。
+    // 跨城段：**直虚线**。它不是一段能照着走的路，只是"从深圳北到北京西"
+    // 这条示意连线，所以用虚线；但保持满不透明 + 本方式的颜色，跟"没取到路线"
+    // 的浅色兜底虚线区分开（那种是半透明的细线，并且状态条会说明原因）。
     if (STRAIGHT_MODES[seg.mode]) {
-      pushLine(points, style, i, { opacity: 0.95 });
+      pushLine(points, style, i, { dashed: true, opacity: 0.95 });
       return;
     }
 
@@ -933,7 +975,9 @@
     });
 
     st.segs.forEach(function (seg, i) {
-      if (seg.mode === "transit" && transitCache[seg.key]) {
+      // 有逐段几何就按段画（公交的步行/地铁，跨城的接驳/高铁/接驳）；
+      // 没有才退回"两端一条线"。
+      if (transitCache[seg.key]) {
         drawTransitSeg(seg, i);
         return;
       }
@@ -988,6 +1032,119 @@
     return pts;
   }
 
+  /** 墨卡托纵坐标（纬度 -> 无量纲）。像素 y 与它成线性关系。 */
+  function merc(latDeg) {
+    var r = (latDeg * Math.PI) / 180;
+    return Math.log(Math.tan(Math.PI / 4 + r / 2));
+  }
+
+  /** 反墨卡托（无量纲 -> 纬度）。 */
+  function invMerc(m) {
+    return ((2 * Math.atan(Math.exp(m)) - Math.PI / 2) * 180) / Math.PI;
+  }
+
+  /** 抽屉此刻**实际**占了多高（像素）。
+   *
+   *  `setBottomInset` 是渲染抽屉之后才传进来的，而且只在"变了 2px 以上"时生效；
+   *  面板第一次显示时它可能还是默认的 240，抽屉却已经是 480 —— 于是"可见区"
+   *  算大了一倍，整条路线被放大到钻进抽屉底下。现场量 offsetHeight 最准。 */
+  function currentInset() {
+    var sheet = document.getElementById("route-sheet");
+    if (sheet) {
+      var h = sheet.offsetHeight || 0;
+      if (h > 0) return h;
+    }
+    return Math.max(0, insetBottom);
+  }
+
+  /** 抽屉以上那块"真正看得见"的像素区域（容器坐标）。
+   *  顶部 56 让开状态条，底部让开抽屉；左右各留 24，圆点与站名不至于贴边。 */
+  function visibleBox(W, H) {
+    var top = 56;
+    var bottom = Math.max(top + 120, H - currentInset() - 40);
+    return { top: top, bottom: bottom, left: 24, right: Math.max(24 + 80, W - 24) };
+  }
+
+  /** 一组点当前的像素包围盒（`null` = 一个点都投不出来）。 */
+  function pixelBox(pts) {
+    if (!map) return null;
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    pts.forEach(function (p) {
+      var px = null;
+      try { px = map.pointToPixel(p); } catch (e) { px = null; }
+      if (!px || !isFinite(px.x) || !isFinite(px.y)) return;
+      if (px.x < minX) minX = px.x;
+      if (px.x > maxX) maxX = px.x;
+      if (px.y < minY) minY = px.y;
+      if (px.y > maxY) maxY = px.y;
+    });
+    if (!isFinite(minX)) return null;
+    return { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
+  }
+
+  /** 把一组点摆进"抽屉以上"那块可见区。
+   *
+   *  做法：**先造一个比内容更大的取景框，再交给 `setViewport`**。
+   *  setViewport 会把整个框塞进容器，框内的内容就自然落在框该在的位置 ——
+   *  上边留 56px 让开状态条、下边留"抽屉高度 + 40"、左右各 24px。
+   *
+   *  为什么绕这么一圈（三条都是实测踩出来的）：
+   *  1. `setViewport` 的 `margins` 这版 SDK **完全不认**：传 `[56,24,490,24]`
+   *     与不传，中心与缩放一模一样（见 `.tmp-pytest/margin_probe.py`）。
+   *  2. `setZoom` / `setCenter` **异步生效**，同一帧里 `getZoom`/`pointToPixel`
+   *     还是旧值；想"量了再调"永远差半步，调两次就是把视野抖两下。
+   *  3. `pixelToPoint` 与 `pointToPixel` 不是同一套坐标（拿屏幕像素喂进去，
+   *     中心会差半屏）。
+   *  只有 `setViewport` 是"说一次就到位"，所以只让它干活：把留白折成经纬度
+   *  加进框里，缩放与居中一次算完。 */
+  function fitVisible(pts) {
+    if (!map || !pts.length) return;
+    var size = null;
+    try { size = map.getSize(); } catch (e) { size = null; }
+    var W = size ? Number(size.width) : 0;
+    var H = size ? Number(size.height) : 0;
+    if (!W || !H) {
+      try { map.setViewport(pts); } catch (e) { /* ignore */ }
+      return;
+    }
+
+    var box = visibleBox(W, H);
+    var availW = Math.max(80, box.right - box.left);
+    var availH = Math.max(80, box.bottom - box.top);
+
+    // 内容包围盒：经度直接比，纬度换成墨卡托再比（否则高纬度会被拉长）
+    var minLng = Infinity, maxLng = -Infinity, minM = Infinity, maxM = -Infinity;
+    pts.forEach(function (p) {
+      var lng = Number(p.lng), lat = Number(p.lat);
+      if (!isFinite(lng) || !isFinite(lat)) return;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+      var m = merc(lat);
+      if (m < minM) minM = m;
+      if (m > maxM) maxM = m;
+    });
+    if (!isFinite(minLng) || !isFinite(minM)) return;
+
+    var lngSpan = Math.max(1e-7, maxLng - minLng);
+    var mSpan = Math.max(1e-9, maxM - minM);
+    // 四周留白按"像素占比"折成度数：内容占 availW/availH 像素，
+    // 留白 px 对应 lngSpan * px / availW
+    var padL = (box.left / availW) * lngSpan;
+    var padR = ((W - box.right) / availW) * lngSpan;
+    var padT = (box.top / availH) * mSpan;
+    var padB = ((H - box.bottom) / availH) * mSpan;
+
+    var frame = [
+      toPoint(invMerc(maxM + padT), maxLng + padR),
+      toPoint(invMerc(minM - padB), minLng - padL)
+    ];
+    try {
+      map.setViewport(frame.concat(pts));
+    } catch (e) {
+      try { map.setViewport(pts); } catch (e2) { /* ignore */ }
+    }
+  }
+
   function fitAll() {
     if (!map) return;
     var pts = pathPoints();
@@ -996,13 +1153,7 @@
       return;
     }
     autoFit = true;
-    // 下方留出抽屉高度，否则"整条路线"有一半压在卡片底下
-    var margins = [56, 24, Math.round(insetBottom) + 40, 24];
-    try {
-      map.setViewport(pts, { margins: margins });
-    } catch (e) {
-      try { map.setViewport(pts); } catch (e2) { /* ignore */ }
-    }
+    fitVisible(pts);
   }
 
   function focusSegment(i) {
@@ -1015,9 +1166,7 @@
     // 否则点第二张卡片只会框住其中一小截。
     var pts = segPointsOf(seg);
     if (!pts.length) return;
-    try {
-      map.setViewport(pts, { margins: [56, 24, Math.round(insetBottom) + 40, 24] });
-    } catch (e) { /* ignore */ }
+    fitVisible(pts);
   }
 
   /* ------------------------------------------------------------------ */
@@ -1083,9 +1232,44 @@
       .catch(function () { return { legs: null, reason: "network_error" }; });
   }
 
-  /** 按段的出行方式选通路：公交要结构（legs），其余要一串点（points）。 */
+  /** 取一段**跨城**（高铁/航班）的全程：两端市内接驳 + 城际直线。
+   *
+   *  为什么不走 `/api/route_path` 或 `/api/transit_path`：
+   *  地图厂商没有铁路时刻表，跨城公交还会把城际铁路画成市内地铁的形状。
+   *  `/api/intercity` 用 12306 的车站与时刻（航班用机场位置），中间只连直线。
+   *
+   *  返回里多带一个 `trip`（班次与"须几点出发"），供抽屉卡片使用。 */
+  function fetchIntercity(seg) {
+    var url =
+      "/api/intercity?mode=" + encodeURIComponent(seg.mode) +
+      "&from=" + encodeURIComponent(fix(seg.from.lat) + "," + fix(seg.from.lng)) +
+      "&to=" + encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng)) +
+      (seg.date ? "&date=" + encodeURIComponent(seg.date) : "");
+
+    return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (res) {
+        if (!res.ok) return { legs: null, reason: "http_" + res.status };
+        return res.json();
+      })
+      .then(function (data) {
+        if (!data) return { legs: null, reason: "unexpected_response" };
+        if (data.ok && Array.isArray(data.legs) && data.legs.length) {
+          return { legs: data.legs, reason: "", trip: data };
+        }
+        return {
+          legs: null,
+          reason: data.reason || "unexpected_response",
+          error: data.error
+        };
+      })
+      .catch(function () { return { legs: null, reason: "network_error" }; });
+  }
+
+  /** 按段的出行方式选通路：公交与跨城要结构（legs），其余要一串点（points）。 */
   function fetchGeom(seg) {
-    return seg.mode === "transit" ? fetchTransit(seg) : fetchPath(seg);
+    if (seg.mode === "transit") return fetchTransit(seg);
+    if (STRAIGHT_MODES[seg.mode]) return fetchIntercity(seg);
+    return fetchPath(seg);
   }
 
   /** 取一段几何，限流/断网时补一次。
@@ -1111,6 +1295,14 @@
     if (reason === "unsupported") return message || "这种出行方式没有折线，已用直线示意";
     if (reason === "network_error") return "路线服务暂时连不上，已用直线示意";
     if (reason === "no_geometry") return "有一段没有可通行道路，已用直线示意";
+    // 跨城的几类失败：车站/车次/机场没落地。**每条都要分出不同的原因**，
+    // 否则用户看到"路线没取到"永远不知道该改日期还是改地点。
+    if (reason === "no_service") return message || "这一天没有直达车次，已用直线示意";
+    if (reason === "date_out_of_window") return "日期超出 12306 预售期，已用直线示意";
+    if (reason === "unknown_city") return message || "没认出两端是哪座城市，已用直线示意";
+    if (reason === "station_point") return message || "车站位置没查到，已用直线示意";
+    if (reason === "airport_point") return message || "机场位置没查到，已用直线示意";
+    if (reason === "same_city") return "两端在同一座城市，请用市内路线";
     return message || "真实路线没取到，已用直线示意";
   }
 
@@ -1131,11 +1323,44 @@
     emit("warn", items.length + " 段路只能画直线：" + detail);
   }
 
+  /** 一段跨城拿到了班次：存起来、通知卡片、并在状态条写"几点发、几点该走"。
+   *
+   *  这是"赶得上吗"落到界面上的唯一一处。**不发 warn 也不发 error 之外的
+   *  模糊话** —— 用户要照着这个时间出门。 */
+  function storeTrip(index, trip) {
+    if (!trip) return;
+    tripCache[index] = trip;
+    if (typeof tripCb === "function") tripCb(index, trip);
+
+    var option = trip.option || {};
+    var timing = trip.timing || {};
+    if (option.code && option.depart) {
+      // 卡片/状态条都要写"次日"：18:25–06:32 不加前缀会被读成当天清晨到
+      var arrive = option.arrive
+        ? "–" + (option.arrive_next_day ? "次日 " : "") + option.arrive
+        : "";
+      var text = option.code + " " + option.depart + arrive + " · " +
+        (option.from_station || "") + " → " + (option.to_station || "");
+      if (timing.must_leave_by) text += " · " + timing.must_leave_by + " 前出发";
+      // 当天出发且"该走了"的时间已经过去：这趟车赶不上，要按错误级别报
+      if (timing.missed) text = option.code + " " + option.depart + arrive + " 已赶不上 · 换更晚的车次";
+      emit(timing.feasible === false ? "error" : "info", text, "trip-" + index);
+    } else if (option.from_station && option.to_station) {
+      emit(
+        "info",
+        "航班 " + option.from_station + " → " + option.to_station +
+          (timing.check_in_minutes ? " · 起飞前 " + timing.check_in_minutes + " 分钟到机场" : ""),
+        "trip-" + index
+      );
+    }
+  }
+
   function upgradePaths(seq) {
     var todo = [];
     st.segs.forEach(function (seg) {
       if (pathCache[seg.key] || transitCache[seg.key]) return;
-      if (STRAIGHT_MODES[seg.mode]) return;    // 跨城直接直线，没有"沿路"的几何可取
+      // 跨城段也要取：它取的不是折线，而是"车站 + 两端接驳"，
+      // 取不到才退回原来的两端直线（drawSegLine 的默认行为）。
       todo.push(seg);
     });
     todo = todo.slice(0, MAX_PATH_FETCH);
@@ -1159,6 +1384,7 @@
         if (out.legs) {
           transitCache[seg.key] = out.legs;
           drawAll();                                // 只重画，**不重新定位**
+          if (out.trip) storeTrip(st.segs.indexOf(seg), out.trip);
         } else if (out.points) {
           pathCache[seg.key] = out.points;
           drawAll();
@@ -1225,6 +1451,7 @@
 
         // 新数据 = 新一轮提示。上一批的"折线没取到"不能挂在新路线上
         st.msgs = [];
+        tripCache = {};
         if (typeof statusCb === "function") statusCb(pickStatus());
 
         st.dataKey = dataKey;
@@ -1298,6 +1525,13 @@
 
     onStatus: function (cb) { statusCb = cb; },
 
+    /** 跨城班次到达时回调 `(index, trip)`。卡片要写"G302 07:55 · 06:10 前出发"，
+     *  而这些数据是异步取回来的 —— 抽屉先渲染、班次后到，只能靠回调补。 */
+    onTrip: function (cb) { tripCb = cb; },
+
+    /** 已到达的班次；抽屉重渲染后用它把文字补回去。 */
+    tripOf: function (i) { return tripCache[i] || null; },
+
     refresh: function () {
       if (!map) { if (st.pending) show(st.pending); return; }
       resize();
@@ -1314,6 +1548,7 @@
       st.pending = null;
       pathCache = {};
       transitCache = {};
+      tripCache = {};
       autoFit = true;
       if (map) {
         // 换会话时连"我的位置"一起清掉：下一个会话重新定位，避免旧点留着
@@ -1332,6 +1567,28 @@
     tilesLoaded: function () { return tilesOk; },
     /** 供调试/用例看：当前位置拿到了没。 */
     hasLocation: function () { return !!me.bd; },
+
+    /** 供调试/用例看全览是怎么算的：可见区、内容包围盒、缩放、中心。
+     *  视野"偏了半屏"这类问题只靠截图猜会绕很久，把中间量摊开最快。 */
+    fitInfo: function () {
+      if (!map) return null;
+      var size = null;
+      try { size = map.getSize(); } catch (e) { size = null; }
+      var W = size ? Number(size.width) : 0;
+      var H = size ? Number(size.height) : 0;
+      var bbox = pixelBox(pathPoints());
+      var c = map.getCenter();
+      return {
+        size: [W, H],
+        sheet: currentInset(),
+        box: W && H ? visibleBox(W, H) : null,
+        bbox: bbox,
+        zoom: map.getZoom(),
+        center: { lat: c.lat, lng: c.lng },
+        insetBottom: insetBottom,
+        autoFit: autoFit
+      };
+    },
     toBd09: gcj02ToBd09,
     wgs84ToGcj02: wgs84ToGcj02
   };

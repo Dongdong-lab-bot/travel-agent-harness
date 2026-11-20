@@ -26,6 +26,7 @@
   var MAX_SEGMENTS = 16;       // 地图上最多画这么多段
   var routeSeenId = null;      // 已读提示用（「路线」标签的红点）
   var lastRouteKey = "";       // 浮层是否需要重绘
+  var lastSegs = [];           // 当前这批分段：班次晚到时按索引回填卡片
   var loadSeq = 0;             // 并发 load 守卫：后发的那次为准
 
   var MODE_CN = {
@@ -322,7 +323,9 @@
         to: { name: p.to.name || "终点", lat: Number(t.lat), lng: Number(t.lng) },
         km: p.distance_meters ? Math.round(p.distance_meters / 100) / 10 : null,
         minutes: p.duration_minutes != null ? Math.round(p.duration_minutes) : null,
-        transfer: p.transfer_count || 0
+        transfer: p.transfer_count || 0,
+        // 跨城要用出行日期查 12306（预售期只有 14 天）；市内段不用，传空即可
+        date: p.date || ""
       });
     });
 
@@ -379,12 +382,15 @@
 
   function renderRouteLayer() {
     var segs = routeSegments();
+    lastSegs = segs;
     var dataKey = segs.length
       ? segs.map(function (s) { return s.artId + "@" + s.key; }).join("|")
       : "empty";
 
     if (window.RouteMap) {
       window.RouteMap.onStatus(routeStatus);
+      // 跨城班次是异步取回来的（12306 + 两段接驳），到货时把卡片文字补上
+      window.RouteMap.onTrip(applyTrip);
       window.RouteMap.setKey(routeMapKey());
       window.RouteMap.setCity(routeCity());
     }
@@ -427,17 +433,11 @@
     segs.forEach(function (s) { total += s.km || 0; });
 
     var cards = segs.map(function (s, i) {
-      var meta = [];
-      if (s.km != null) meta.push(s.km + " km");
-      if (s.mode === "transit") meta.push("换乘 " + s.transfer + " 次");
-      // 跨城段没有"沿路"的几何，直接连线 —— 卡片上说清楚，
-      // 免得用户以为是地图画得糙
-      if (s.mode === "rail" || s.mode === "flight") meta.push("跨城 · 直线");
       return '<button type="button" class="seg-card" data-seg="' + i + '">' +
         '<span class="seg-mode ' + s.mode + '">' + (MODE_CN[s.mode] || s.mode) +
         (s.minutes != null ? " · " + s.minutes + " 分钟" : "") + "</span>" +
         '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
-        '<div class="seg-meta">' + esc(meta.length ? meta.join(" · ") : "距离未知") + "</div>" +
+        '<div class="seg-meta">' + esc(segMeta(s, i)) + "</div>" +
         "</button>";
     }).join("");
 
@@ -448,6 +448,52 @@
       "</span></div>" +
       '<div class="seg-list">' + cards + "</div></div>" +
       status;
+  }
+
+  /** 一张分段卡片下方的元信息。
+   *
+   *  跨城段的重点不是"多远"，而是"几点发、几点该从家走" —— 用户照这个出门。
+   *  班次是异步到的，所以这里先按"跨城 · 直线"渲染，到了再回填（见 applyTrip）。 */
+  function segMeta(s, i) {
+    var trip = window.RouteMap && window.RouteMap.tripOf ? window.RouteMap.tripOf(i) : null;
+    var opt = (trip && trip.option) || null;
+    var timing = (trip && trip.timing) || null;
+    var parts = [];
+
+    if (s && s.km != null) parts.push(s.km + " km");
+    if (s && s.mode === "transit") parts.push("换乘 " + s.transfer + " 次");
+
+    if (s && (s.mode === "rail" || s.mode === "flight")) {
+      if (opt && opt.code && opt.depart) {
+        // 跨夜车要写"次日"：18:25–06:32 不加前缀会被读成当天清晨到
+        parts.push(opt.code + " " + opt.depart + "–" +
+          (opt.arrive_next_day ? "次日 " : "") + opt.arrive);
+        if (opt.from_station) parts.push(opt.from_station + " → " + opt.to_station);
+        if (timing && timing.must_leave_by) parts.push(timing.must_leave_by + " 前出发");
+      } else if (opt && opt.from_station) {
+        // 航班：没有真实班次，只报机场与提前量
+        parts.push(opt.from_station + " → " + opt.to_station);
+        if (timing && timing.check_in_minutes) {
+          parts.push("起飞前 " + timing.check_in_minutes + " 分钟到机场");
+        }
+      } else {
+        parts.push("跨城 · 直线");
+      }
+    }
+
+    return parts.length ? parts.join(" · ") : "距离未知";
+  }
+
+  /** 班次到货：只改这一张卡片的文字，不重绘抽屉（重绘会丢滚动位置与选中态）。 */
+  function applyTrip(i, trip) {
+    var card = document.querySelector('#route-overlay .seg-card[data-seg="' + i + '"]');
+    if (!card) return;
+    var metaEl = card.querySelector(".seg-meta");
+    if (metaEl) metaEl.textContent = segMeta(lastSegs[i] || {}, i);
+    // 赶不上的段标红：状态条只有一行，用户翻卡片时也必须看得出来
+    if (trip && trip.timing && trip.timing.feasible === false) {
+      card.classList.add("miss");
+    }
   }
 
   function bindRouteOverlay() {

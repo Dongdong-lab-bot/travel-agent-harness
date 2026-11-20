@@ -156,11 +156,39 @@ def test_route_is_cased_with_two_polylines():
     assert 'strokeColor: "#ffffff"' in RM
 
 
-def test_fit_whole_route_with_margins():
-    """全览必须给下方抽屉留白，否则"整条路线"有一半压在卡片底下。"""
-    assert "setViewport" in RM
-    assert "margins: [56, 24, Math.round(insetBottom) + 40, 24]" in RM
+def test_fit_whole_route_inside_the_visible_area():
+    """全览必须落在"抽屉以上"的可见区，否则整条路线有一半压在卡片底下。
+
+    **不再依赖 setViewport 的 margins**：实测这版 BMapGL 在 Chrome 上完全忽略
+    它（传与不传得到的中心、缩放一模一样），整条线会偏到一边。现在的做法是
+    "造一个比内容更大的取景框，再交给 setViewport" —— 一次算完缩放与居中。
+
+    反例说明为什么值得一条用例：跨城 1900 km 那条线原来只占屏幕左边 1/4，
+    右边全是海面，用户会以为地图坏了。
+    """
+    block = RM.split("function fitVisible", 1)[1].split("function fitAll", 1)[0]
+    assert "setViewport(frame.concat(pts))" in block, "取景框要连同真实点一起交给 setViewport"
+    assert "padT" in block and "padB" in block and "padL" in block and "padR" in block
+    assert "function merc(" in RM and "function invMerc(" in RM
+    assert "visibleBox" in RM
+    # 抽屉高度仍然参与计算（只是换成现场量）
+    assert "currentInset()" in RM.split("function visibleBox", 1)[1][:400]
     assert "setBottomInset" in RM
+    # 这三条是踩过的坑：margins 不认、setZoom 异步、pixelToPoint 另一套坐标。
+    # 出现任何一个都说明有人在往老路上退。
+    assert "margins" not in block
+    assert "setZoom" not in block
+    assert "pixelToPoint" not in block
+
+
+def test_visible_box_keeps_room_for_the_sheet():
+    """可见区顶部让开状态条、底部让开抽屉，不能算出负数高度。"""
+    block = RM.split("function visibleBox", 1)[1].split("function pixelBox", 1)[0]
+    assert "var top = 56;" in block
+    assert "H - currentInset() - 40" in block
+    assert "Math.max(top + 120" in block, "窗口很矮时也不能算出零高度"
+    # 抽屉高度必须现场量：回调传进来的值在首帧还停在默认的 240
+    assert "sheet.offsetHeight" in RM.split("function currentInset", 1)[1][:400]
 
 
 def test_dashed_fallback_is_visually_distinct():
@@ -370,13 +398,21 @@ def test_each_transport_mode_has_its_own_colour():
     assert 'rail: { color: "#c2255c"' in leg
 
 
-def test_long_distance_modes_are_straight_lines():
-    """高铁/航班是跨城的：接口给不出沿路几何，直接连直线。"""
+def test_long_distance_modes_are_dashed_straight_lines():
+    """高铁/航班是跨城的：不画铁路/航路，只连一条**直虚线**。
+
+    虚线是用户要的（"标出车站机场再连个虚线"）：它表达"这两点之间是直连的
+    示意"，而不是"我们没取到路线"。为了不跟兜底虚线混，跨城虚线是满不透明、
+    按交通方式上色；兜底虚线是半透明细线，并且状态条会写明原因。
+    """
     assert re.search(r"STRAIGHT_MODES = \{ rail: 1, flight: 1 \}", RM)
-    block = RM.split("function drawSegLine", 1)[1][:700]
+    block = RM.split("function drawSegLine", 1)[1][:800]
     assert "STRAIGHT_MODES[seg.mode]" in block
-    # 跨城段不画虚线：虚线在这张图上的含义是"没取到真实路线"，两件事不能混
-    assert "dashed: false" not in block
+    assert "dashed: true" in block
+
+    transit_block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "dashed: hop" in transit_block
+    assert "hop = !!STRAIGHT_MODES[kind]" in transit_block
 
 
 def test_transit_legs_draw_one_line_each_with_station_dots():
@@ -399,16 +435,32 @@ def test_transfers_use_a_ring_not_another_solid_dot():
 
 def test_station_names_are_capped_for_long_lines():
     """跨省高铁三十几站，全写出来地图就是电话簿。"""
-    block = RM.split("function drawStations", 1)[1][:1200]
-    assert "stops.length <= 8" in block
+    block = RM.split("function drawStations", 1)[1][:1600]
+    assert "list.length <= 8" in block
     assert "labelAll" in block
 
 
-def test_transit_failure_falls_back_to_a_straight_line():
-    """拿不到 legs 时仍然画原来那根示意线，不能留一片空白。"""
+def test_cross_city_ends_are_pinned_even_without_stops():
+    """跨城段没有中途站，只有上下车站 —— 这颗点不画，图上就没有"深圳北站"。
+
+    12306 与机场数据都只给站名/坐标，不给沿途站点，所以 `leg.stops` 是空的。
+    只看 `stops` 就等于把跨城段最关键的信息（从哪个站走、到哪个站）丢了。
+    """
+    block = RM.split("function drawStations", 1)[1].split("function markTransfers", 1)[0]
+    assert "leg.from_stop, leg.to_stop" in block
+    assert "if (!list.length) return;" in block, "别再用 stops 为空提前 return"
+    assert "seen[key]" in block, "上下车点也出现在 stops 里时不能叠第二颗"
+
+
+def test_no_legs_falls_back_to_a_straight_line():
+    """拿不到 legs 时仍然画原来那根示意线，不能留一片空白。
+
+    判据是"**有没有逐段几何**"，不是"是不是公交"：跨城段也走 transitCache
+    （它的 legs 是"接驳 + 城际直线 + 接驳"三段）。
+    """
     block = RM.split("function drawAll", 1)[1].split("function applyActive", 1)[0]
-    assert 'seg.mode === "transit" && transitCache[seg.key]' in block
-    # 没有 legs 就落到 drawSegLine，走 MODE.transit 的虚线兜底
+    assert "if (transitCache[seg.key])" in block
+    # 没有 legs 就落到 drawSegLine，走 MODE[mode] 的虚线兜底
     assert "drawSegLine(seg, i);" in block
 
 

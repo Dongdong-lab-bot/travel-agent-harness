@@ -595,6 +595,10 @@ body.lb-open { overflow: hidden; }
 }
 .seg-card:hover { background: var(--bg); }
 .seg-card.on { background: var(--brand-soft); }
+/* 赶不上的段：左侧一道红条。光靠状态条一行字不够 —— 用户翻到这张卡片时
+   必须一眼看出"这趟车按当前接驳时间是赶不上的"。 */
+.seg-card.miss { box-shadow: inset 3px 0 0 var(--danger); }
+.seg-card.miss .seg-meta { color: var(--danger); }
 .seg-mode { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
 .seg-mode::before {
   content: ""; width: 14px; flex: none;
