@@ -608,22 +608,17 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     # ---- 静态资源 ----
 
-    assets = ROOT / "web" / "assets"
-    if assets.exists():
-        from fastapi.staticfiles import StaticFiles
+    # 景点配图由 ``_images.localize()`` 落在 ``webapp/assets/spots/``，这里同源发出去。
+    #
+    # **必须先 mkdir 再 mount**：目录不存在时 StaticFiles 会直接抛错，而"刚克隆
+    # 下来、一张图都没下过"是常态 —— 不能因为还没图就让整个服务起不来。
+    # 也不能像旧代码那样 ``if exists: mount``：启动时不存在就永远不挂载，
+    # 之后下载的图全是 404。
+    assets = cfg.webapp_dir / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    from fastapi.staticfiles import StaticFiles
 
-        # 图片是既有能力产出的本地资产（web/assets/spots），新前端直接复用
-        app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
-
-    @app.get("/demo")
-    @app.get("/demo/{path:path}")
-    async def legacy_demo(path: str = "") -> FileResponse:
-        """老演示页原样保留（契约 Q-7）：验收脚本与演示脚本依赖它。"""
-        legacy = ROOT / "web"
-        target = (legacy / (path or "index.html")).resolve()
-        if target.is_file() and str(target).startswith(str(legacy.resolve())):
-            return FileResponse(target, media_type=_media_type(target))
-        return FileResponse(legacy / "index.html", media_type="text/html")
+    app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
 
     @app.get("/{full_path:path}")
     async def spa(full_path: str) -> FileResponse:
@@ -666,14 +661,32 @@ BRAND_CANDIDATES: tuple[str, ...] = (
 BRAND_FALLBACK = "logo-default.svg"
 
 
+#: 显式 MIME 表。**不能只靠 ``mimetypes``**，它在 Windows 上会照着注册表给出
+#: 各种离谱答案：``.webp`` 认不出来（→ ``application/octet-stream``，图不渲染），
+#: ``.js`` 被映射成 ``text/plain``（→ 浏览器在 nosniff 下拒绝执行，整页白屏）。
+#: 前端资源与景点图都走这张表，``guess_type`` 只做兜底。
+_ASSET_TYPES: dict[str, str] = {
+    ".js": "application/javascript",
+    ".css": "text/css",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+}
+
+
 def _media_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in _ASSET_TYPES:
+        return _ASSET_TYPES[suffix]
     guessed = mimetypes.guess_type(str(path))[0]
     if guessed:
         return guessed
-    if path.suffix == ".js":
-        return "application/javascript"
-    if path.suffix == ".css":
-        return "text/css"
     return "application/octet-stream"
 
 

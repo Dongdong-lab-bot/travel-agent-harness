@@ -213,7 +213,12 @@ def test_profile_patch_returns_the_merged_view(client):
 # --------------------------------------------------------------------------- #
 
 
-def test_spa_fallback_and_legacy_demo_both_serve(client):
+def test_spa_fallback_serves_shell(client):
+    """未命中静态文件就发 shell：``/`` 与 ``/c/xxx`` 都必须能刷新。
+
+    老的 ``/demo`` 随旧前端一起删了（2026-11-24）—— 它当年只是"留着给验收脚本"，
+    现在验收脚本也已经删掉，没有任何调用方。
+    """
     root = client.get("/")
     assert root.status_code == 200
     assert "旅小游" in root.text
@@ -223,14 +228,39 @@ def test_spa_fallback_and_legacy_demo_both_serve(client):
     assert deep.status_code == 200
     assert "<!DOCTYPE html>" in deep.text
 
-    legacy = client.get("/demo")
-    assert legacy.status_code == 200
-    assert "旅小游" in legacy.text or "<html" in legacy.text.lower()
+    # 老 /demo 没有专门路由了：它现在只是被 SPA 兜底接住（与任意未知路径一样），
+    # 不再返回旧页面。这里只确认"不会再发出旧前端"。
+    demo = client.get("/demo")
+    assert demo.status_code == 200
+    assert "/map.js" not in demo.text
 
 
 def test_static_assets_are_served(client):
     for path in ("/app.js", "/style.css", "/md.js", "/chat.js", "/tabs.js", "/route_map.js"):
         assert client.get(path).status_code == 200, path
+
+    # 光有 200 不够：``text/plain`` 在 ``nosniff`` 下会被浏览器**拒绝执行**，
+    # 页面整片白屏而控制台只说 MIME mismatch。这条盯的就是那个坑。
+    js = client.get("/app.js")
+    assert js.headers["content-type"].split(";")[0] == "application/javascript"
+
+
+def test_static_path_traversal_falls_back_to_shell(client):
+    """``webapp/`` 外面的文件一发都不能出去。
+
+    原来靠"后缀白名单 + 目录前缀"两道闸（``web_server.resolve_static``），现在只剩
+    前缀判断这一道：``target.startswith(webapp)``。既然少了一道，就得有用例盯着 ——
+    ``.env`` 里是两把 Key，``sessions/*.json`` 是别人的对话记录，漏一个都算事故。
+
+    断言的不是 404：解析失败会**回落 shell**（History API 要求未知路径也能刷新），
+    所以判据是"返回的是页面，且不含任何配置内容"。
+    """
+    for path in ("/../.env", "/%2e%2e/.env", "/..%2f.env", "/sub/../../.env"):
+        res = client.get(path)
+        assert res.status_code == 200, path
+        assert "<!DOCTYPE html>" in res.text, path
+        assert "BAIDU_MAP_AK" not in res.text, path
+        assert "DEEPSEEK_API_KEY" not in res.text, path
 
 
 # --------------------------------------------------------------------------- #

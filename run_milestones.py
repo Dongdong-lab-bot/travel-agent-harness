@@ -79,14 +79,9 @@ WEB_CHECKS = [
     # W8 同 W7：脚本自带"没配 Key 就 77"的逻辑，且用的是地图 Key 不是大模型 Key。
     # 第 1 段（报价公式）纯计算，断网也能跑；只有第 3 段要联网。
     ("W8", "examples/hotel_smoke.py", "住宿报价冒烟（真实 POI + 模拟报价 + 支付边界）", False),
-    # W9 用**真实浏览器**验证前端（6C.4 ~ 6C.11）：卡片有没有渲染、"排不了"有没有
-    # 显式画出来、"演示报价"角标在不在、手机视口会不会横向溢出。
-    # 需要可选依赖 playwright，没装时脚本自己返回 77 → 记"跳过"。
-    # 它自带一个临时服务（端口交给系统分配），不依赖 web_server 已经在跑。
-    ("W9", "examples/web_ui_smoke.py", "网页界面冒烟（真浏览器：卡片 / 地图 / 响应式）", False),
-    # W10 验 PWA（6C.12）：SW 注册并接管、预缓存里有骨架**且没有任何 /api/ 条目**、
-    # 断网重载后页面还能打开。同样是真浏览器 + 自带临时服务，需要 playwright。
-    ("W10", "examples/pwa_smoke.py", "PWA 冒烟（真浏览器：安装 + 断网重载）", False),
+    # W9 / W10 已移除（2026-11-24）：它们验的是旧前端 ``web/`` 的呈现与 PWA 离线，
+    # 那套页面连同 ``web_server.py`` 一起删了。**编号不重排** —— 文档与验收表里
+    # 引用的是 W11 这些既有编号，重排会让历史记录对不上。
     # W11 演练**多源兜底链**（6B.15 / FR-46）：生产是 `("baidu", "tencent", "amap")`，
     # `_run` 按这个顺序逐个试、第一个成功就返回。这些用例用假 Session 走**生产那条链**：
     # 百度正常 / 百度 302 切腾讯 / 连切两家到高德 / 三家都失败 / 公交由腾讯接住（高德跳过）。
@@ -270,6 +265,69 @@ def run(cmd: list[str]) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
+def _can_collect_tests(python: str) -> bool:
+    """这个解释器能不能把 ``tests/`` 收集起来。
+
+    为什么要单独探一次：**pytest 与 CLI 要的依赖不是同一套**。``app/`` 的用例
+    要 ``fastapi``，终端渲染只要 ``rich``。自愈逻辑只保证"能跑 CLI"，于是本机
+    真出现过这种组合 —— CLI 冒烟全过，pytest 一收集就 ``4 errors``（全是
+    ``test_app_*`` 找不到 fastapi）。这里补一次针对性的探测。
+    """
+    probe = (
+        "import importlib.util;"
+        "print(all(importlib.util.find_spec(m) for m in ('pytest', 'fastapi')))"
+    )
+    try:
+        proc = subprocess.run(
+            [python, "-c", probe], capture_output=True, text=True, timeout=90
+        )
+    except Exception:  # noqa: BLE001 —— 路径不存在/超时都算"不行"
+        return False
+    return proc.returncode == 0 and (proc.stdout or "").strip().endswith("True")
+
+
+def _pythons_on_path() -> list[str]:
+    """PATH 上**每一个**目录下的 python，而不是只取第一个。
+
+    本机的真实现状：PATH 里第一个 python 是受管环境（装了 `rich`、没装 `fastapi`），
+    而 `E:\\Python` 排第四（没 `rich`、有 `fastapi` + `pytest`）。只试 `shutil.which`
+    拿到的第一个，等于白试。
+    """
+    names = ("python.exe", "python") if os.name == "nt" else ("python3", "python")
+    found: list[str] = []
+    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+        if not entry:
+            continue
+        for name in names:
+            cand = Path(entry) / name
+            if cand.exists():
+                found.append(str(cand))
+                break
+    return found
+
+
+def pytest_python() -> str:
+    """挑一个能真正收集 ``tests/`` 的解释器：当前优先，其次候选清单与 PATH。
+
+    为什么要连 PATH 一起试：本机就长这样 —— 受管环境装了 `rich`（能跑 CLI）但没装
+    `fastapi`，而 `E:\\Python` 正好相反。只认 ``CANDIDATE_PYTHONS`` 会漏掉后者，
+    于是"pytest 4 个 collection error、其余全绿"这种假红。
+    找不到就退回当前解释器 —— 让 pytest 自己报出真实的错，比悄悄跳过更诚实。
+    """
+    seen: set[str] = set()
+    for cand in (
+        sys.executable,
+        *(str(p) for p in CANDIDATE_PYTHONS),
+        *_pythons_on_path(),
+    ):
+        if not cand or cand in seen or not Path(cand).exists():
+            continue
+        seen.add(cand)
+        if _can_collect_tests(cand):
+            return cand
+    return sys.executable
+
+
 def main() -> int:
     _safe_console()
 
@@ -316,8 +374,11 @@ def main() -> int:
     #   2) 但**目录已存在时** pytest 会先清空它 —— 同样会撞上批量删除确认
     #      （表现为 fixture setup 阶段 SystemExit）。所以目录名必须每次全新。
     tmp_dir = ROOT / ".pytest_tmp" / f"run_{os.getpid()}_{int(time.time())}"
+    test_python = pytest_python()
+    if test_python != PYTHON:
+        print(f"（pytest 用 {test_python}，它能收集 app/ 的用例；当前解释器不行）")
     code, output = run(
-        [PYTHON, "-m", "pytest", "tests", "-q", "--basetemp", str(tmp_dir)]
+        [test_python, "-m", "pytest", "tests", "-q", "--basetemp", str(tmp_dir)]
     )
     tail = "\n".join(line for line in output.strip().splitlines()[-6:])
     print(tail)

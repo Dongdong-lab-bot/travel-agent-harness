@@ -1,4 +1,4 @@
-"""阶段六冒烟：CLI 交互链路（不需要 Key，不需要网络）。
+"""阶段六冒烟：CLI 交互链路（不需要 Key，断网也能过）。
 
 运行::
 
@@ -71,19 +71,24 @@ def main_() -> int:
         if code != 0:
             problems.append(f"CLI 退出码 {code}")
 
-        for needle, label in [
-            ("Step 1", "Step 面板"),
-            ("[完成] get_weather", "Tool Result 摘要"),
-            ("最终答案", "Final Answer 面板"),
-            ("完整 messages", "/trace 的 messages"),
-            ("role=tool", "/trace 里的 tool 消息"),
-            ("事件序列", "/trace 的事件序列"),
-            (f"已注册工具（{TOOL_COUNT}）", f"/tools 列出 {TOOL_COUNT} 个工具"),
-        ]:
-            ok = needle in out
+        # 注意 ``--demo`` 只换掉了**模型**，工具还是真的：``get_weather`` 会去
+        # open-meteo 取数。断网/被墙的机器上它必然返回 ``[错误]`` —— 那时这条
+        # 检查要看的是"Tool Result 面板画出来了没有"，不是"天气接口通不通"。
+        # 所以两种前缀都收，真正的"工具真的被调用过"由下面的 /trace 与事件序列守。
+        checks = [
+            (("Step 1",), "Step 面板"),
+            (("[完成] get_weather", "[错误] get_weather"), "Tool Result 摘要"),
+            (("最终答案",), "Final Answer 面板"),
+            (("完整 messages",), "/trace 的 messages"),
+            (("role=tool",), "/trace 里的 tool 消息"),
+            (("事件序列",), "/trace 的事件序列"),
+            ((f"已注册工具（{TOOL_COUNT}）",), f"/tools 列出 {TOOL_COUNT} 个工具"),
+        ]
+        for needles, label in checks:
+            ok = any(needle in out for needle in needles)
             print(f"  {'OK  ' if ok else '缺失'}  {label}")
             if not ok:
-                problems.append(f"输出缺少：{label}（找 {needle!r}）")
+                problems.append(f"输出缺少：{label}（找 {' 或 '.join(map(repr, needles))}）")
 
         # ---------- 2) 落盘文件 ----------
         step("2) 会话文件与事件文件是否落盘")

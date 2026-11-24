@@ -527,40 +527,48 @@ def test_sub_point_keeps_the_photo_when_the_parent_is_in_the_poi_name(monkeypatc
 # ----------------------------------------------------------------------
 
 def test_jpg_is_a_servable_suffix():
-    """``resolve_static`` 的第二道闸是后缀白名单 —— 少了 .jpg 就是"文件在、发不出"。"""
-    import web_server
+    """``_media_type`` 必须认得图片后缀 —— 少了 .jpg 就是"文件在、发不出"。"""
+    from pathlib import Path
 
-    assert web_server._CONTENT_TYPES[".jpg"] == "image/jpeg"
-    assert web_server._CONTENT_TYPES[".webp"] == "image/webp"
+    from app.api import _media_type
+
+    assert _media_type(Path("a.jpg")) == "image/jpeg"
+    assert _media_type(Path("a.webp")) == "image/webp"
 
 
-def test_resolve_static_serves_spot_image():
-    import web_server
+def test_spot_images_live_in_the_only_frontend_dir():
+    """图片目录必须在唯一前端目录 ``webapp/`` 下，且服务端挂了 ``/assets``。
 
-    target = web_server.WEB_DIR / "assets" / "spots"
-    target.mkdir(parents=True, exist_ok=True)
-    sample = target / "__probe__.jpg"
-    sample.write_bytes(JPEG)
-    try:
-        resolved = web_server.resolve_static("assets/spots/__probe__.jpg")
-        assert resolved is not None and resolved.name == "__probe__.jpg"
-    finally:
-        sample.unlink(missing_ok=True)
+    旧的 ``web/assets/spots`` + ``web_server.resolve_static`` 随旧前端一起删了；
+    路径写错**不会报错**，只会让每张景点图 404（页面上表现为"图裂"）。
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    # 不读 ``_images.ASSET_DIR``：conftest 的离线夹具会把它 monkeypatch 到 tmp，
+    # 那样这条断言永远拿不到真实值。读源码里的常量声明。
+    images_src = (root / "agent_harness" / "tools" / "_images.py").read_text(
+        encoding="utf-8"
+    )
+    assert '_PROJECT_ROOT / "webapp" / "assets" / "spots"' in images_src
+
+    api_src = (root / "app" / "api.py").read_text(encoding="utf-8")
+    assert 'app.mount("/assets"' in api_src
 
 
 def test_frontend_escapes_before_rendering_images():
     """顺序必须是"先转义 → 再图片 → 最后链接"：反过来就是 XSS。"""
     from pathlib import Path
 
-    app_js = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(
+    md_js = (Path(__file__).resolve().parent.parent / "webapp" / "md.js").read_text(
         encoding="utf-8"
     )
-    assert "function escapeHtml" in app_js
-    # 只放行本站 /assets/ 与 https，原型 http 不进 <img>
-    assert "(?:\\/assets\\/|https:\\/\\/)" in app_js
+    assert "function escapeHtml" in md_js
+    # 只放行本站 /assets/ 与白名单域名，原址 http 不进 <img>
+    assert 'url.indexOf("/assets/") === 0' in md_js
     # 图片必须排在链接之前：`![a](b)` 里也含 `[a](b)`，顺序反了图片语法会被吃掉。
-    assert app_js.index("escapeHtml(text)") < app_js.index(".replace(IMG_RE")
-    assert app_js.index(".replace(IMG_RE") < app_js.index(".replace(LINK_RE")
+    assert md_js.index("var out = escapeHtml(text);") < md_js.index("// 图片：")
+    assert md_js.index("// 图片：") < md_js.index("// 链接：")
 
 
 def test_frontend_renders_https_links_only():
@@ -571,16 +579,15 @@ def test_frontend_renders_https_links_only():
     """
     from pathlib import Path
 
-    app_js = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(
+    md_js = (Path(__file__).resolve().parent.parent / "webapp" / "md.js").read_text(
         encoding="utf-8"
     )
-    assert "var LINK_RE" in app_js
-    assert 'target="_blank"' in app_js
-    assert 'rel="noopener' in app_js
-    link_line = next(line for line in app_js.splitlines() if "var LINK_RE" in line)
-    assert "https:\\/\\/" in link_line
-    assert "javascript" not in link_line
-    assert "http:" not in link_line
+    assert "function safeUrl" in md_js
+    assert 'target="_blank"' in md_js
+    assert 'rel="noopener noreferrer"' in md_js
+    safe_line = next(line for line in md_js.splitlines() if "https:\\/\\/" in line)
+    assert "https?:\\/\\/" not in safe_line      # 不许放宽成 http
+    assert "javascript" not in safe_line
 
 
 def test_system_prompt_tells_model_to_use_spot_photos():

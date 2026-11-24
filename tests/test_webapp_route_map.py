@@ -4,7 +4,8 @@
 看得出来"的类型（坐标顺序、坐标系、容器 0 宽、切 tab 重建实例）。文本断言
 1 毫秒跑完，天天都跑；真浏览器那层另外由人工验收覆盖。
 
-旧的 ``web/map.js`` 由 ``test_web_map.py`` 守着，两边互不影响。
+2026-11-24 起旧前端 ``web/map.js`` 与它的 ``test_web_map.py`` 已整体删除，
+这里是**唯一**的地图前端测试。
 """
 
 from __future__ import annotations

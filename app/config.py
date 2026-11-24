@@ -48,7 +48,6 @@ class AppConfig:
 
     db_path: Path = field(default_factory=lambda: ROOT / "data" / "app.db")
     webapp_dir: Path = field(default_factory=lambda: ROOT / "webapp")
-    legacy_web_dir: Path = field(default_factory=lambda: ROOT / "web")
 
     #: 开发期开关：未登录请求自动视为 demo 用户（契约 D-5）。
     #: M7 做完登录后把它设成 0，业务代码不用动。

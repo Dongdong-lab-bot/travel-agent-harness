@@ -547,8 +547,7 @@ def test_repository_has_no_payment_implementation():
     """
     root = pathlib.Path(__file__).resolve().parents[1]
     targets = list(root.glob("agent_harness/**/*.py"))
-    targets += list(root.glob("web/**/*.js")) + list(root.glob("web/**/*.html"))
-    targets.append(root / "web_server.py")
+    targets += list(root.glob("webapp/**/*.js")) + list(root.glob("webapp/**/*.html"))
 
     offenders = []
     for path in targets:

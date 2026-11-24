@@ -1,7 +1,7 @@
 旅游 LLM Agent Harness —— 验收结果快照
-生成时间 : 2026-11-02 14:58:01
-解释器   : C:\Users\Hi\.workbuddy\binaries\python\envs\default\Scripts\python.exe
-Python   : 3.13.14
+生成时间 : 2026-11-24 13:59:02
+解释器   : E:\Python\python.exe
+Python   : 3.12.10
 
 说明：以下输出均由本脚本实际执行得到，未经修改。
 命令：python scripts/make_snapshot.py
@@ -10,11 +10,22 @@ Python   : 3.13.14
 一、离线测试套件（不需要 Key / 不需要网络）
 ========================================================================
 
-985 passed in 22.82s
+1448 passed in 50.17s
 
 各文件用例数（源码中 def test_* 的个数）：
   test_amap.py                 25
-  test_baidu.py                37
+  test_app_api.py              30
+  test_app_auth.py             15
+  test_app_brand.py            6
+  test_app_home.py             11
+  test_app_intercity.py        10
+  test_app_mapview.py          23
+  test_app_memory.py           8
+  test_app_persona.py          12
+  test_app_project.py          13
+  test_app_store.py            33
+  test_app_text.py             8
+  test_baidu.py                42
   test_cli.py                  52
   test_config.py               11
   test_console_encoding.py     3
@@ -23,30 +34,45 @@ Python   : 3.13.14
   test_llm_client.py           20
   test_loop.py                 21
   test_models.py               18
+  test_multi_photos.py         26
+  test_photo_budget.py         7
+  test_photo_gate.py           13
+  test_photo_shown.py          7
   test_plan_numbers.py         5
-  test_pwa.py                  38
   test_qr.py                   22
   test_quota_guard.py          5
+  test_region_photos.py        18
   test_registry.py             19
   test_session.py              28
+  test_spot_photos.py          87
+  test_tencent_transit.py      18
+  test_tool_intercity.py       28
   test_tools_builtin.py        15
-  test_tools_fetchjs.py        14
+  test_tools_fetchjs.py        17
   test_tools_flight.py         31
   test_tools_hotel.py          57
-  test_tools_map.py            31
+  test_tools_map.py            36
   test_tools_stay.py           27
   test_tools_train.py          52
-  test_tools_travel.py         93
+  test_tools_travel.py         94
   test_tools_web.py            86
-  test_web_map.py              12
-  test_web_route.py            13
-  test_web_server.py           30
-  合计（源码函数数）            816
+  test_vision.py               16
+  test_web_photos.py           65
+  test_webapp_route_map.py     52
+  合计（源码函数数）            1243
 （pytest 实际用例数见上；参数化会让实际数略大于函数数）
 
 ========================================================================
 二、一键验收（离线）
 ========================================================================
+
+====================================================================
+检测到解释器缺少项目依赖，正在自动切换解释器…
+====================================================================
+当前解释器 : E:\Python\python.exe  (缺 rich)
+
+改用       : C:\Users\Hi\.workbuddy\binaries\python\envs\default\Scripts\python.exe
+====================================================================
 
 ====================================================================
 旅游 LLM Agent Harness —— Milestone 验收
@@ -59,12 +85,13 @@ API Key       : 已配置
 ====================================================================
 [1/3] 离线测试套件（不需要 Key / 不需要网络）
 ====================================================================
-........................................................................ [ 65%]
-........................................................................ [ 73%]
-........................................................................ [ 80%]
-........................................................................ [ 87%]
-........................................................................ [ 95%]
-.................................................                        [100%]
+（pytest 用 E:\Python\python.exe，它能收集 app/ 的用例；当前解释器不行）
+........................................................................ [ 79%]
+........................................................................ [ 84%]
+........................................................................ [ 89%]
+........................................................................ [ 94%]
+........................................................................ [ 99%]
+........                                                                 [100%]
 
 ====================================================================
 [2/3] 逐条 Milestone

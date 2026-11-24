@@ -49,8 +49,9 @@ __all__ = [
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-#: 下载回来的图放在 ``web/`` 下，才能被 ``web_server.resolve_static`` 发出去。
-ASSET_DIR = _PROJECT_ROOT / "web" / "assets" / "spots"
+#: 下载回来的图放在新前端目录下，由 ``app/api.py`` 的 ``/assets`` 静态挂载发出去。
+#: 对外 URL 前缀不变（``/assets/spots/``），换的只是磁盘位置。
+ASSET_DIR = _PROJECT_ROOT / "webapp" / "assets" / "spots"
 
 #: 页面里引用的前缀（同源绝对路径）。
 PUBLIC_PREFIX = "/assets/spots/"

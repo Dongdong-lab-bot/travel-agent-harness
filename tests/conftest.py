@@ -84,7 +84,7 @@ def _disable_spot_images(monkeypatch, tmp_path):
 
     和 ``_disable_map_key`` 同一个道理：不加这条，``poi_info`` / ``spot_photos``
     每次都会**真去打百度百科、真下载图片**，测试变慢、依赖外网，还会把一堆
-    jpg 写进仓库的 ``web/assets/spots/``。
+    jpg 写进仓库的 ``webapp/assets/spots/``。
 
     需要验证配图的用例，自己把 ``_baike.build_session`` 换成假 Session、
     把 ``_images.ASSET_DIR`` 指到临时目录 —— 不碰真网络，也不写仓库目录。

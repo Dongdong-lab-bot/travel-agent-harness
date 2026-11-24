@@ -31,7 +31,9 @@
 
   function safeUrl(url) {
     var u = String(url || "").trim();
-    if (/^https?:\/\//i.test(u)) return u;
+    // 只认 https：http 在安全上下文里会被拦，放行只会多一个可点却打不开的链接；
+    // javascript:/data: 这类则根本不该进 href 或 src。
+    if (/^https:\/\//i.test(u)) return u;
     if (u.charAt(0) === "/") return u; // 本站 /assets/...
     return "";
   }

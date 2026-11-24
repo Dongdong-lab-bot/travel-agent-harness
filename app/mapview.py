@@ -61,7 +61,7 @@ _city_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 def browser_key() -> str:
     """唯一允许下发前端的 Key。
 
-    ``web/map.js`` 与 ``webapp/route_map.js`` 都从 ``/api/state`` 的 ``map_key`` 拿它；
+    ``webapp/route_map.js`` 从 ``/api/state`` 的 ``map_key`` 拿它；
     服务端 AK 走 ``_baidu.get_key()``，**不经过任何响应体**。
     """
     return _baidu.get_js_key()

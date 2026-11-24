@@ -100,7 +100,7 @@ def check_js_key() -> list[str]:
         return ["fail"]
 
     print("  [通过] 已配置，且与服务端 AK 不同")
-    print("         真实渲染需跑 examples/web_ui_smoke.py（要 playwright）")
+    print("         真实渲染要用浏览器开 app.main 的首页目视（playwright 冒烟脚本已随旧前端删除）")
     return ["ok"]
 
 

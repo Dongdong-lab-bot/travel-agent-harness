@@ -71,7 +71,7 @@ BD-09 只在浏览器端再出现一次（``webapp/route_map.js`` 喂给 BMapGL 
 - **门面总是返回"第一个真正产出的 payload"**，并原样保留它的 ``status``
   （腾讯是字符串 ``"121"``，别顺手转 int，有断言守着）。
 - ``attempts`` 是**函数局部变量**随 payload 返回，**绝不**放模块全局 ——
-  ``web_server`` 是多线程的。
+  ``app/api.py`` 的同步端点跑在 FastAPI 的线程池里，同一个进程内会并发进来。
 - 内部一律 ``_tencent.xxx(...)`` / ``_amap.xxx(...)`` **按模块属性调用**，
   不 ``from ... import xxx``：这样离线用例只 monkeypatch provider 一处，
   整条网络路径就摘掉了。
@@ -754,8 +754,8 @@ def route_path(
     同形，所以 ``check_status`` / ``outcome_of`` / ``attempts`` 全都能照用。
 
     它与 ``route()`` 的区别只在**给谁用**：这个结果进的是网页画线，不进模型上下文
-    （``web_server`` 的 ``/api/route`` 是唯一调用方）。公交不在支持范围内 ——
-    ``_baidu.PATH_MODES`` 里有原因。
+    （唯一调用方是 ``app/mapview.route_path``，出口是 ``/api/route_path``）。公交
+    不在支持范围内 —— ``_baidu.PATH_MODES`` 里有原因。
     """
     return _run("path", (mode, origin, destination), {"session": session})
 
@@ -777,7 +777,7 @@ def transit_path(
 def outcome_of(payload: Any) -> str:
     """这次失败属于 ``OUTCOMES`` 里的哪一类（按 payload 自己的 provider 查表）。
 
-    ``web_server`` 用它把错误翻成前端能分支的 ``reason``，避免在 web 层再抄一份
+    ``app/mapview`` 用它把错误翻成前端能分支的 ``reason``，避免在 web 层再抄一份
     错误码表 —— 抄一份的代价见上面 ``_BAIDU_*`` 的注释。
     成功时返回空串。
     """

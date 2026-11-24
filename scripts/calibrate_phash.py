@@ -15,7 +15,7 @@
 只跑负样本时，宁可把阈值取小一点（漏判只是多给一张，误杀是新图永远出不来）。
 
 用法：
-    python scripts/calibrate_phash.py                      # 默认扫 web/assets/spots
+    python scripts/calibrate_phash.py                      # 默认扫 webapp/assets/spots
     python scripts/calibrate_phash.py --dir D:/pics --limit 200
     python scripts/calibrate_phash.py --pairs a.jpg b.jpg  # 指定一对正样本
 """
@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dir",
         default=str(_images.ASSET_DIR),
-        help="图片目录（默认 web/assets/spots）",
+        help="图片目录（默认取 _images.ASSET_DIR，即 webapp/assets/spots）",
     )
     parser.add_argument("--limit", type=int, default=120, help="最多取多少张")
     parser.add_argument(
