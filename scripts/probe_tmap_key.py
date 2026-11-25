@@ -1,6 +1,6 @@
 """腾讯地图 Key 体检：确认 ``.env`` 里的 ``TENCENT_MAP_KEY`` 真的能用。
 
-读 Key 走**工具层同一入口**（``agent_harness.tools._http.get_env``），
+读 Key 走**工具层同一入口**（``agent_harness.tools._tencent.get_map_keys``），
 错误码表走**工具层同一份表**（``agent_harness.tools._tencent.TENCENT_STATUS_HINTS``），
 所以这里通过 = 工具层一定拿得到这个 Key，且这里报的错就是工具会报的错。
 依次打三个最小请求：
@@ -11,7 +11,11 @@
 
 退出码：``0`` 三项全通过 / ``1`` 有 Key 但请求失败 / ``2`` 没配 Key。
 
-用法：``%PY% scripts\\probe_tmap_key.py``
+用法：``%PY% scripts\\probe_tmap_key.py``        只体检**第一把**（日常）
+      ``%PY% scripts\\probe_tmap_key.py --all``  逐把体检**全部** Key（加完 Key 用这个）
+
+``--all`` 按 ``.env`` 的位次逐把跑，最后给一张汇总表 —— 加了几把 Key 之后
+"哪把能用、哪把是 `121`"一眼就能看出来，不用一把一把改环境变量。
 """
 
 from __future__ import annotations
@@ -23,8 +27,12 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent_harness.tools._http import TIMEOUT, build_session, get_env  # noqa: E402
-from agent_harness.tools._tencent import BASE, TENCENT_STATUS_HINTS  # noqa: E402
+from agent_harness.tools._http import TIMEOUT, build_session  # noqa: E402
+from agent_harness.tools._tencent import (  # noqa: E402
+    BASE,
+    TENCENT_STATUS_HINTS,
+    get_map_keys,
+)
 
 
 def _poi_summary(payload: dict) -> str:
@@ -71,7 +79,15 @@ _CHECKS: list[tuple[str, str, dict[str, Any], Callable[[dict], str]]] = [
 ]
 
 
-def _hit(session, name: str, url: str, params: dict, key: str, summarize) -> bool:
+def _hit(
+    session, name: str, url: str, params: dict, key: str, summarize, brief: bool = False
+) -> bool:
+    """打一个接口并判定成败。
+
+    ``brief`` 用于 ``--all`` 的逐把模式：失败时只打短码，**不重复那 200 字的
+    排查清单**（多把 Key 一起体检时它会出现 N 次，把汇总表淹掉）。完整清单
+    在最后统一给一次。
+    """
     t0 = time.perf_counter()
     try:
         resp = session.get(url, params=dict(params, key=key), timeout=TIMEOUT)
@@ -91,17 +107,36 @@ def _hit(session, name: str, url: str, params: dict, key: str, summarize) -> boo
         print(f"  [OK] {name}：{ms:.0f} ms，{summarize(payload)}")
         return True
 
+    if brief:
+        print(f"  [NO] {name}：status={status} {payload.get('message')}")
+        return False
+
     hint = TENCENT_STATUS_HINTS.get(status, "未知错误，请对照官方文档")
     print(f"  [NO] {name}：status={status} {payload.get('message')} —— {hint}")
     return False
 
 
+def _probe_one(session, key: str, brief: bool = False) -> int:
+    """体检一把 Key，返回通过项数。"""
+    passed = 0
+    for name, url, params, summarize in _CHECKS:
+        if _hit(session, name, url, params, key, summarize, brief=brief):
+            passed += 1
+    return passed
+
+
+def _mask(key: str) -> str:
+    """``5STBZ****FBOS`` —— 报告里可以出现的前缀/后缀，够认人、不够用。"""
+    return f"{key[:4]}****{key[-4:]}" if len(key) > 8 else "****"
+
+
 def main() -> int:
-    key = get_env("TENCENT_MAP_KEY")
+    keys = get_map_keys()
+    probe_all = any(arg in ("--all", "-a") for arg in sys.argv[1:])
 
     print("腾讯地图 Key 体检")
     print("-" * 46)
-    if not key:
+    if not keys:
         print("未检测到 TENCENT_MAP_KEY，跳过体检。")
         print()
         print("配置方法：打开项目根目录的 .env，把这一行填上你的 Key：")
@@ -109,18 +144,35 @@ def main() -> int:
         print("（.env 已被 .gitignore 忽略，不会进版本库。）")
         return 2
 
-    print(f"Key：{key[:4]}****{key[-4:]}（长度 {len(key)}）")
-    print()
+    targets = keys if probe_all else keys[:1]
+    if len(keys) > 1 and not probe_all:
+        print(f"检测到 {len(keys)} 把 Key，本次只体检第一把；加 --all 逐把体检。")
+        print()
 
     session = build_session()
-    passed = 0
-    for name, url, params, summarize in _CHECKS:
-        if _hit(session, name, url, params, key, summarize):
-            passed += 1
+    results: list[tuple[int, str, int]] = []
+    for index, key in targets:
+        if len(targets) > 1:
+            print(f"--- #{index}  {_mask(key)}（长度 {len(key)}）---")
+        else:
+            print(f"Key：{_mask(key)}（长度 {len(key)}）")
+        print()
+        results.append((index, key, _probe_one(session, key, brief=len(targets) > 1)))
+        if len(targets) > 1:
+            print()
 
-    print()
-    print(f"结果：{passed}/{len(_CHECKS)} 项通过")
-    if passed < len(_CHECKS):
+    if len(results) > 1:
+        print("汇总（# 就是 .env 里的位次：`#3` 对应 TENCENT_MAP_KEY_3）：")
+        for index, key, passed in results:
+            verdict = "三项全通" if passed == len(_CHECKS) else f"{passed}/{len(_CHECKS)} 项通过"
+            print(f"  #{index}  {_mask(key)}  {verdict}")
+        print()
+
+    total = sum(passed for _, _, passed in results)
+    full = len(_CHECKS) * len(results)
+    print(f"结果：{total}/{full} 项通过")
+
+    if total < full:
         print()
         print("排查顺序（`status=121` 的新 Key，九成是第 1 条）：")
         print("  1. 配额管理 -> 账户额度：确认目标接口那一行的「已分配」是否 > 0。")
@@ -131,7 +183,7 @@ def main() -> int:
         print("     可用「配额管理 -> Key额度」按 Key 复核今日调用量。")
         print("  3. 应用管理 -> 你的应用 -> 该 Key 是否勾了 WebServiceAPI（没勾报的是 113，不是 121）。")
         print("  4. 鉴权方式若是「域名白名单」，输入框留空 = 不限制。")
-    return 0 if passed == len(_CHECKS) else 1
+    return 0 if total == full else 1
 
 
 if __name__ == "__main__":

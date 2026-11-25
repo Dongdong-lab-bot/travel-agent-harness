@@ -18,11 +18,22 @@
 3. ``direction/v1`` 的 ``distance`` 单位是**米**、``duration`` 单位是**分钟**，
    工具层**原样透出、不做换算**（换算是模型与前端的事；字段名带上单位是为了不让人猜）。
 
-## Key
+## Key（可以有多把）
 
-``.env`` 里的 ``TENCENT_MAP_KEY``，与 ``BOCHA_API_KEY`` 同一套落位约定。
-体检脚本 ``scripts/probe_tmap_key.py`` 也 import 本模块的错误码表，
-所以"体检说通了但工具读不出来"这种假阳性不可能发生。
+``.env`` 里的 ``TENCENT_MAP_KEY``，与 ``BOCHA_API_KEY`` 同一套落位约定；
+其后可以再写 ``TENCENT_MAP_KEY_2`` … ``TENCENT_MAP_KEY_9`` 作为备用，
+**按编号顺序**优先使用。体检脚本 ``scripts/probe_tmap_key.py`` 也 import
+本模块的错误码表，所以"体检说通了但工具读不出来"这种假阳性不可能发生。
+
+### 为什么"用完一把换下一把"不能做成一维开关
+
+腾讯的额度是 **``(Key, 接口)`` 二维**的：同一把 Key 下 ``place/v1/search``
+200 次/日、``geocoder/v1`` 与 ``direction/v1`` 各 6000 次/日，互不相干。
+2026-11-25 实测就撞上了：备用 Key 的 ``place`` 还能命中 636 条，``geocoder``
+已经报 121。若按"这把 Key 废了就整把换掉"，那把 Key 剩下的 ``place``
+（最紧的井）就白扔了。
+
+所以熔断表记的是 **``(第几把 Key, 哪个接口)``**，见 ``_QUOTA_EXHAUSTED``。
 """
 
 from __future__ import annotations
@@ -52,6 +63,7 @@ __all__ = [
     "geocode",
     "get_js_key",
     "get_map_key",
+    "get_map_keys",
     "is_exhausted",
     "parse_lat_lng",
     "parse_transit_steps",
@@ -128,24 +140,30 @@ _LAT_LNG_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*[,，]\s*(-?\d+(?:\.\d+)?)\s*
 # 当日额度熔断（省配额的第一道闸）
 # ----------------------------------------------------------------------
 #
-# 腾讯的额度是**按接口分池**的：个人开发者 ``place/v1/search`` 只有 200 次/日，
-# 而 ``geocoder/v1`` 与 ``direction/v1`` 是 6000 次/日（见 docs/数据来源策略.md）。
-# 额度过期后接口一直报 121，但**调用方还是会一次次地试** —— 一次行程 12 个地名
+# 腾讯的额度是**按 (Key, 接口) 分池**的：个人开发者 ``place/v1/search`` 只有
+# 200 次/日，而 ``geocoder/v1`` 与 ``direction/v1`` 是 6000 次/日
+# （见 docs/数据来源策略.md）；配了多把 Key 时每一把各算一份。
+# 额度用尽后接口一直报 121，但**调用方还是会一次次地试** —— 一次行程 12 个地名
 # 就是 12 次无效请求：慢、日志脏，还会让人误以为"服务挂了"。
 #
-# 所以命中 121 之后就记一笔，本进程内不再打同一个接口。
+# 所以命中 121 之后就记一笔，本进程内不再用**这一把 Key** 打**这个接口**。
 #
 # **为什么只在进程内、且按自然日**：
 # - 不落盘 —— 次日 0 点会重置，用户也可能临时提额；一个跨进程的"永黑名单"
 #   比多试一次贵得多（错误恢复的成本远高于一次 HTTP）；
-# - 只按 URL 分池 —— place 用尽**不影响** geocoder，这正好是我们想要的行为
-#   （`/api/geocode` 因此能自动退到 geocoder 那条 6000/日 的通道）。
+# - 两维分池 —— ``place`` 用尽**不影响** ``geocoder``（``/api/geocode`` 因此能
+#   自动退到 6000/日 那条通道）；第 2 把的 ``geocoder`` 用尽**不影响**第 3 把
+#   （这是多 Key 的全部意义）。合成一维就会把"还有额度的那一半"一起扔掉。
 
 #: 哪些 status 表示"这个接口今天别再试了"。
 #: **只收 121**：120 是"每秒频率超限"，歇一下就能继续，不该熔断一整天。
 EXHAUSTED_STATUS: frozenset[int] = frozenset({121})
 
-#: url -> 判定用尽的日期（``YYYY-MM-DD``）。**腾讯自己一张表**，
+#: 最多认到第几把备用 Key（``TENCENT_MAP_KEY_2`` … ``_9``）。
+#: 定成上限而不是"读到空就停"：中间漏填一个不该让后面的 Key 静默消失。
+MAX_KEYS = 9
+
+#: ``"<第几把>|<url>"`` -> 判定用尽的日期（``YYYY-MM-DD``）。**腾讯自己一张表**，
 #: 与 ``_amap`` 的那张互不相干 —— 共用会把"腾讯额度用尽"变成"两家都不能用"。
 _QUOTA_EXHAUSTED: dict[str, str] = {}
 
@@ -154,18 +172,80 @@ def _today() -> str:
     return date.today().isoformat()
 
 
-def _is_exhausted(url: str) -> bool:
-    """这个接口今天已经被判定用尽了吗（日期一变自动失效）。"""
-    return _quota.is_exhausted(_QUOTA_EXHAUSTED, url, _today())
+def _extra_map_keys() -> list[str]:
+    """备用 Key 的原文列表：``TENCENT_MAP_KEY_2`` … ``_9``，**按位次占位**。
+
+    单独拆成一个函数是为了给测试留一个精确的关闸点：用例里把 ``get_map_key``
+    换成假 Key 时，本机 ``.env`` 里真实存在的 ``_2`` / ``_3`` 仍会被读到 ——
+    那就联网了。``tests/conftest.py`` 把它换成空表，与摘掉主 Key 是两件事。
+    """
+    return [get_env(f"TENCENT_MAP_KEY_{n}") for n in range(2, MAX_KEYS + 1)]
+
+
+def get_map_keys() -> list[tuple[int, str]]:
+    """读出**全部**腾讯 Key，按优先级排序：``[(1, key1), (2, key2), …]``。
+
+    命名沿用 ``.env`` 的可读性：第一把是历史遗留的 ``TENCENT_MAP_KEY``（不带
+    编号），其后是 ``TENCENT_MAP_KEY_2`` … ``TENCENT_MAP_KEY_9``。
+    返回值里的**序号就是 ``.env`` 里的位次**（1 起），所以日志里看到 ``#3``
+    就能直接去翻 ``TENCENT_MAP_KEY_3``；中间那把没填也不会让 `#3` 挪成 `#2`。
+
+    三个刻意的细节：
+
+    1. 主 Key 走 ``get_map_key()`` —— 那是**唯一**被测试普遍替换的入口，
+       换掉它整条链就都换掉了（沿用旧写法，20 多处用例不用改）；
+    2. **扫满 ``MAX_KEYS`` 而不是读到空就停** —— 中间空一个不该让后面填好的
+       Key 静默失效，那种"明明配了却读不到"最难查；
+    3. **同一把 Key 写两次只算一次** —— ``.env`` 里复制粘贴很容易重复，
+       不去重的话"换下一把"会拿同一把 Key 重试，一次请求变两次无效请求，
+       而且**不报错**。
+    """
+    raw: list[tuple[int, str]] = [(1, get_map_key())]
+    raw += list(zip(range(2, MAX_KEYS + 1), _extra_map_keys()))
+
+    keys: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for index, value in raw:
+        key = (value or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        keys.append((index, key))
+    return keys
+
+
+def _slot(index: int, url: str) -> str:
+    """熔断表里的复合键：``"2|https://…/geocoder/v1/"``。
+
+    用**序号**而不是 Key 本身：``quota_snapshot()`` 会被体检脚本打印出来，
+    把 Secret 写进日志或截图是最容易忽略的一次泄露。
+    """
+    return f"{index}|{url}"
+
+
+def _is_exhausted_for(index: int, url: str) -> bool:
+    """第 ``index`` 把 Key 的这个接口今天是否已判定用尽。"""
+    return _quota.is_exhausted(_QUOTA_EXHAUSTED, _slot(index, url), _today())
 
 
 def is_exhausted(url: str) -> bool:
-    """公开版：某个腾讯接口今天是否已判定用尽（门面与体检脚本读它）。"""
-    return _is_exhausted(url)
+    """这个接口是否**已经没有任何一把 Key 能用**了。
+
+    门面 ``_geo`` 靠它决定"要不要整个跳过腾讯、直接换 provider"，所以这里问的
+    必须是"全军覆没"而不是"某一把废了" —— 后者会让门面在第 2 把用尽时就放弃
+    第 3 把。
+
+    没配 Key 时返回 ``False``：那不是熔断，是没配置，两种情况的提示文案不同。
+    """
+    keys = get_map_keys()
+    if not keys:
+        return False
+    return all(_is_exhausted_for(index, url) for index, _ in keys)
 
 
-def _mark_exhausted(url: str) -> None:
-    _quota.mark_exhausted(_QUOTA_EXHAUSTED, url, _today())
+def _mark_exhausted(index: int, url: str) -> None:
+    """记一笔"第 ``index`` 把 Key 的这个接口今天用尽了"。只该在真额度错误时调。"""
+    _quota.mark_exhausted(_QUOTA_EXHAUSTED, _slot(index, url), _today())
 
 
 def reset_quota_state() -> None:
@@ -178,13 +258,18 @@ def reset_quota_state() -> None:
 
 
 def quota_snapshot() -> dict[str, str]:
-    """今天被判定用尽的腾讯接口（url -> 日期）。体检脚本与调试用。"""
+    """今天被判定用尽的槽位（``"第几把|url"`` -> 日期）。体检脚本与调试用。"""
     return _quota.snapshot(_QUOTA_EXHAUSTED, _today())
 
 
 
 def get_map_key() -> str:
-    """读腾讯地图 Key（走工具层同一入口，自动加载 ``.env``）。"""
+    """读**第一把**腾讯地图 Key（走工具层同一入口，自动加载 ``.env``）。
+
+    它同时是"配置了没有"的判据（``_geo.has_any_key`` 那句 ``bool(...)``），
+    也是 ``get_map_keys()`` 的第 1 项 —— 所以用例只要换掉这一个函数，
+    整条链（包含发请求那一步）就都换成假 Key 了。
+    """
     return get_env("TENCENT_MAP_KEY")
 
 
@@ -193,14 +278,13 @@ def get_js_key() -> str:
 
     腾讯的 Key 是"一个 Key 勾多个产品"：控制台里勾了 `WebServiceAPI` 才能走
     服务端接口，勾了 `JavaScript API GL` 才能当底图。所以正常情况下同一个值
-    两边都能用 —— 这时 ``TENCENT_MAP_JS_KEY`` 留空即可。
+    两边都能用 —— 这时 ``TENCENT_MAP_JS_KEY`` 留空即可（回落到第一把）。
 
-    单独留一个变量是为了两种情况：
-    ① 底图 Key 要配 Referer 白名单，服务端 Key 要配 IP 白名单，两者权限不同；
-    ② 想给底图单独限流/换 Key 时不用动服务端那一把。
-
-    **只有这个值允许下发给浏览器**（``/api/state`` 的 ``map_key``）；服务端
-    ``TENCENT_MAP_KEY`` 绑的是 IP 白名单，泄露出去等于把配额送人。
+    **但配了多把服务端 Key 之后，建议单独给底图一把。** 这个值会被
+    ``/api/state`` 下发给浏览器，而服务端每一把都绑着 IP 白名单、带着
+    ``WebServiceAPI`` 的额度 —— 把其中任何一把发到前端，等于把它的额度
+    连同"谁能用"一起公开。专用于底图的那把只勾 `JavaScript API GL`、
+    Referer 白名单填 ``*``，泄露了也调不动 WebService 接口。
     """
     return get_env("TENCENT_MAP_JS_KEY") or get_map_key()
 
@@ -257,24 +341,53 @@ def _call(
 ) -> tuple[dict[str, Any] | None, str | None]:
     """带 Key 的 GET：Key 从环境读，``session`` 只为测试注入。
 
-    两道省配额的闸都在这里，**上层（工具、前端接口）不需要知道**：
+    三件事都在这里，**上层（工具、前端接口）不需要知道**：
 
-    1. 今天这个接口已经报过 121 -> 直接返回错误，**不再发请求**；
-    2. 这次响应是 121 -> 记一笔，后面的调用自然走第 1 条。
+    1. 按 ``.env`` 里的顺序挑**第一把该接口今天还没用尽**的 Key；
+    2. 撞上 121 就记一笔 ``(第几把|接口)``，**当场换下一把把这次请求补上** ——
+       用户不该因为某一把 Key 到额度就丢掉一段路线；
+    3. 全部 Key 都废了才认输。**第一次**把腾讯的 121 原文交回去（``check_status``
+       里那段"先看已分配是不是 0"的排查文案就是这时候给的），此后直接返回
+       "今日已熔断"，**一个请求都不再发**。
+
+    **网络层错误不换 Key，直接返回**：连不上 / HTTP 4xx / 不是 JSON，换一把
+    也是同一条网线，重试只会让错误更晚出现、还多花一次超时。
+
+    顺序即优先级，没有轮询：总配额是各把之和，怎么分配都一样，而"按顺序挑第一
+    把能用的"天然就是稳定的 —— 日志里看到 ``#1`` 就说明主 Key 还有额度。
     """
-    key = get_map_key()
-    if not key:
+    keys = get_map_keys()
+    if not keys:
         return None, "no TENCENT_MAP_KEY configured"
 
-    if _is_exhausted(url):
-        return None, _quota.exhausted_error(url)
+    #: 本次真试过、并撞了 121 的最后一份响应。全部试穿时交回它，
+    #: 让上层走正常错误码路径（``TENCENT_STATUS_HINTS[121]`` 那段排查文案
+    #: 比"今日已熔断"有用得多 —— 新 Key 九成是"配额没分配"，不是真用完）。
+    last_quota_payload: dict[str, Any] | None = None
 
-    payload, error = get_json(session or build_session(), url, dict(params, key=key))
-    if error is None and isinstance(payload, dict):
-        status = as_int(payload.get("status"))
+    for index, key in keys:
+        if _is_exhausted_for(index, url):
+            continue
+
+        payload, error = get_json(
+            session or build_session(), url, dict(params, key=key)
+        )
+        if error is not None:
+            return payload, error
+
+        status = as_int(payload.get("status")) if isinstance(payload, dict) else None
         if status in EXHAUSTED_STATUS:
-            _mark_exhausted(url)
-    return payload, error
+            _mark_exhausted(index, url)
+            last_quota_payload = payload
+            continue
+
+        return payload, None
+
+    if last_quota_payload is not None:
+        return last_quota_payload, None
+
+    # 走到这里说明**发请求之前**所有 Key 就已经在熔断表里了。
+    return None, _quota.exhausted_error(url)
 
 
 #: 拼地址用的字段，顺序即书写顺序。``ad_info`` 里也有前三个，所以同一个

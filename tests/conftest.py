@@ -62,6 +62,11 @@ def _disable_map_key(monkeypatch):
     from agent_harness.tools import _amap, _baidu, _tencent
 
     monkeypatch.setattr(_tencent, "get_map_key", lambda: "")
+    # 备用 Key（``TENCENT_MAP_KEY_2`` … ``_9``）**要单独摘**：``_call`` 会依次
+    # 试 ``get_map_keys()`` 里的每一把，而那个列表 = 主 Key + 备用 Key。
+    # 只摘主 Key 的话，本机 .env 里真实存在的 ``_2`` / ``_3`` 会被拿去发请求
+    # —— 测试不但联网，还会真扣家人的额度，而且红得很随机（看谁先到上限）。
+    monkeypatch.setattr(_tencent, "_extra_map_keys", lambda: [])
     monkeypatch.setattr(_amap, "get_key", lambda: "")
     monkeypatch.setattr(_baidu, "get_key", lambda: "")
     # **浏览器端那把也要摘**：``/api/state`` 下发的是 ``get_js_key()``。
