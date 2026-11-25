@@ -931,7 +931,7 @@ def test_poi_info_offline_default_returns_no_location(monkeypatch):
     _patch_poi(monkeypatch, SEARCH_OK, FETCH_OK)
     payload = _load(travel.poi_info("灵隐寺", "杭州"))
     assert "location" not in payload
-    assert "BAIDU_MAP_AK" in payload["location_note"]
+    assert "TENCENT_MAP_KEY" in payload["location_note"]
     # 正文资料照旧 —— 取不到坐标绝不能影响主功能
     assert len(payload["pages"]) == 2
 

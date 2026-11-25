@@ -20,7 +20,7 @@ def _clean_cache():
     mapview.reset_cache()
 
 
-def _payload(points=None, provider="baidu"):
+def _payload(points=None, provider="tencent"):
     pts = points if points is not None else [
         {"lat": 30.6598, "lng": 104.0633},
         {"lat": 30.6421, "lng": 104.0831},
@@ -51,7 +51,7 @@ def test_route_path_ok(monkeypatch):
     out = mapview.route_path("driving", ORIGIN, DEST)
     assert out["ok"] is True
     assert out["mode"] == "driving"
-    assert out["source"] == "baidu_lbs"
+    assert out["source"] == "tencent_lbs"
     assert len(out["points"]) == 2
     assert out["cached"] is False
 
@@ -129,7 +129,7 @@ def test_no_geometry_when_points_too_few(monkeypatch):
 
 
 def test_provider_error_is_classified(monkeypatch):
-    payload = {"status": 302, "_provider": "baidu", "message": "配额超限"}
+    payload = {"status": 121, "_provider": "tencent", "message": "配额超限"}
     monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
     monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (payload, None))
     monkeypatch.setattr(mapview._geo, "check_status", lambda _p: ("当日额度用尽", "明天再试"))
@@ -174,7 +174,7 @@ def test_city_point_ok_and_cached(monkeypatch):
         calls.append(address)
         return _geo_payload(), None
 
-    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: True)
     monkeypatch.setattr(mapview._geo, "geocode", fake)
 
     first = mapview.city_point("深圳")
@@ -194,17 +194,17 @@ def test_city_point_needs_a_name(monkeypatch):
     assert mapview.city_point("   ")["reason"] == "bad_name"
 
 
-def test_city_point_without_geocoder_key(monkeypatch):
+def test_city_point_without_map_key(monkeypatch):
     _no_network(monkeypatch)
-    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": False})
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: False)
     out = mapview.city_point("深圳")
     assert out["ok"] is False
     assert out["reason"] == "no_key"
-    assert "百度" in out["error"]
+    assert "TENCENT_MAP_KEY" in out["error"], "报错要指名该填哪个变量"
 
 
 def test_city_point_network_error(monkeypatch):
-    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: True)
     monkeypatch.setattr(mapview._geo, "geocode", lambda *a, **k: (None, "timeout"))
     out = mapview.city_point("深圳")
     assert out["ok"] is False
@@ -214,14 +214,14 @@ def test_city_point_network_error(monkeypatch):
 @pytest.mark.parametrize(
     "payload",
     [
-        {"status": 0, "_provider": "baidu", "result": {}},                    # 没 location
-        {"status": 0, "_provider": "baidu", "result": {"location": {"lat": "x"}}},
+        {"status": 0, "_provider": "tencent", "result": {}},                  # 没 location
+        {"status": 0, "_provider": "tencent", "result": {"location": {"lat": "x"}}},
         _geo_payload(lat=104.06, lng=30.65),                                   # 经纬度写反
     ],
 )
 def test_city_point_rejects_unusable_coords(monkeypatch, payload):
     """坐标写反绝不能上图：宁可"没定位"，也不要把人丢到几百公里外。"""
-    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: True)
     monkeypatch.setattr(mapview._geo, "geocode", lambda *a, **k: (payload, None))
 
     out = mapview.city_point("深圳")
@@ -230,8 +230,8 @@ def test_city_point_rejects_unusable_coords(monkeypatch, payload):
 
 
 def test_city_point_classifies_provider_errors(monkeypatch):
-    monkeypatch.setattr(mapview._geo, "available", lambda: {"baidu": True})
-    payload = {"status": 302, "_provider": "baidu", "message": "配额超限"}
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: True)
+    payload = {"status": 121, "_provider": "tencent", "message": "配额超限"}
     monkeypatch.setattr(mapview._geo, "geocode", lambda *a, **k: (payload, None))
     monkeypatch.setattr(mapview._geo, "check_status", lambda _p: ("当日额度用尽", "明天再试"))
     monkeypatch.setattr(mapview._geo, "outcome_of", lambda _p: "quota_exhausted")

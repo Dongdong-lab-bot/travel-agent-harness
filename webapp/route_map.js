@@ -1,15 +1,15 @@
-/* 路线地图：百度 BMapGL（WebGL 版）的懒加载、定位、画线与全览。
+/* 路线地图：腾讯地图 GL（TMap）的懒加载、定位、画线与全览。
  *
  * 为什么单独一个文件：地图实例必须活在 #tab-body 之外（那边每次切页都
  * innerHTML 重建），所以它的生命周期与选项卡渲染是两件事，混在一起必丢实例。
  *
- * 四条硬要求：
+ * 六条硬要求：
  *
  * 1. **不在页面加载时拉 SDK**：没点「路线」就不该下载几百 KB 脚本。
  * 2. **没有 Key / 断网 / SDK 超时都能降级**：地图是加分项，不能成为打开页面的前提。
- * 3. **坐标系在最后一步转换**：artifacts 里是 GCJ-02，百度底图要 BD-09；
- *    浏览器定位给的是 WGS-84，所以定位要转两步。少转一层不会报错，只会整体偏
- *    500~900 米 —— 看起来像"数据错了"。
+ * 3. **坐标系只剩一步转换**：artifacts、后端折线、腾讯底图**三者都是 GCJ-02**，
+ *    所以页面上的点直接上图，不做 BD-09 换算（2026-11-25 停用百度底图后，那层
+ *    换算整个删掉了）。只有浏览器定位给的是 WGS-84，那一步仍然要转。
  * 4. **先画示意线，再换成真实道路**：真实折线逐段从 /api/route_path 取，
  *    取不到就留着虚线示意，一段失败不影响其他段。
  * 5. **一段交通方式一条线、一个颜色**：步行绿、驾车蓝、公交紫、地铁橙、
@@ -20,34 +20,34 @@
  *    改问 /api/intercity：站点取自 12306 / 机场 POI，中间**只连一条直线**，
  *    两端各接一段真实的市内公交路线 —— 地图上是"起点 → 高铁站 → 高铁站 → 终点"
  *    完整的三段，而不是一条悬在两城之间的线。
- * 7. **标签是 DOM 不是 Label**：BMapGL.Label 被 removeOverlay 后 div 会残留，
- *    重画几次就叠出好几个同样的标签。DOM + pointToPixel 才是这版 SDK 的正解。
+ * 7. **标签是 DOM 不是 Label/Marker**：SDK 的 Label 被移除后 DOM 可能残留，
+ *    重画几次就叠出好几个同样的标签。DOM + `projectToContainer` 最稳。
  *
- * 合规：只使用百度地图（国内持证地图源），不引入 Google / Mapbox / OSM；
- * 浮层给底部留 28px，百度 logo 与版权始终可见。
+ * 合规：只使用腾讯地图（国内持证地图源，审图号由 SDK 自带），不引入
+ * Google / Mapbox / OSM；浮层给底部留 28px，腾讯 logo 与版权始终可见。
  */
 (function () {
   "use strict";
 
-  var SDK_URL = "https://api.map.baidu.com/api";
+  var SDK_URL = "https://map.qq.com/api/gljs";
   var LOAD_TIMEOUT_MS = 10000;
   var TILES_TIMEOUT_MS = 8000;
 
-  /* 一段真实路线要打一次 /api/route_path。百度 Web 服务上限 3 次/秒，
+  /* 一段真实路线要打一次 /api/route_path。上游按秒限流（腾讯命中会回 120），
      一次行程十几段全并发会撞限流，所以**串行**取，并且设一个硬上限：
      超出的段保持虚线示意 —— "少画几段"比"把当天配额磨光"划算。 */
   var MAX_PATH_FETCH = 12;
 
-  /* 段与段之间至少隔这么久。百度路线规划限 3 QPS —— **串行不等于限速**：
-   * 上一段 200ms 就返回时，一秒照样能塞五六发，第四发被拒，那一段就永久
-   * 停在直线示意上（失败不进缓存，而同一批数据不会再走一遍）。350ms ≈ 2.8 QPS。 */
+  /* 段与段之间至少隔这么久。**串行不等于限速**：上一段 200ms 就返回时，
+   * 一秒照样能塞五六发，第四发被拒，那一段就永久停在直线示意上
+   * （失败不进缓存，而同一批数据不会再走一遍）。350ms ≈ 2.8 QPS。 */
   var PATH_GAP_MS = 350;
 
   /* 只有这两类失败**重试有用**：限流等一会儿就好，网络抖一下会自己恢复。
    * 其余（没 Key、没这条路、不支持）重试只是白烧配额。 */
   var PATH_RETRYABLE = { rate_limited: 1, network_error: 1 };
   var PATH_RETRY = 1;
-  var PATH_RETRY_DELAY = 900;      // 百度按秒计窗口，立刻重试等于再撞一次
+  var PATH_RETRY_DELAY = 900;      // 上游按秒计窗口，立刻重试等于再撞一次
 
   /* 每段一种交通方式一个颜色。**颜色本身是信息**：同一条行程里蓝的是车、
      绿的是走、橙的是地铁、玫红的是高铁、青的是航班 —— 用户扫一眼就知道
@@ -76,12 +76,10 @@
   /* 跨城的方式：**中间那段只连直线**。
    *
    * 不是因为"取不到几何就凑合"，而是因为跨城铁路/航路本来就没有可靠数据源：
-   * 腾讯的公交库在跨城时会返回城际铁路（画出来是市内地铁的形状），百度只给
-   * 距离耗时。用户要看的是"从深圳北到北京西"，不是"铁轨怎么拐弯"。
+   * 腾讯的公交库在跨城时会返回城际铁路（画出来是市内地铁的形状），而
+   * 两家都只给距离耗时。用户要看的是"从深圳北到北京西"，不是"铁轨怎么拐弯"。
    * 站点与时刻改由 /api/intercity 取自 12306，两端接驳仍是真实公交几何。 */
   var STRAIGHT_MODES = { rail: 1, flight: 1 };
-
-  var X_PI = (Math.PI * 3000) / 180;
 
   var sdkPromise = null;
   var map = null;
@@ -200,17 +198,13 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* 坐标转换                                                            */
+  /* 坐标                                                                */
   /* ------------------------------------------------------------------ */
 
-  function gcj02ToBd09(lng, lat) {
-    var z = Math.sqrt(lng * lng + lat * lat) + 0.00002 * Math.sin(lat * X_PI);
-    var theta = Math.atan2(lat, lng) + 0.000003 * Math.cos(lng * X_PI);
-    return {
-      lng: z * Math.cos(theta) + 0.0065,
-      lat: z * Math.sin(theta) + 0.006
-    };
-  }
+  /* 这里**没有** GCJ-02 -> BD-09 那一步了。
+     artifacts、/api/route_path 的折线、腾讯底图三者都是 GCJ-02，直接上图。
+     （2026-11-25 停用百度底图时删掉的：原来每个点都要加一次 BD-09 偏移，
+     边界上还自己算过一遍，那是这条链上唯一一处"偏了也不报错"的地方。） */
 
   var PI = Math.PI;
   var A = 6378245.0;
@@ -236,7 +230,9 @@
     return ret;
   }
 
-  /** 浏览器定位（WGS-84）-> 国测局坐标（GCJ-02）。出海就原样返回。 */
+  /** 浏览器定位（WGS-84）-> 国测局坐标（GCJ-02）。出海就原样返回。
+   *  这是**唯一**还留着的坐标换算：百度底图时代它后面还有一层 GCJ->BD-09，
+   *  换腾讯底图之后那层不需要了（腾讯就是 GCJ-02）。 */
   function wgs84ToGcj02(lng, lat) {
     if (outOfChina(lng, lat)) return { lng: lng, lat: lat };
     var dLat = transformLat(lng - 105, lat - 35);
@@ -250,12 +246,12 @@
     return { lng: lng + dLng, lat: lat + dLat };
   }
 
-  /** GCJ-02 的 (lat,lng) -> BMapGL 能吃的点。
-   *  **BMapGL.Point 是 (经度, 纬度)**，与腾讯 LatLng 相反；弄反了地图会飞到南半球。
-   *  所有 Point 都从这里出，调用点不许手写 BMapGL.Point。 */
+  /** (lat, lng) -> 地图能吃的点。
+   *  **TMap.LatLng 是 (纬度, 经度)**，与百度 `Point` 的 (经度, 纬度) 相反 ——
+   *  这正是换底图时最容易留下的坑：参数顺序照着旧代码抄会飞到南半球，
+   *  而且不报错。所有点都从这里出，调用点不许手写 `new TMap.LatLng`。 */
   function toPoint(lat, lng) {
-    var c = gcj02ToBd09(Number(lng), Number(lat));
-    return new BMapGL.Point(c.lng, c.lat);
+    return new TMap.LatLng(Number(lat), Number(lng));
   }
 
   /* ------------------------------------------------------------------ */
@@ -268,7 +264,7 @@
   }
 
   function loadSdk() {
-    if (window.BMapGL) return Promise.resolve();
+    if (window.TMap) return Promise.resolve();
     if (sdkPromise) return sdkPromise;
     if (!key) return Promise.reject(new Error("no-key"));
 
@@ -281,19 +277,16 @@
         reject(new Error("timeout"));
       }, LOAD_TIMEOUT_MS);
 
-      window.__bmapglReady = function () {
+      var script = document.createElement("script");
+      // 腾讯 GL 的 SDK **不需要 callback 参数**：脚本加载完 `window.TMap` 就有了。
+      // （百度那版要传一个全局回调名，照抄过来会让 onload 永远不 resolve。）
+      script.src = SDK_URL + "?v=1.exp&key=" + encodeURIComponent(key);
+      script.onload = function () {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         resolve();
       };
-
-      var script = document.createElement("script");
-      script.src =
-        SDK_URL +
-        "?v=3.0&type=webgl&ak=" +
-        encodeURIComponent(key) +
-        "&callback=__bmapglReady";
       script.onerror = function () {
         if (settled) return;
         settled = true;
@@ -307,89 +300,13 @@
     return sdkPromise;
   }
 
-  /** 底图弱化：网约车应用的底图都是低饱和的，POI 标注少、道路像纸。
-   *  样式接口需要合法 styleJson 与对应权限，失败就走默认底图 ——
-   *  **绝不能因为"样式没设上"而影响画线**。 */
-  /* 底图样式（V2）。三条硬约束，踩过一次都得重来：
-   *   1. 颜色必须 8 位 `#RRGGBBAA` —— 6 位会被**静默忽略**，规则等于没写；
-   *   2. V2 没有 `poi` 这个要素，只有 `poilabel`；
-   *   3. 道路按等级拆开（highway / arterial / local …），一个 `road` 管不了全城。
-   *
-   * 取舍是"半开"：POI 图标和文字**都留着**（认路全靠它），只把彩色气泡压成灰字、
-   * 底图提亮，让三条路线仍然是视野里最跳的那一层。 */
-  function applyStyle() {
-    if (!map) return;
-    var json = [
-      // 面：提亮，给彩色路线留对比
-      { featureType: "background", elementType: "geometry", stylers: { color: "#f5f7faff" } },
-      { featureType: "land", elementType: "geometry", stylers: { color: "#f8fafcff" } },
-      { featureType: "water", elementType: "geometry", stylers: { color: "#d9e8f7ff" } },
-      { featureType: "green", elementType: "geometry", stylers: { color: "#e8f1e6ff" } },
-      { featureType: "scenicspots", elementType: "geometry", stylers: { color: "#e4f0e7ff" } },
-      { featureType: "education", elementType: "geometry", stylers: { color: "#eff4faff" } },
-      { featureType: "medical", elementType: "geometry", stylers: { color: "#fbededff" } },
-
-      // 建筑：z≥15 才出现，但正是"看得出这是一条街"的关键
-      { featureType: "building", elementType: "geometry.fill", stylers: { color: "#ecf0f6ff" } },
-      { featureType: "building", elementType: "geometry.stroke", stylers: { color: "#dde4edff" } },
-
-      // 道路分等级，才有主次，不再是一坨白
-      { featureType: "highway", elementType: "geometry.fill", stylers: { color: "#ffe6a8ff" } },
-      { featureType: "highway", elementType: "geometry.stroke", stylers: { color: "#f0cf82ff" } },
-      { featureType: "cityhighway", elementType: "geometry.fill", stylers: { color: "#ffeec6ff" } },
-      { featureType: "nationalway", elementType: "geometry.fill", stylers: { color: "#ffeec6ff" } },
-      { featureType: "provincialway", elementType: "geometry.fill", stylers: { color: "#fff3d8ff" } },
-      { featureType: "arterial", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
-      { featureType: "arterial", elementType: "geometry.stroke", stylers: { color: "#e6ebf3ff" } },
-      { featureType: "tertiaryway", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
-      { featureType: "fourlevelway", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
-      { featureType: "local", elementType: "geometry.fill", stylers: { color: "#ffffffff" } },
-
-      // 轨道：地铁线是"我在哪一站"最直观的参照
-      { featureType: "railway", elementType: "geometry", stylers: { color: "#ccd4dfff", weight: "2" } },
-      { featureType: "subway", elementType: "geometry", stylers: { color: "#c4d2e6ff", weight: "2" } },
-      { featureType: "subwaystation", elementType: "geometry", stylers: { color: "#b7c7ddff" } },
-
-      // 文字统一带白描边，压在彩色路线上也认得出
-      { featureType: "city", elementType: "labels.text.fill", stylers: { color: "#2f3a48ff" } },
-      { featureType: "districtlabel", elementType: "labels.text.fill", stylers: { color: "#4a5563ff" } },
-      { featureType: "districtlabel", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
-      { featureType: "town", elementType: "labels.text.fill", stylers: { color: "#5c6773ff" } },
-      { featureType: "road", elementType: "labels.text.fill", stylers: { color: "#8a94a3ff" } },
-      { featureType: "road", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
-
-      // POI：**放回来，但压色**。图标保留（一眼认出是商场还是公园），
-      // 文字统一成灰，免得比我们画的站点名还抢眼
-      { featureType: "poilabel", elementType: "labels.icon", stylers: { visibility: "on" } },
-      { featureType: "poilabel", elementType: "labels.text.fill", stylers: { color: "#667182ff" } },
-      { featureType: "poilabel", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
-      { featureType: "scenicspotslabel", elementType: "labels.text.fill", stylers: { color: "#2f7a4dff" } },
-      { featureType: "scenicspotslabel", elementType: "labels.text.stroke", stylers: { color: "#ffffffff" } },
-      { featureType: "businesstowerlabel", elementType: "labels.text.fill", stylers: { color: "#7c8595ff" } },
-      { featureType: "companylabel", elementType: "labels.text.fill", stylers: { color: "#8b93a1ff" } },
-      { featureType: "airportlabel", elementType: "all", stylers: { visibility: "on" } },
-      { featureType: "transportationlabel", elementType: "all", stylers: { visibility: "on" } }
-    ];
-    try {
-      map.setMapStyleV2({ styleJson: json });
-    } catch (e) { /* 默认底图 */ }
-  }
-
-  /* POI / 楼块的**内容开关**。它和样式表是两套独立面板：
-   * 样式表管"长什么样"，这里管"展不展出来"。之前 POI 全关，
-   * 底图就只剩路网，用户认不出"这是哪"——所以两边都得开。 */
-  function applyDisplay() {
-    if (!map || !map.setDisplayOptions) return;
-    try {
-      map.setDisplayOptions({
-        poi: true,
-        poiIcon: true,
-        poiText: true,
-        building: true,
-        labelMargin: 6        // 标注间距，防止文字挤成一团
-      });
-    } catch (e) { /* 老版本没有这个接口，靠样式表兜着 */ }
-  }
+  /* 底图样式与 POI 开关：百度那套"内联样式表 + 内容开关"没有对应物。
+     腾讯 GL 的**个性化样式要在控制台建样式 ID**（``setMapStyleId``），不能在代码里
+     内联一份 JSON；而"展不展 POI"由构造时的 ``baseMap.features`` 决定
+     （``base`` / ``building3d`` / ``point`` / ``label``，见 ensureMap）。
+     所以这里不再有"颜色调不好就退回默认底图"的分支 —— 颜色换成 SDK 默认矢量底图，
+     路线仍是视野里最跳的那一层。要恢复低饱和底图：控制台建样式 -> 把 ID 传给
+     ``setMapStyleId``，别在这里再拼 JSON。 */
 
   function ensureMap() {
     var el = container();
@@ -397,42 +314,77 @@
     if (!el || !el.offsetWidth) return null;
     if (map) return map;
 
-    map = new BMapGL.Map(el, { enableMapClick: false });
+    map = new TMap.Map(el, {
+      center: toPoint(34.27, 108.95),      // 全国视图兜底，定位/路线到了再改
+      zoom: 5,
+      minZoom: 5,
+      maxZoom: 19,
+      pitch: 0,
+      rotation: 0,
+      viewMode: "2D",
+      showControl: true,                    // 缩放控件 + 比例尺 + 腾讯 logo（合规）
+      // POI 与路名都要：只留路网时用户认不出"这是哪"。
+      // 这相当于百度的内容开关（POI 图标/文字/楼块），但只能在构造时给。
+      baseMap: { type: "vector", features: ["base", "building3d", "point", "label"] }
+    });
 
-    var home = { lng: 108.95, lat: 34.27 };
-    map.centerAndZoom(toPoint(home.lat, home.lng), 5);
-
-    try { map.enableScrollWheelZoom(true); } catch (e) { /* ignore */ }
-    try { map.setMinZoom(5); map.setMaxZoom(19); } catch (e) { /* ignore */ }
+    try { map.setDraggable(true); } catch (e) { /* ignore */ }
+    try { map.setScrollable(true); } catch (e) { /* 老版本只在构造参数里认 */ }
 
     try {
-      map.addEventListener("dragstart", function () { autoFit = false; });
+      map.on("dragstart", function () { autoFit = false; });
     } catch (e) { /* ignore */ }
 
-    // 蓝点和所有站点标签都是 DOM 层，地图一动就要重新钉位置
-    ["moveend", "zoomend", "moving", "zooming"].forEach(function (name) {
+    // 蓝点和所有站点标签都是 DOM 层，地图一动就要重新钉位置。
+    // ``pan`` / ``zoom`` 在交互过程中持续触发（不是结束才触发），手指拖的时候
+    // 图钉才跟得住；``idle`` 兜住"惯性滑动结束后"的最后一次。
+    ["pan", "zoom", "idle", "bounds_changed"].forEach(function (name) {
       try {
-        map.addEventListener(name, function () { syncMe(); syncPins(); });
+        map.on(name, function () { syncMe(); syncPins(); });
       } catch (e) { /* 个别版本没有这些事件 */ }
     });
 
     try {
-      map.addEventListener("tilesloaded", function () {
+      map.on("tilesloaded", function () {
         tilesOk = true;
         if (tilesTimer) { clearTimeout(tilesTimer); tilesTimer = null; }
       });
     } catch (e) { /* 个别版本没有这个事件：退化成"不告警" */ }
 
-    applyStyle();
-    applyDisplay();
+    // 折线图层只建一次（见 lineLayer 的注释）。点击回调按 geometry id 反查是哪一段。
+    lineLayer = new TMap.MultiPolyline({ map: map, styles: {}, geometries: [] });
+    try {
+      lineLayer.on("click", function (evt) {
+        var g = evt && evt.geometry;
+        var rec = g && g.id ? lineRecById[g.id] : null;
+        if (rec) emit("pick", String(rec.seg));
+      });
+    } catch (e) { /* 老版本没有图层级事件：点线不高亮，不影响画线 */ }
+
     observe();
     window.addEventListener("resize", function () { resize(); });
     return map;
   }
 
+  /** 腾讯 GL 没有公开的 ``resize()`` 方法（百度有）。容器尺寸变了之后让它重排一次：
+   *  先试 ``resize``（有就用），没有就拿当前中心 ``setCenter`` 兜一下 —— 这一步会
+   *  触发一次重投影，DOM 图钉随之钉回正确像素。 */
   function resize() {
     if (!map) return;
-    try { map.resize(); } catch (e) { /* ignore */ }
+    try {
+      if (typeof map.resize === "function") { map.resize(); return; }
+      var c = map.getCenter();
+      if (c) map.setCenter(c);
+    } catch (e) { /* ignore */ }
+  }
+
+  /** 定位到某点并给一个级别。
+   *  腾讯没有 `centerAndZoom`（百度有），得分开调 `setCenter` + `setZoom`；
+   *  收成一个函数是为了让调用点的意图仍然是"跳到这里、放到这么大"。 */
+  function centerOn(point, zoom) {
+    if (!map || !point) return;
+    try { map.setCenter(point); } catch (e) { /* ignore */ }
+    if (zoom != null) { try { map.setZoom(zoom); } catch (e) { /* ignore */ } }
   }
 
   /** 拖分隔条只改 CSS 变量，不触发 window.resize；移动端抽屉是 transform，
@@ -462,10 +414,10 @@
   /* ------------------------------------------------------------------ */
 
   /* 我的位置画成一层普通的 DOM（`#route-overlay` 里的 .me-dot），坐标由
-     `map.pointToPixel()` 换算。
-     为什么不用 BMapGL.Label / Marker：实测（2026-11-17）Label 被 removeOverlay 后
-     DOM 仍留在图上，重画几轮会叠出多个蓝点；Marker 的 `icon` 在这版 SDK 里也没
-     渲染出来（div 有尺寸、无内容）。DOM 层反而最稳，还能直接用 CSS 做呼吸光圈。 */
+     `map.projectToContainer()` 换算。
+     为什么不用 SDK 的 Marker：百度那版实测（2026-11-17）Label 被移除后 DOM 仍留在
+     图上、Marker 的 icon 也不渲染；换腾讯后这套 DOM 方案同样成立且不必重写，
+     还能直接用 CSS 做呼吸光圈。 */
   function ensureMeEl() {
     if (me.el && me.el.isConnected) return me.el;
     var host = document.getElementById("route-overlay");
@@ -483,72 +435,50 @@
     if (!el) return;
     if (!map || !me.bd) { el.style.display = "none"; return; }
     var px = null;
-    try { px = map.pointToPixel(me.bd); } catch (e) { px = null; }
+    try { px = map.projectToContainer(me.bd); } catch (e) { px = null; }
     if (!px) { el.style.display = "none"; return; }
     el.style.display = "";
     el.style.transform = "translate(" + Math.round(px.x) + "px," + Math.round(px.y) + "px)";
   }
 
+  /** 定位精度圈：腾讯用 MultiCircle 图层（百度是 `map.addOverlay(new Circle)`）。
+   *  整个地图只要一个圈，所以图层只建一次、之后 setGeometries 更新。 */
   function placeMe() {
     if (!map || !me.bd) return;
     syncMe();
 
     if (me.accuracy && me.accuracy > 20) {
       try {
+        var geoms = [{ id: "me", center: me.bd, radius: me.accuracy }];
         if (!me.circle) {
-          me.circle = new BMapGL.Circle(me.bd, me.accuracy, {
-            strokeColor: "#1f7aec", strokeWeight: 1, strokeOpacity: 0.4,
-            fillColor: "#1f7aec", fillOpacity: 0.08
+          me.circle = new TMap.MultiCircle({
+            map: map,
+            styles: {
+              me: new TMap.CircleStyle({
+                color: "rgba(31,122,236,0.08)",
+                showBorder: true,
+                borderColor: "rgba(31,122,236,0.4)",
+                borderWidth: 1
+              })
+            },
+            geometries: [{ id: "me", styleId: "me", center: me.bd, radius: me.accuracy }]
           });
-          map.addOverlay(me.circle);
         } else {
-          me.circle.setCenter(me.bd);
-          me.circle.setRadius(me.accuracy);
+          me.circle.setGeometries(geoms);
         }
       } catch (e) { me.circle = null; }
     }
   }
 
-  /** IP 级兜底：拿不到精确位置时至少落在"所在城市"，不是全国地图。
-   *  4 秒拿不到就放弃 —— 这个接口偶发不回调，等下去会让"定位中"永远不结束。 */
-  function localCity() {
-    return new Promise(function (resolve) {
-      var done = false;
-      var timer = setTimeout(function () {
-        if (done) return;
-        done = true;
-        resolve(null);
-      }, 4000);
-
-      try {
-        if (!window.BMapGL || !BMapGL.LocalCity) {
-          clearTimeout(timer);
-          resolve(null);
-          return;
-        }
-        new BMapGL.LocalCity().get(function (r) {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          resolve(r && r.center ? new BMapGL.Point(r.center.lng, r.center.lat) : null);
-        });
-      } catch (e) {
-        clearTimeout(timer);
-        resolve(null);
-      }
-    });
-  }
-
-  /** 城市中心：**先问服务端**。
+  /** 城市中心：问服务端。
    *
-   *  服务端走 Web 服务 AK（稳定、结果与用户无关还能缓存）；SDK 的
-   *  ``Geocoder().getPoint()`` 依赖浏览器 AK 上勾了「地理编码」权限，实测某些 AK
-   *  上回调根本不回来 —— 只能超时兜住，白等 4 秒。所以它退成第二选择。 */
+   *  **不再有 SDK 兜底**：百度那版还有一层"IP 级城市"与"SDK 地理编码"；
+   *  腾讯 GL 没有对应组件，而且两者都依赖浏览器 Key
+   *  上勾了额外产品权限、回调还可能静默不来。服务端这条用的是 Web 服务 Key，
+   *  稳定且能进程级缓存 —— 一级就够，少两级白等。 */
   function cityCenter() {
     if (!cityName) return Promise.resolve(null);
-    return fetchCity(cityName).then(function (p) {
-      return p || sdkCityCenter(cityName);
-    });
+    return fetchCity(cityName);
   }
 
   function fetchCity(name) {
@@ -557,67 +487,24 @@
       .then(function (res) { return res.ok ? res.json() : null; })
       .then(function (data) {
         if (!data || !data.ok) return null;
-        // 服务端给的是 GCJ-02，与 artifacts 同源，这里统一转一次 BD-09
+        // 服务端给的是 GCJ-02，与 artifacts、腾讯底图同源，直接上图
         return toPoint(data.lat, data.lng);
       })
       .catch(function () { return null; });
   }
 
-  function sdkCityCenter(name) {
-    return new Promise(function (resolve) {
-      var done = false;
-      var timer = setTimeout(function () {
-        if (done) return;
-        done = true;
-        resolve(null);
-      }, 4000);
-      try {
-        if (!window.BMapGL || !BMapGL.Geocoder) {
-          clearTimeout(timer);
-          resolve(null);
-          return;
-        }
-        new BMapGL.Geocoder().getPoint(
-          name,
-          function (p) {
-            if (done) return;
-            done = true;
-            clearTimeout(timer);
-            resolve(p || null);
-          },
-          name
-        );
-      } catch (e) {
-        clearTimeout(timer);
-        resolve(null);
-      }
-    });
-  }
-
   function cityFallback() {
     if (me.bd) { me.tried = true; return Promise.resolve(me.bd); }
 
-    return localCity().then(function (p) {
-      if (p) {
-        me.bd = p;
-        me.tried = true;
-        me.precise = false;
-        placeMe();
-        if (!st.segs.length) { try { map.centerAndZoom(me.bd, 12); } catch (e) { /* ignore */ } }
-        emit("info", "未拿到精确定位，已按「所在城市」显示", "locate");
-        return me.bd;
-      }
-
-      return cityCenter().then(function (p2) {
-        if (!p2) { me.tried = true; return null; }
-        me.bd = p2;
-        me.tried = true;
-        me.precise = false;
-        placeMe();
-        if (!st.segs.length) { try { map.centerAndZoom(me.bd, 11); } catch (e) { /* ignore */ } }
-        emit("info", "未拿到精确定位，已显示「" + cityName + "」", "locate");
-        return me.bd;
-      });
+    return cityCenter().then(function (p) {
+      if (!p) { me.tried = true; return null; }
+      me.bd = p;
+      me.tried = true;
+      me.precise = false;
+      placeMe();
+      if (!st.segs.length) { centerOn(me.bd, 11); }
+      emit("info", "未拿到精确定位，已显示「" + cityName + "」", "locate");
+      return me.bd;
     });
   }
 
@@ -628,7 +515,7 @@
   function locate(force) {
     if (!map) return Promise.resolve(null);
     if (!force && me.tried) {
-      if (!st.segs.length && me.bd) { try { map.centerAndZoom(me.bd, zoomFor()); } catch (e) { /* ignore */ } }
+      if (!st.segs.length && me.bd) { centerOn(me.bd, zoomFor()); }
       return Promise.resolve(me.bd);
     }
 
@@ -653,7 +540,7 @@
           me.tried = true;
           me.precise = true;
           placeMe();
-          if (!st.segs.length) { try { map.centerAndZoom(me.bd, 15); } catch (e) { /* ignore */ } }
+          if (!st.segs.length) { centerOn(me.bd, 15); }
           retract("locate");
           resolve(me.bd);
         },
@@ -674,10 +561,10 @@
   /* ------------------------------------------------------------------ */
 
   /* 图上的"小东西"（序号徽标、地名、站点圆点、换乘环点）全部是 DOM 节点，
-     不用 `BMapGL.Label`。**实测**：这个版本的 SDK 里 `removeOverlay(label)`
-     只摘掉地图内部引用，对应的 div 还留在容器里 —— 每重画一次就多叠一层，
-     数据一换旧标签全浮出来（跨城演示里同时出现两个"起"就是这么来的）。
-     DOM 层反而简单：自己跟四个地图事件同步像素坐标即可。 */
+     不用 SDK 的 Label/Marker。**实测**（百度那版，2026-11-17）：移除 Label 只摘掉
+     地图内部引用，对应的 div 还留在容器里 —— 每重画一次就多叠一层，数据一换旧标签
+     全浮出来（跨城演示里同时出现两个"起"就是这么来的）。腾讯的 Label 没有这个
+     毛病，但 DOM 这套已经跑通、样式更自由，换底图时**原样保留**。 */
   var PINS = [];
   /* 同一次绘制里已经放过的符号。两条分段常常共用同一段地铁（来回都坐 2 号线），
      同一个站会被画两遍 —— 白描边叠两层，那几颗圆点看起来比别处粗一圈。 */
@@ -710,7 +597,7 @@
     var h = host ? host.clientHeight : 0;
     PINS.forEach(function (pin) {
       var px = null;
-      try { px = map.pointToPixel(pin.point); } catch (e) { px = null; }
+      try { px = map.projectToContainer(pin.point); } catch (e) { px = null; }
       if (!px) { pin.el.style.display = "none"; return; }
       // 视野外直接隐藏：否则缩小时一屏外的几百个站点会全堆在容器边缘
       if (px.x < -80 || px.y < -80 || (w && px.x > w + 80) || (h && px.y > h + 80)) {
@@ -747,52 +634,89 @@
     return out;
   }
 
+  /* 折线只有**一个** MultiPolyline 图层，每段是图层里的一条 geometry。
+   *
+   *  为什么不像百度那样"一段一个 Polyline 对象"：腾讯 GL 的覆盖物是**图层制**
+   *  （`addOverlay` / `removeOverlay` 这套没有对应物），一个图层里放几何，
+   *  样式靠 `styleId` 引用样式表。好处是重画只是 `setGeometries([])`，
+   *  不会像"逐个 removeOverlay"那样漏掉对象、越叠越多。
+   *
+   *  白边也不再画第二根线：`PolylineStyle` 自带 `borderWidth` / `borderColor`，
+   *  描边是渲染器画的，比"两根线叠起来"更不容易在拐角处露怯。 */
+  var lineLayer = null;       // TMap.MultiPolyline
+  var lineStyles = {};        // styleId -> TMap.PolylineStyle
+  var lineGeomById = {};      // geometryId -> geometry（更新样式时要整条传回去）
+  var lineRecById = {};       // geometryId -> {seg, baseWeight, baseOpacity, color, dashed, casing}
+  var geomSeq = 0;
+
+  function hexToRgba(hex, alpha) {
+    var h = String(hex || "#1f7aec").replace("#", "");
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    var n = parseInt(h, 16);
+    if (!isFinite(n)) return "rgba(31,122,236," + alpha + ")";
+    return "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + alpha + ")";
+  }
+
+  /** 按"颜色+宽度+透明度+虚线+包边"取样式。同样的组合只建一次 ——
+   *  一段行程里二十几条线往往只有五六种样子，逐条建样式会白占内存。 */
+  function lineStyleId(rec) {
+    var key = [rec.color, rec.weight, Math.round(rec.opacity * 100),
+      rec.dashed ? "d" : "s", rec.casing ? "c" : ""].join("|");
+    if (!lineStyles[key]) {
+      lineStyles[key] = new TMap.PolylineStyle({
+        color: hexToRgba(rec.color, rec.opacity),
+        width: rec.weight,
+        borderWidth: rec.casing ? 5 : 0,
+        borderColor: "#ffffff",
+        lineCap: "round",
+        dashArray: rec.dashed ? [10, 8] : [0, 0]
+      });
+      if (lineLayer) { try { lineLayer.setStyles(lineStyles); } catch (e) { /* ignore */ } }
+    }
+    return key;
+  }
+
   /** 清理路线相关的 overlay。
-   *  **不动"我的位置"**：它在整张地图里只有一个，清掉再补会重复（Label/Marker
-   *  被 clearOverlays 移除后重新 add，DOM 可能残留）。它只更新位置。 */
+   *  **不动"我的位置"**：它的 DOM 节点与精度圈单独维护（见 placeMe/syncMe）。 */
   function clearAllOverlays() {
     if (!map) return;
-    function drop(o) { try { map.removeOverlay(o); } catch (e) { /* ignore */ } }
-    // st.lines / st.casings 是**按段分组**的数组：一段公交可能画出三根线
-    // （步行接驳 + 地铁 + 换乘后再走），清的时候要展开。
-    st.lines.forEach(function (group) { (group || []).forEach(drop); });
-    st.casings.forEach(function (group) { (group || []).forEach(drop); });
+    if (lineLayer) { try { lineLayer.setGeometries([]); } catch (e) { /* ignore */ } }
+    lineStyles = {};
+    lineGeomById = {};
+    lineRecById = {};
     clearPins();
     st.lines = [];
     st.casings = [];
   }
 
-  /** 一条折线 + 它的白色包边。导航软件那种"路线包边"就是两条线叠出来的。
-   *  公交方案里一段行程含多种交通方式，会调多次 —— 所以这里只管"画一根"，
-   *  "哪几根属于同一张卡片"由 ``st.lines[i]`` 这个数组表达。 */
+  /** 画一根线。公交方案里一段行程含多种交通方式，会调多次 —— 所以这里只管
+   *  "画一根"，"哪几根属于同一张卡片"由 ``st.lines[i]``（几何 id 数组）表达。 */
   function pushLine(points, style, i, opts) {
     var opt = opts || {};
-    var weight = opt.weight || style.weight;
+    if (!map || !lineLayer || !points || points.length < 2) return null;
 
-    if (!opt.noCasing) {
-      var casing = new BMapGL.Polyline(points, {
-        strokeColor: "#ffffff",
-        strokeWeight: weight + 5,
-        strokeOpacity: 0.9,
-        strokeStyle: "solid"
-      });
-      try { map.addOverlay(casing); } catch (e) { casing = null; }
-      if (casing) st.casings[i] = (st.casings[i] || []).concat(casing);
-    }
+    var rec = {
+      seg: i,
+      color: style.color,
+      weight: opt.weight || style.weight,
+      baseWeight: opt.weight || style.weight,
+      baseOpacity: opt.opacity == null ? 0.95 : opt.opacity,
+      opacity: opt.opacity == null ? 0.95 : opt.opacity,
+      dashed: !!opt.dashed,
+      casing: !opt.noCasing
+    };
+    rec.styleId = lineStyleId(rec);
 
-    var line = new BMapGL.Polyline(points, {
-      strokeColor: style.color,
-      strokeWeight: weight,
-      strokeOpacity: opt.opacity == null ? 0.95 : opt.opacity,
-      strokeStyle: opt.dashed ? "dashed" : "solid"
-    });
-    line._baseWeight = weight;
+    var id = "ln" + (geomSeq += 1);
+    var geometry = { id: id, styleId: rec.styleId, paths: points };
+    lineGeomById[id] = geometry;
+    lineRecById[id] = rec;
+    st.lines[i] = (st.lines[i] || []).concat(id);
+
     try {
-      line.addEventListener("click", function () { emit("pick", String(i)); });
-    } catch (e) { /* ignore */ }
-    try { map.addOverlay(line); } catch (e) { return null; }
-    st.lines[i] = (st.lines[i] || []).concat(line);
-    return line;
+      lineLayer.add([geometry]);
+    } catch (e) { return null; }
+    return id;
   }
 
   function legPoints(leg) {
@@ -969,7 +893,7 @@
         -11,
         -11
       );
-      // 名字放到序号圆点**右侧**，不放在正下方：百度自己的 POI 文字
+      // 名字放到序号圆点**右侧**，不放在正下方：底图自己的 POI 文字
       // 一律压在点位正下方，放同一个位置必然撞字（景点/商场尤其密）。
       addPin(esc(p.name || ""), toPoint(p.lat, p.lng), 4, -8, "route-name");
     });
@@ -988,20 +912,30 @@
     applyActive();
   }
 
+  /** 选中态：选中的那段加粗、其他段压淡。
+   *  腾讯的线样式只能整条换（没有 `setStrokeWeight`），所以做法是**换 styleId**：
+   *  按新宽度/透明度取一个新样式，再把 geometry 整条 updateGeometries 回去。
+   *  白边跟着样式走，不用单独处理。 */
   function applyActive() {
+    if (!lineLayer) return;
+    var changed = [];
     st.segs.forEach(function (seg, i) {
       var on = st.active < 0 || st.active === i;
-      (st.lines[i] || []).forEach(function (line) {
-        var base = line._baseWeight || (MODE[seg.mode] || MODE.driving).weight;
-        try {
-          line.setStrokeOpacity(on ? (i === st.active ? 1 : 0.95) : 0.2);
-          line.setStrokeWeight(i === st.active ? base + 3 : base);
-        } catch (e) { /* ignore */ }
-      });
-      (st.casings[i] || []).forEach(function (casing) {
-        try { casing.setStrokeOpacity(on ? 0.9 : 0.15); } catch (e) { /* ignore */ }
+      (st.lines[i] || []).forEach(function (id) {
+        var rec = lineRecById[id];
+        var geom = lineGeomById[id];
+        if (!rec || !geom) return;
+        rec.weight = i === st.active ? rec.baseWeight + 3 : rec.baseWeight;
+        rec.opacity = on ? (i === st.active ? 1 : rec.baseOpacity) : 0.2;
+        var sid = lineStyleId(rec);
+        if (sid !== geom.styleId) {
+          geom.styleId = sid;
+          changed.push(geom);
+        }
       });
     });
+    if (!changed.length) return;
+    try { lineLayer.updateGeometries(changed); } catch (e) { /* ignore */ }
   }
 
   function segPointsOf(seg) {
@@ -1032,17 +966,6 @@
     return pts;
   }
 
-  /** 墨卡托纵坐标（纬度 -> 无量纲）。像素 y 与它成线性关系。 */
-  function merc(latDeg) {
-    var r = (latDeg * Math.PI) / 180;
-    return Math.log(Math.tan(Math.PI / 4 + r / 2));
-  }
-
-  /** 反墨卡托（无量纲 -> 纬度）。 */
-  function invMerc(m) {
-    return ((2 * Math.atan(Math.exp(m)) - Math.PI / 2) * 180) / Math.PI;
-  }
-
   /** 抽屉此刻**实际**占了多高（像素）。
    *
    *  `setBottomInset` 是渲染抽屉之后才传进来的，而且只在"变了 2px 以上"时生效；
@@ -1071,7 +994,7 @@
     var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     pts.forEach(function (p) {
       var px = null;
-      try { px = map.pointToPixel(p); } catch (e) { px = null; }
+      try { px = map.projectToContainer(p); } catch (e) { px = null; }
       if (!px || !isFinite(px.x) || !isFinite(px.y)) return;
       if (px.x < minX) minX = px.x;
       if (px.x > maxX) maxX = px.x;
@@ -1084,72 +1007,56 @@
 
   /** 把一组点摆进"抽屉以上"那块可见区。
    *
-   *  做法：**先造一个比内容更大的取景框，再交给 `setViewport`**。
-   *  setViewport 会把整个框塞进容器，框内的内容就自然落在框该在的位置 ——
-   *  上边留 56px 让开状态条、下边留"抽屉高度 + 40"、左右各 24px。
-   *
-   *  为什么绕这么一圈（三条都是实测踩出来的）：
-   *  1. `setViewport` 的 `margins` 这版 SDK **完全不认**：传 `[56,24,490,24]`
-   *     与不传，中心与缩放一模一样（见 `.tmp-pytest/margin_probe.py`）。
-   *  2. `setZoom` / `setCenter` **异步生效**，同一帧里 `getZoom`/`pointToPixel`
-   *     还是旧值；想"量了再调"永远差半步，调两次就是把视野抖两下。
-   *  3. `pixelToPoint` 与 `pointToPixel` 不是同一套坐标（拿屏幕像素喂进去，
-   *     中心会差半屏）。
-   *  只有 `setViewport` 是"说一次就到位"，所以只让它干活：把留白折成经纬度
-   *  加进框里，缩放与居中一次算完。 */
+   *  腾讯 GL 的 `fitBounds(bounds, {padding})` **原生支持四边独立留白**
+   *  （`{top,bottom,left,right}`，见 FitBoundsOptions），所以百度那套"把留白折成
+   *  经纬度再加进取景框"的绕法整段删掉了：那时 `setViewport` 的 `margins` 不生效，
+   *  才不得不自己算墨卡托包围盒。现在一次说清四边各让开多少即可 ——
+   *  上边让开状态条、下边让开抽屉、左右各 24，剩下的交给 SDK。 */
   function fitVisible(pts) {
     if (!map || !pts.length) return;
-    var size = null;
-    try { size = map.getSize(); } catch (e) { size = null; }
-    var W = size ? Number(size.width) : 0;
-    var H = size ? Number(size.height) : 0;
+    var bounds = boundsOf(pts);
+    if (!bounds) return;
+
+    var el = container();
+    var W = el ? el.clientWidth : 0;
+    var H = el ? el.clientHeight : 0;
     if (!W || !H) {
-      try { map.setViewport(pts); } catch (e) { /* ignore */ }
+      try { map.fitBounds(bounds, { padding: 24 }); } catch (e) { /* ignore */ }
       return;
     }
 
     var box = visibleBox(W, H);
-    var availW = Math.max(80, box.right - box.left);
-    var availH = Math.max(80, box.bottom - box.top);
-
-    // 内容包围盒：经度直接比，纬度换成墨卡托再比（否则高纬度会被拉长）
-    var minLng = Infinity, maxLng = -Infinity, minM = Infinity, maxM = -Infinity;
-    pts.forEach(function (p) {
-      var lng = Number(p.lng), lat = Number(p.lat);
-      if (!isFinite(lng) || !isFinite(lat)) return;
-      if (lng < minLng) minLng = lng;
-      if (lng > maxLng) maxLng = lng;
-      var m = merc(lat);
-      if (m < minM) minM = m;
-      if (m > maxM) maxM = m;
-    });
-    if (!isFinite(minLng) || !isFinite(minM)) return;
-
-    var lngSpan = Math.max(1e-7, maxLng - minLng);
-    var mSpan = Math.max(1e-9, maxM - minM);
-    // 四周留白按"像素占比"折成度数：内容占 availW/availH 像素，
-    // 留白 px 对应 lngSpan * px / availW
-    var padL = (box.left / availW) * lngSpan;
-    var padR = ((W - box.right) / availW) * lngSpan;
-    var padT = (box.top / availH) * mSpan;
-    var padB = ((H - box.bottom) / availH) * mSpan;
-
-    var frame = [
-      toPoint(invMerc(maxM + padT), maxLng + padR),
-      toPoint(invMerc(minM - padB), minLng - padL)
-    ];
+    var padding = {
+      top: box.top,
+      left: box.left,
+      right: Math.max(24, W - box.right),
+      bottom: Math.max(24, H - box.bottom)
+    };
     try {
-      map.setViewport(frame.concat(pts));
+      map.fitBounds(bounds, { padding: padding });
     } catch (e) {
-      try { map.setViewport(pts); } catch (e2) { /* ignore */ }
+      try { map.fitBounds(bounds, { padding: 24 }); } catch (e2) { /* ignore */ }
     }
+  }
+
+  /** 一组点的经纬度包围盒。`null` = 没有可用的点。
+   *  直接用 `LatLngBounds.extend()` 累积，不再自己算墨卡托 —— 边界框交给 SDK 判。 */
+  function boundsOf(pts) {
+    var bounds = null;
+    pts.forEach(function (p) {
+      var lat = Number(p && p.lat), lng = Number(p && p.lng);
+      if (!isFinite(lat) || !isFinite(lng)) return;
+      if (!bounds) bounds = new TMap.LatLngBounds(new TMap.LatLng(lat, lng), new TMap.LatLng(lat, lng));
+      else bounds.extend(new TMap.LatLng(lat, lng));
+    });
+    return bounds;
   }
 
   function fitAll() {
     if (!map) return;
     var pts = pathPoints();
     if (!pts.length) {
-      if (me.bd) { try { map.centerAndZoom(me.bd, 15); } catch (e) { /* ignore */ } }
+      if (me.bd) { centerOn(me.bd, 15); }
       return;
     }
     autoFit = true;
@@ -1273,7 +1180,7 @@
   }
 
   /** 取一段几何，限流/断网时补一次。
-   *  退避 900ms 是因为百度按秒计窗口 —— 立刻重试等于在同一个窗口里再撞一次。 */
+   *  退避 900ms 是因为上游按**秒**计限流窗口 —— 立刻重试等于在同一个窗口里再撞一次。 */
   function fetchGeomWithRetry(seg, left) {
     return fetchGeom(seg).then(function (out) {
       var got = out.points || out.legs;
@@ -1368,7 +1275,7 @@
 
     var failed = [];
 
-    // 串行 **+ 定间隔**：先画出来的段先显示，且真的压住百度的 3 QPS。
+    // 串行 **+ 定间隔**：先画出来的段先显示，且真的压住上游的每秒限流。
     // 只串行不限速的话，上一段 200ms 返回，一秒照样能打五六发。
     (function step(k) {
       if (st.seq !== seq) return;                   // 数据已经换了，这批作废
@@ -1415,8 +1322,8 @@
       if (tilesOk) return;
       emit(
         "warn",
-        "底图瓦片没加载出来：点与线是正常的，缺的只是百度底图。" +
-          "去开放平台看浏览器端 AK ① 有没有勾「jsapi底图」，② Referer 白名单是否放行本站。"
+        "底图瓦片没加载出来：点与线是正常的，缺的只是腾讯底图。" +
+          "去腾讯位置服务控制台看这把 Key ① 有没有勾「JavaScript API GL」，② 域名白名单是否放行本站。"
       );
     }, TILES_TIMEOUT_MS);
   }
@@ -1429,7 +1336,7 @@
 
     if (!key) key = readKey();
     if (!key) {
-      emit("warn", "地图未配置（缺少浏览器端 AK）。分段信息仍可查看。");
+      emit("warn", "地图未配置（缺少腾讯地图 Key）。分段信息仍可查看。");
       return Promise.resolve({ ok: false, reason: "no_key" });
     }
 
@@ -1473,7 +1380,7 @@
         return { ok: true };
       })
       .catch(function () {
-        emit("warn", "地图脚本加载失败：可能是断网，或浏览器端 AK 的 Referer 白名单没放行本页。");
+        emit("warn", "地图脚本加载失败：可能是断网，或腾讯 Key 的域名白名单没放行本页。");
         return { ok: false, reason: "sdk" };
       });
   }
@@ -1509,7 +1416,7 @@
 
     locate: function () {
       return locate(true).then(function (p) {
-        if (p && map) { autoFit = false; try { map.centerAndZoom(p, zoomFor()); } catch (e) { /* ignore */ } }
+        if (p && map) { autoFit = false; centerOn(p, zoomFor()); }
         return p;
       });
     },
@@ -1552,7 +1459,7 @@
       autoFit = true;
       if (map) {
         // 换会话时连"我的位置"一起清掉：下一个会话重新定位，避免旧点留着
-        if (me.circle) { try { map.removeOverlay(me.circle); } catch (e) { /* ignore */ } }
+        if (me.circle) { try { me.circle.setMap(null); } catch (e) { /* ignore */ } }
       }
       if (me.el && me.el.parentNode) me.el.parentNode.removeChild(me.el);
       me.el = null;
@@ -1572,10 +1479,9 @@
      *  视野"偏了半屏"这类问题只靠截图猜会绕很久，把中间量摊开最快。 */
     fitInfo: function () {
       if (!map) return null;
-      var size = null;
-      try { size = map.getSize(); } catch (e) { size = null; }
-      var W = size ? Number(size.width) : 0;
-      var H = size ? Number(size.height) : 0;
+      var el = container();
+      var W = el ? el.clientWidth : 0;
+      var H = el ? el.clientHeight : 0;
       var bbox = pixelBox(pathPoints());
       var c = map.getCenter();
       return {
@@ -1589,7 +1495,6 @@
         autoFit: autoFit
       };
     },
-    toBd09: gcj02ToBd09,
     wgs84ToGcj02: wgs84ToGcj02
   };
 })();

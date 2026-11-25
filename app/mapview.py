@@ -1,16 +1,20 @@
-"""地图展示层：浏览器端 AK 与折线几何。
+"""地图展示层：浏览器端 Key 与折线几何。
 
 分工：``api.py`` 只管取参数、判权限；地图相关的判断与缓存都放这里。
 
 三件事：
 
-1. **只下发浏览器端 AK**。``BAIDU_MAP_JS_AK`` 是给网页底图用的、靠 Referer 白名单
-   保护；服务端 AK（``BAIDU_MAP_AK``）绝不能出现在响应里。
+1. **只下发浏览器端 Key**。``TENCENT_MAP_JS_KEY``（没单独配就是
+   ``TENCENT_MAP_KEY``）是给网页底图用的、靠 Referer 白名单保护；服务端那把
+   绑的是 IP 白名单，绝不能出现在响应里。
 2. **校验 ``"纬度,经度"``**。这条链上"经纬度写反"不会报错，只会把点丢到几百公里外，
    所以用中国大陆范围兜底（104 当纬度会立刻被 ``>54`` 拦下）。
 3. **代理折线并缓存结论**。折线一条一两百个点，进模型上下文就是几万 token 的噪音，
    所以它只走这里、只给前端。几何是客观数据、与用户无关，缓存可以进程级共享；
    失败结论只钉 60 秒 —— 配额恢复后要能重试，不能被一次临时错误永久钉死。
+
+坐标系统一了：腾讯与 artifacts 都是 **GCJ-02**，不再需要 BD-09 换算
+（2026-11-25 停用百度底图后，前端那层 ``gcj02ToBd09`` 一并删掉）。
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-from agent_harness.tools import _baidu, _geo
+from agent_harness.tools import _geo, _tencent
 
 __all__ = [
     "MODES",
@@ -35,10 +39,10 @@ __all__ = [
     "transit_path",
 ]
 
-#: 折线只支持这三种。公交**不走这里** —— 它的 `steps[].lines[].polyline`
+#: 折线只支持这三种。公交**不走这里** —— 它的 `legs[].lines[]`
 #: 结构与驾车完全不同（见 :func:`transit_path`），硬塞进同一条通路会让"哪段是
 #: 步行、哪段是地铁"这层信息丢掉。有意的分工，不是遗漏。
-MODES: tuple[str, ...] = tuple(_baidu.PATH_MODES)
+MODES: tuple[str, ...] = tuple(_tencent.PATH_MODES)
 
 #: 缓存条数。一条行程十几段，256 足够覆盖十几个会话；再多就是内存换不到命中率。
 MAX_CACHE = 256
@@ -62,9 +66,9 @@ def browser_key() -> str:
     """唯一允许下发前端的 Key。
 
     ``webapp/route_map.js`` 从 ``/api/state`` 的 ``map_key`` 拿它；
-    服务端 AK 走 ``_baidu.get_key()``，**不经过任何响应体**。
+    服务端那把走 ``_tencent.get_map_key()``，**不经过任何响应体**。
     """
-    return _baidu.get_js_key()
+    return _tencent.get_js_key()
 
 
 def fmt(lat: float, lng: float) -> str:
@@ -79,9 +83,9 @@ def fmt(lat: float, lng: float) -> str:
 def parse_latlng(text: str) -> tuple[float, float] | None:
     """``"纬度,经度"`` -> ``(lat, lng)``；不合法返回 ``None``。
 
-    只认这一种写法：入参顺序与 ``plan_route`` 一致（纬度在前），而百度返回的折线
-    是 ``经度,纬度``（在 ``_baidu.parse_path`` 里已经换过）。一进一出顺序相反是
-    这条链上最容易犯的错，所以这里不做任何"智能猜测"。
+    只认这一种写法：入参顺序与 ``plan_route`` 一致（纬度在前），而路线接口返回的
+    折线是 ``[{"lat","lng"}]`` 对象数组（``_tencent.decode_polyline`` 出来就是这个
+    形状）。一进一出顺序相反是这条链上最容易犯的错，所以这里不做任何"智能猜测"。
     """
     parts = str(text or "").strip().split(",")
     if len(parts) != 2:
@@ -157,13 +161,13 @@ def _fetch(mode: str, origin: str, destination: str) -> dict[str, Any]:
             "error": f"折线暂不支持 {mode}（公交只给距离与耗时，没有站点几何）",
         }
 
-    # **不能用 has_any_key()**：腾讯/高德没有折线能力，只配它们时"地图可用"成立、
-    # "画真实路线"不成立，混成一个闸会把"没配百度"误报成 network_error。
+    # **不能用 has_any_key()**：一家 provider 存在不等于它有折线能力（高德就没有），
+    # 混成一个闸会把"没配折线源"误报成 network_error。
     if not _geo.path_available():
         return {
             "ok": False,
             "reason": "no_key",
-            "error": "折线只有百度地图提供（BAIDU_MAP_AK），当前没有可用的折线源；地图会显示点与示意连线。",
+            "error": "没有可用的折线源（TENCENT_MAP_KEY，且控制台要勾 WebServiceAPI）；地图会显示点与示意连线。",
         }
 
     payload, request_error = _geo.route_path(mode, origin, destination)
@@ -210,7 +214,7 @@ def _fetch(mode: str, origin: str, destination: str) -> dict[str, Any]:
 def _fetch_transit(origin: str, destination: str) -> dict[str, Any]:
     """公交几何的真正取数（唯一联网的一步，测试直接换掉它）。"""
     # 与 ``path_available()`` 同理，这里必须用**公交几何专用**的闸：
-    # 只配百度时"能算公交方案"成立、"能画公交"不成立。
+    # 有地图能力不等于能画公交（本项目里只有腾讯出 ``legs``）。
     if not _geo.transit_path_available():
         return {
             "ok": False,
@@ -324,17 +328,16 @@ clean_leg = _clean_leg
 
 
 def city_point(name: str) -> dict[str, Any]:
-    """城市名 -> 城市中心 ``{lat, lng}``（GCJ-02，前端再转 BD-09 上图）。
+    """城市名 -> 城市中心 ``{lat, lng}``（**GCJ-02**，与 artifacts、腾讯底图同一坐标系）。
 
     这是地图定位的**最后一级兜底**：浏览器定位被拒（非 HTTPS、用户点了拒绝）、
-    百度 ``LocalCity`` 又拿不到中心时，地图会停在默认的全国视图 —— 用户看到的是
-    "地图坏了"，而不是"没定位到"。
+    前端拿不到城市中心时，地图会停在默认的全国视图 —— 用户看到的是"地图坏了"，
+    而不是"没定位到"。
 
     ## 为什么不放在前端做
 
-    GL SDK 的 ``Geocoder().getPoint()`` 依赖 AK 上勾选的「地理编码」服务权限。
-    实测某些 AK 上这个回调**根本不来**（不是返回错误，是静默不回调），前端只能靠
-    超时兜住，一级级等下去就是十几秒的白屏。服务端这条用的是 Web 服务 AK，稳定，
+    浏览器端的地理编码依赖 Key 上勾选的产品权限，回调静默不来时前端只能靠超时兜住，
+    一级级等下去就是十几秒的白屏。服务端这条用的是 Web 服务 Key，稳定，
     而且结果与用户无关、可以进程级缓存。
     """
     name = str(name or "").strip()
@@ -363,11 +366,11 @@ def city_point(name: str) -> dict[str, Any]:
 
 def _city_lookup(name: str) -> dict[str, Any]:
     """真正去问地理编码的那一步（测试直接换掉它）。"""
-    if not _geo.available().get("baidu"):
+    if not _geo.has_any_key():
         return {
             "ok": False,
             "reason": "no_key",
-            "error": "地理编码只有百度地图提供（BAIDU_MAP_AK），当前没有可用的地名解析源。",
+            "error": "没有可用的地名解析源（TENCENT_MAP_KEY）。",
         }
 
     payload, request_error = _geo.geocode(name)

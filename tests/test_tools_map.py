@@ -298,8 +298,8 @@ def test_plan_route_reports_missing_key(monkeypatch):
     assert "no map API key configured" in result["error"]
     # 变量名只在 ``_geo.NO_KEY_HINT`` 里定义一次，工具把整句放进 hint。
     # 三个变量都要点到：手上只有腾讯或高德 Key 的人不该被劝去申请百度。
-    assert "BAIDU_MAP_AK" in result["hint"]
-    assert "TENCENT_MAP_KEY" in result["hint"] and "AMAP_KEY" in result["hint"]
+    assert "TENCENT_MAP_KEY" in result["hint"]
+    assert "TENCENT_MAP_KEY" in result["hint"]
 
 
 @pytest.mark.parametrize(

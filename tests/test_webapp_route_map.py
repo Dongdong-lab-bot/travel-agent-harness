@@ -26,26 +26,35 @@ CSS = (ROOT / "webapp" / "style.css").read_text(encoding="utf-8")
 # ----------------------------------------------------------------------
 
 
-def test_uses_bmapgl_webgl():
-    assert "BMapGL" in RM
-    assert "type=webgl" in RM, "百度 GL 版必须在 URL 里带 type=webgl"
-    assert "ak=" in RM and "encodeURIComponent(key)" in RM
+def test_uses_tencent_gl():
+    """底图是腾讯 GL（2026-11-25 停用百度）。SDK 地址与 Key 参数都不能再是百度那套。"""
+    assert "https://map.qq.com/api/gljs" in RM
+    assert "v=1.exp&key=" in RM and "encodeURIComponent(key)" in RM
+    assert "BMapGL" not in RM, "百度 SDK 的调用点必须全部清掉"
+    # 腾讯 GL **不需要 callback 参数**（百度那版要），照抄会让 onload 永不 resolve
+    assert "script.onload" in RM
+    assert "__bmapglReady" not in RM
 
 
-def test_point_is_longitude_first():
-    """``BMapGL.Point`` 是 (经度, 纬度)。反了地图会飞到南半球。"""
-    occurrences = re.findall(r"new BMapGL\.Point\(([^)]*)\)", RM)
+def test_point_is_latitude_first():
+    """``TMap.LatLng`` 是 (纬度, 经度) —— 与百度 ``Point`` 的 (经度, 纬度) **相反**。
+
+    反了地图会飞到南半球，而且不报错。所有点都从 ``toPoint`` 一处产出，
+    这里守住"唯一出口"，顺带守住参数顺序。
+    """
+    assert "new TMap.LatLng(Number(lat), Number(lng))" in RM
+    occurrences = re.findall(r"new TMap\.LatLng\(([^)]*)\)", RM)
     assert occurrences
     for args in occurrences:
-        first = args.split(",")[0]
-        assert "lng" in first, f"第一个参数必须是经度，实际是：{args!r}"
+        first = args.split(",")[0].strip()
+        assert "lat" in first, f"第一个参数必须是纬度，实际是：{args!r}"
 
 
-def test_converts_both_coordinate_systems():
-    """artifacts 是 GCJ-02、底图要 BD-09；浏览器定位是 WGS-84。
-    少转一层不会报错，只会整体偏 500~900 米。"""
-    assert "gcj02ToBd09" in RM
-    assert "0.0065" in RM and "0.006" in RM and "X_PI" in RM
+def test_only_wgs84_conversion_remains():
+    """artifacts / 后端折线 / 腾讯底图三者同为 GCJ-02，所以 BD-09 那层必须删掉；
+    浏览器定位给的是 WGS-84，那一步仍然要转，且境外不能套国内加偏公式。"""
+    assert "gcj02ToBd09" not in RM, "腾讯底图不需要 BD-09 换算，留着就是偏 900 米"
+    assert "0.0065" not in RM and "X_PI" not in RM
     assert "wgs84ToGcj02" in RM
     assert "outOfChina" in RM, "境外坐标不能套国内加偏公式"
 
@@ -101,85 +110,91 @@ def test_sdk_load_failure_can_retry():
 # ----------------------------------------------------------------------
 
 
-def test_location_falls_back_to_city_then_route():
+def test_location_falls_back_to_city_center():
+    """精确位置拿不到时退到"会话城市的地理中心"，而不是停在全国视图。"""
     assert "navigator.geolocation" in RM
-    assert "BMapGL.LocalCity" in RM
     assert "未拿到精确定位" in RM, "拒绝授权/非 HTTPS 时不能写成「你拒绝了定位」"
+    # 腾讯 GL 没有 LocalCity / Geocoder 组件，这两条 SDK 兜底必须删干净
+    assert "LocalCity" not in RM
+    assert "Geocoder" not in RM
 
 
 def test_city_fallback_never_lands_on_the_whole_country():
-    """三级兜底：精确定位 → IP 城市 → **会话城市的地理中心**。
+    """两级兜底：精确定位 → **会话城市的地理中心**（服务端解析）。
 
-    没有第三级时，浏览器禁定位 + LocalCity 不回调（它偶发不回调），地图会停在
-    全国视图，看起来像"地图坏了"。城市名由 tabs 从当前会话/常住城市带进来。
+    没有第二级时，浏览器禁定位 + 城市未知，地图会停在默认的全国视图，
+    看起来像"地图坏了"。城市名由 tabs 从当前会话/常住城市带进来。
     """
-    assert "BMapGL.Geocoder" in RM and "cityCenter" in RM
     fallback = RM.split("function cityFallback()")[1].split("function locate(")[0]
-    assert "localCity()" in fallback and "cityCenter()" in fallback, "两级兜底要串起来"
+    assert "cityCenter()" in fallback
     assert "setCity" in RM.split("window.RouteMap")[1]
     assert "payload.city" in RM, "show 自己也要接住城市，不能只靠 setCity"
 
-    # 城市中心走**服务端**解析：浏览器 AK 可能根本没勾「地理编码」，SDK 的
-    # getPoint 会静默不回调，前端只能干等超时
+    # 城市中心走**服务端**：浏览器 Key 未必勾了地理编码，SDK 那条还会静默不回调
     assert "/api/city_center" in RM
-    assert RM.index("/api/city_center") < RM.index("BMapGL.Geocoder"), "服务端那条要先试"
+    assert "function cityCenter" in RM
+    assert "fetchCity" in RM
+    assert "centerOn(me.bd, 11)" in RM, "城市中心给 11 级；街道级会停在某个路口"
 
     # 同一批数据复用视野时才补定位（先点路线页、后打开会话），且只补一次
     assert "!me.tried) locate(false)" in RM
 
     # 城市由会话带来：chat 打开会话时记下，tabs 渲染路线页时传给地图
     assert "S.convCity" in CHAT
-    assert re.search(r"city:\s*routeCity\(\)", TABS)
+    assert "city: routeCity()" in TABS
     assert "home_city" in TABS, "会话还没打开就点路线页时，用常住城市兜底"
 
 
 def test_my_location_is_pinned_with_projection():
-    """我的位置画成 DOM 层 + ``pointToPixel``。
+    """我的位置画成 DOM 层 + ``projectToContainer``（腾讯 GL 的投影方法）。
 
-    实测 Label 被 removeOverlay 后 DOM 仍留在图上（重画会叠出多个蓝点），
-    Marker 的 ``icon`` 在这版 SDK 里也没渲染出来。DOM 层最稳，还能用 CSS 做光圈。
+    百度那版实测 Label 移除后 DOM 仍留在图上（重画会叠出多个蓝点）、Marker 的
+    icon 也不渲染；DOM 层最稳，还能用 CSS 做光圈。换腾讯后这套原样保留，
+    只把投影方法从 ``pointToPixel`` 换成 ``projectToContainer``。
     """
-    assert "pointToPixel" in RM
+    assert "projectToContainer" in RM
+    assert "pointToPixel" not in RM
     assert "me-dot" in RM and ".me-dot" in CSS
     assert "@keyframes me-pulse" in CSS
-    assert "new BMapGL.Marker" not in RM
+    assert "new TMap.MultiMarker" not in RM
 
 
-# ----------------------------------------------------------------------
-# 画线与视野
-# ----------------------------------------------------------------------
+def test_route_is_cased_with_polyline_border():
+    """导航软件那种"路线包边"：腾讯用 ``PolylineStyle.borderWidth`` 描边。
 
-
-def test_route_is_cased_with_two_polylines():
-    """导航软件那种"路线包边"是两条线叠出来的：下层宽浅、上层窄深。"""
-    assert RM.count("new BMapGL.Polyline") >= 2
-    assert "weight + 5" in RM
-    assert 'strokeColor: "#ffffff"' in RM
+    不再画第二根白线 —— 一个 MultiPolyline 图层里每段一条 geometry，
+    白边由渲染器画，拐角处不会露怯，重画也只是 ``setGeometries([])``。
+    """
+    assert "borderWidth: rec.casing ? 5 : 0" in RM
+    assert 'borderColor: "#ffffff"' in RM
+    assert "new TMap.MultiPolyline" in RM
+    assert "new BMapGL.Polyline" not in RM
 
 
 def test_fit_whole_route_inside_the_visible_area():
     """全览必须落在"抽屉以上"的可见区，否则整条路线有一半压在卡片底下。
 
-    **不再依赖 setViewport 的 margins**：实测这版 BMapGL 在 Chrome 上完全忽略
-    它（传与不传得到的中心、缩放一模一样），整条线会偏到一边。现在的做法是
-    "造一个比内容更大的取景框，再交给 setViewport" —— 一次算完缩放与居中。
+    腾讯 GL 的 ``fitBounds(bounds, {padding})`` **原生支持四边独立留白**，
+    所以百度那套"自己算墨卡托、把留白折成经纬度加进取景框"整段删掉了。
+    这里守的是：四边留白真的传给了 fitBounds，且仍然按现场量的抽屉高度算。
 
     反例说明为什么值得一条用例：跨城 1900 km 那条线原来只占屏幕左边 1/4，
     右边全是海面，用户会以为地图坏了。
     """
-    block = RM.split("function fitVisible", 1)[1].split("function fitAll", 1)[0]
-    assert "setViewport(frame.concat(pts))" in block, "取景框要连同真实点一起交给 setViewport"
-    assert "padT" in block and "padB" in block and "padL" in block and "padR" in block
-    assert "function merc(" in RM and "function invMerc(" in RM
+    block = RM.split("function fitVisible", 1)[1].split("function boundsOf", 1)[0]
+    assert "fitBounds(bounds, { padding: padding })" in block
+    for side in ("top:", "left:", "right:", "bottom:"):
+        assert side in block, f"padding 缺 {side}"
     assert "visibleBox" in RM
-    # 抽屉高度仍然参与计算（只是换成现场量）
+    # 抽屉高度仍然参与计算（现场量，不用回调传入的旧值）
     assert "currentInset()" in RM.split("function visibleBox", 1)[1][:400]
     assert "setBottomInset" in RM
-    # 这三条是踩过的坑：margins 不认、setZoom 异步、pixelToPoint 另一套坐标。
-    # 出现任何一个都说明有人在往老路上退。
+    # 老路子上的东西一个都不该回来：setViewport 的 margins、异步 setZoom 后再量
+    assert "setViewport" not in block
     assert "margins" not in block
-    assert "setZoom" not in block
     assert "pixelToPoint" not in block
+    # 包围盒交给 SDK 累积，不再自己算墨卡托
+    assert "LatLngBounds" in RM and "function merc(" not in RM
 
 
 def test_visible_box_keeps_room_for_the_sheet():
@@ -193,8 +208,10 @@ def test_visible_box_keeps_room_for_the_sheet():
 
 
 def test_dashed_fallback_is_visually_distinct():
-    assert 'strokeStyle: opt.dashed ? "dashed" : "solid"' in RM
+    """虚线表示"这一段没有真实道路几何"。腾讯的虚线是 ``dashArray``，不是 strokeStyle。"""
+    assert 'dashArray: rec.dashed ? [10, 8] : [0, 0]' in RM
     assert "opacity: dashed ? 0.45 : 0.95" in RM
+    assert 'strokeStyle: opt.dashed' not in RM
 
 
 def test_transit_now_fetches_leg_geometry():
@@ -216,48 +233,33 @@ def test_caps_and_serialises_path_requests():
     assert "st.seq !== seq" in RM, "数据换了以后旧请求必须整批作废"
 
 
-def test_basemap_style_is_optional():
-    """样式接口没权限（或 AK 没开个性化地图）不能连画线一起崩掉。"""
-    block = RM.split("function applyStyle", 1)[1].split("function applyDisplay", 1)[0]
-    assert "try {" in block and "setMapStyleV2" in block
-    assert "catch (e) { /* 默认底图 */ }" in block
+def test_basemap_uses_sdk_default_style():
+    """腾讯 GL 的个性化样式要控制台建样式 ID，不能在代码里内联 JSON。
+
+    百度那套 ``setMapStyleV2({styleJson})`` 没有对应物，所以这里守的是
+    "别再拼一份 JSON 出来" —— 底图用 SDK 默认矢量底图，路线仍是视野里最跳的一层。
+    """
+    assert "setMapStyleV2" not in RM
+    assert "styleJson" not in RM
+    assert "baseMap: { type: \"vector\"" in RM
 
 
-def test_basemap_style_uses_v2_grammar():
-    """V2 的三条坑：8 位色、没有 ``poi``、道路按等级拆开。"""
-    block = RM.split("function applyStyle", 1)[1].split("function applyDisplay", 1)[0]
-    colors = re.findall(r'color: "(#[0-9a-fA-F]+)"', block)
-    assert colors, "样式表里总得有颜色"
-    assert all(len(c) == 9 for c in colors), (
-        f"V2 只认 #RRGGBBAA，6 位会被静默忽略：{sorted(set(c for c in colors if len(c) != 9))}"
-    )
-    assert 'featureType: "poi"' not in block, "V2 没有 poi 要素，写了也不生效"
-    for name in ("highway", "arterial", "local"):
-        assert f'featureType: "{name}"' in block, f"道路没按等级拆：缺 {name}"
+def test_poi_and_labels_stay_visible():
+    """POI 与路名是"认得出这是哪"的主要信息源。
 
-
-def test_poi_stays_visible():
-    """POI 是"认得出这是哪"的主要信息源 —— 只压色，不隐藏。"""
-    block = RM.split("function applyStyle", 1)[1].split("function applyDisplay", 1)[0]
-    assert 'featureType: "poilabel"' in block
-    assert not re.search(r'poilabel[\s\S]{0,120}visibility: "off"', block), (
-        "POI 又被关了，底图会退回只剩路网"
-    )
-    assert "setDisplayOptions" in RM, "内容开关没调，样式表管不到 POI 的显隐"
-    assert re.search(r"poi:\s*true", RM)
-    assert re.search(r"labelMargin:\s*\d+", RM), "不设标注间距，POI 文字会挤成一团"
+    腾讯把这两件事收进构造参数 ``baseMap.features``（``point`` / ``label``），
+    不像百度那样另有一个 ``setDisplayOptions``；少写一个，底图就只剩路网。
+    """
+    assert re.search(r'features: \["base", "building3d", "point", "label"\]', RM)
+    assert "setDisplayOptions" not in RM
+    assert "showControl: true" in RM, "缩放控件/比例尺/审图号由 SDK 控件给"
 
 
 def test_explains_blank_tiles():
-    assert 'addEventListener("tilesloaded"' in RM
+    assert 'map.on("tilesloaded"' in RM
     assert "watchTiles" in RM
     assert "TILES_TIMEOUT_MS" in RM
-    assert "jsapi底图" in RM
-
-
-# ----------------------------------------------------------------------
-# 数据来源与取下限
-# ----------------------------------------------------------------------
+    assert "JavaScript API GL" in RM, "瓦片出不来时要指到控制台勾选，而不是叫人去查网络"
 
 
 def test_tabs_reads_route_artifacts_separately():
@@ -270,6 +272,54 @@ def test_picks_latest_message_batch():
     """同一会话里两次不同行程混在一起会画出跨城的假线。"""
     assert "message_id" in TABS
     assert "MAX_ROUTE_ARTS" in TABS
+
+
+def test_city_and_cross_city_segments_are_chained_separately():
+    """跨城段是直线公里、市内段是路网公里，混在一个数组里串链会把两者相加。
+
+    实测同名地点在两类段里的坐标差 945~1016 m（``世界之窗`` / ``故宫博物院``），
+    接点根本对不上；所以按 ``scope`` 分组、各自 ``chainSegments`` 与截断。
+    """
+    assert 'scope: isCross ? "cross" : "city"' in TABS
+    assert 'distance_kind === "straight_line"' in TABS
+    assert 's.scope === "city"' in TABS
+    assert 's.scope === "cross"' in TABS
+    # 摘要只累加市内段，跨城段改为报段数
+    assert "cityKm" in TABS and "crossCount" in TABS
+
+
+def test_city_segments_straddle_the_cross_city_segment():
+    """顺序必须是「进站前 → 跨城 → 出站后」。
+
+    只按"市内在前、跨城在后"拼，混合会话会变成先跑完北京再坐高铁：
+    实测 ``c_h0u4zsun4qjl`` 的原始顺序是 跨城 / 深圳段 / 北京段，拼完必须还原成
+    深圳湾公园→世界之窗 、 世界之窗→故宫博物院（跨城）、 故宫博物院→景山公园。
+    """
+    assert "interleaveCityCross" in TABS
+    # 跨类接点只能按地名找：两类产物的坐标差 945~1016 m，判等必然失败
+    assert "samePlace(city[i].to, cx.from)" in TABS
+    # 找不到接点不许猜位置，退化成改动前的行为（跨城放最后）
+    assert "tail.push(cx)" in TABS
+    # 异地同名要挡掉：坐标相距 5 km 以上同名的不是同一处
+    assert "> 5000" in TABS
+
+
+def test_cross_city_card_is_three_lines():
+    """跨城段是"门到门"复合段，把它压成一行会读错。
+
+    实测 G302：直线 1946.4 km，而接驳 10.1 km + 车上 + 接驳 6.9 km。
+    所以跨城卡片拆三行（去车站 / 班次 / 从车站），且**不报直线公里**；
+    ``duration_minutes`` 是门到门总时长（649 = 72 + 512 + 65），标「全程」。
+    """
+    assert "segMetaLines" in TABS
+    assert '"去车站"' in TABS and '"从车站"' in TABS
+    assert '"去机场"' in TABS and '"从机场"' in TABS, "航班也要有对应的措辞"
+    assert "全程 " in TABS
+    # 跨城分支里不许出现 km 拼接（那条 else 只服务市内段）
+    cross_block = TABS.split('if (s && s.scope === "cross") {', 1)[1].split("if (s && s.km != null)", 1)[0]
+    assert '" km"' not in cross_block, "跨城段不能复述直线公里"
+    # 三行必须真占三行，不能靠 · 挤在一起
+    assert ".seg-meta .leg { display: block; }" in CSS
 
 
 def test_tabs_does_not_autoswitch_to_route():
@@ -486,51 +536,26 @@ def test_cross_city_cards_say_why_it_is_a_straight_line():
     assert "跨城 · 直线" in TABS
 
 
-def test_map_labels_are_dom_pins_not_bmap_labels():
-    """标签必须是 DOM 层：这版 SDK 的 ``removeOverlay`` 摘不掉 Label 的 div。
+def test_map_labels_are_dom_pins():
+    """标签必须是 DOM 层，不用 SDK 的 Label/Marker。
 
-    实测症状：每次 ``drawAll`` 都重新 add 一遍，旧标签留在容器里；数据一换
-    （比如从深圳行程切到跨城演示）旧标签全浮出来，地图上同时两个"起"。
-    和"我的位置"用 DOM + ``pointToPixel`` 是同一个理由。
+    百度那版实测：``removeOverlay(label)`` 只摘地图内部引用，对应的 div 还留在
+    容器里 —— 每重画一次多叠一层，数据一换旧标签全浮出来（地图上同时两个"起"）。
+    腾讯的 Label 没有这个毛病，但 DOM 这套已经跑通、样式更自由，换底图时原样保留：
+    只把投影方法换成 ``projectToContainer``。
     """
-    assert "new BMapGL.Label" not in RM
+    assert "new TMap.MultiLabel" not in RM
     for fn in ("addPin", "syncPins", "clearPins"):
         assert "function " + fn in RM, f"缺 {fn}"
 
     block = RM.split("function clearAllOverlays", 1)[1][:900]
     assert "clearPins()" in block, "重画前必须把上一批 pin 摘干净"
 
-    # 地图一动就要重钉像素位置，否则标签会留在原地
-    bind = RM.split('["moveend", "zoomend", "moving", "zooming"]', 1)[1][:220]
+    # 地图一动就要重钉像素位置，否则标签会留在原地。
+    # 腾讯的事件名是 pan/zoom/idle/bounds_changed（百度是 moveend/zoomend/moving/zooming）。
+    bind = RM.split('["pan", "zoom", "idle", "bounds_changed"]', 1)[1][:220]
     assert "syncPins()" in bind
-
-
-def test_pins_do_not_swallow_map_drag():
-    """标签层盖在地图上：没有 ``pointer-events:none`` 就拖不动地图。"""
-    node = CSS.split(".route-pin", 1)[1].split("}", 1)[0]
-    assert "position: absolute" in node
-    assert "pointer-events: none" in node
-
-
-def test_map_labels_are_dom_pins_not_bmap_labels():
-    """标签必须是 DOM 层：这版 SDK 的 ``removeOverlay`` 摘不掉 Label 的 div。
-
-    实测症状：每次 ``drawAll`` 都重新 add 一遍，旧标签留在容器里；数据一换
-    （比如从深圳行程切到跨城演示）旧标签全浮出来，地图上同时两个"起"。
-    和"我的位置"用 DOM + ``pointToPixel`` 是同一个理由。
-    """
-    assert "new BMapGL.Label" not in RM
-    for fn in ("addPin", "syncPins", "clearPins"):
-        assert "function " + fn in RM, f"缺 {fn}"
-
-    block = RM.split("function clearAllOverlays", 1)[1][:900]
-    assert "clearPins()" in block, "重画前必须把上一批 pin 摘干净"
-
-    # 地图一动就要重钉像素位置，否则标签会留在原地
-    bind = RM.split('["moveend", "zoomend", "moving", "zooming"]', 1)[1][:220]
-    assert "syncPins()" in bind
-
-
+    assert "moveend" not in RM
 def test_pins_do_not_swallow_map_drag():
     """标签层盖在地图上：没有 ``pointer-events:none`` 就拖不动地图。"""
     node = CSS.split(".route-pin", 1)[1].split("}", 1)[0]
@@ -549,12 +574,3 @@ def test_pins_are_deduped_within_one_draw():
     assert "PIN_KEYS = {};" in RM.split("function clearPins", 1)[1][:300]
 
 
-def test_pins_are_deduped_within_one_draw():
-    """两条分段常常共用同一段地铁（来回都坐 2 号线）。
-
-    同一个站画两遍，白描边叠两层，那几颗圆点会比别处粗一圈。
-    """
-    block = RM.split("function addPin", 1)[1][:700]
-    assert "PIN_KEYS" in block
-    assert "if (PIN_KEYS[key]) return null;" in block
-    assert "PIN_KEYS = {};" in RM.split("function clearPins", 1)[1][:300]

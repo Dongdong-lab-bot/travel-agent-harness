@@ -309,8 +309,8 @@ def test_find_stay_reports_missing_key(monkeypatch):
     result = json.loads(stay_tools.find_stay("成都"))
     assert "no map API key configured" in result["error"]
     # 变量名只在 ``_geo.NO_KEY_HINT`` 里定义一次（工具不各抄一份）
-    assert "BAIDU_MAP_AK" in result["hint"]
-    assert "TENCENT_MAP_KEY" in result["hint"] and "AMAP_KEY" in result["hint"]
+    assert "TENCENT_MAP_KEY" in result["hint"]
+    assert "TENCENT_MAP_KEY" in result["hint"]
 
 
 @pytest.mark.parametrize("city", ["", "   ", None, 5])

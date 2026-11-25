@@ -522,8 +522,8 @@ def test_plan_route_without_any_key_names_the_variable_to_fill(monkeypatch):
     """一个 Key 都没配时，提示必须**指明填哪个变量** —— "没配 Key"是废话。
 
     断言的是**工具层的文案**，与 fixture 钉的 ``PROVIDERS`` 无关：
-    文案讲"该去哪儿配"，不是"当前走哪家"。三家任一把都能让地图工具出数，
-    所以文案里点的是推荐的那把（百度），并要求它把另外两个变量也带上。
+    文案讲"该去哪儿配"，不是"当前走哪家"。现在只走腾讯，所以点的是
+    ``TENCENT_MAP_KEY``；底图那把（``TENCENT_MAP_JS_KEY``）可选，缺省复用同一把。
     """
     monkeypatch.setattr(_tencent, "get_map_key", lambda: "")
     monkeypatch.setattr(_amap, "get_key", lambda: "")
@@ -532,9 +532,9 @@ def test_plan_route_without_any_key_names_the_variable_to_fill(monkeypatch):
     # 变量清单只在 ``_geo.NO_KEY_HINT`` 里定义一次，工具把它放进 hint ——
     # 所以断言要看 hint，不能要求每个工具各自把变量名抄进短错误里。
     hint = data.get("hint", "")
-    assert "BAIDU_MAP_AK" in hint
-    # 手上只有腾讯或高德 Key 的人不该被这句话劝退
-    assert "TENCENT_MAP_KEY" in hint and "AMAP_KEY" in hint
+    assert "TENCENT_MAP_KEY" in hint
+    # 底图 Key 与 Web 服务 Key 是两种产品权限，文案要都说清楚
+    assert "TENCENT_MAP_JS_KEY" in hint and "JavaScript API GL" in hint
 
 
 # ----------------------------------------------------------------------
@@ -590,24 +590,38 @@ def test_w11_drill_script_runs_green():
         timeout=120,
     )
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
-    # 脚本必须声明它**没有改生产配置** —— 这句话就是"演练的是生产那条链"的证据
-    assert "不修改 PROVIDERS" in proc.stdout
+    # 脚本必须把"演练链"与"生产链"分开交代 —— 单源之后这两条不再是同一条
+    assert "演练把 PROVIDERS 钉成" in proc.stdout
     assert "7 段全部通过" in proc.stdout
 
 
-def test_w11_drill_walks_the_production_chain():
-    """演练脚本**不许**再自己钉 ``PROVIDERS``（结构断言，比看输出可靠）。
+def test_w11_drill_pins_three_providers_on_purpose():
+    """演练脚本**必须显式钉住三家**（结构断言，比看输出可靠）。
 
-    2026-10-19 单源期间它把 ``PROVIDERS`` 临时钉成 ``("tencent", "amap")``，
-    理由是"生产只有百度，不钉就走不到切换"。三家启用之后这个权宜反而有害：
-    钉住的那条链和生产真正跑的不是同一条，等于用一套假配置证明另一套配置没问题。
+    这里 2026-11-25 反过来了，原因不是"为了让用例变绿"：
+    生产从"百度优先、三家轮流"收成了**单源腾讯**，而 ``_run`` 里那套
+    切源判定 / ``attempts`` 留痕 / ``source_note`` / "没有能力就跳过且不记
+    attempt" 的代码**一行都没删**。单源下这些分支平时走不到，于是：
+
+    - 生产链（单源）由 ``test_tencent.py`` 与同目录下的单源用例守；
+    - 演练脚本守**机制本身**，所以必须先把顺序钉成三家，否则演练根本跑不起来。
+
+    两种偷懒都要挡住：① 只留个 docstring 说"三家"却忘了真的赋值；
+    ② 把生产配置也改成三家（那等于用演练的配置冒充生产）。
     """
     source = (Path(__file__).resolve().parents[1] / "examples" / "map_fallback_smoke.py").read_text(
         encoding="utf-8"
     )
-    # 只抓"行首的赋值"（``=(?!=)`` 排除 ``==`` 比较），不抓 docstring 里对生产值的引用
-    assert not re.search(r"^\s*_geo\.PROVIDERS\s*=(?!=)", source, re.M), (
-        "演练脚本不许改门面配置，要走生产顺序"
+    assert re.search(r"^\s*_geo\.PROVIDERS\s*=\s*DRILL_PROVIDERS", source, re.M), (
+        "演练脚本要显式钉住三家，否则单源下走不到任何切换"
     )
-    assert '("baidu", "tencent", "amap")' in source, "它应当把生产顺序显式断言一次"
-
+    assert re.search(r'^DRILL_PROVIDERS\s*=\s*\("baidu", "tencent", "amap"\)', source, re.M)
+    # 生产侧仍然是单源：这条把"演练配置"和"生产配置"钉成两件事。
+    # 读源码而不是读 ``_geo.PROVIDERS``：本文件有 autouse 夹具会把它临时钉成两家，
+    # 属性值在这里已经被改过了 —— 想断言"生产写的是什么"，只能看源码。
+    geo_src = (Path(__file__).resolve().parents[1] / "agent_harness" / "tools" / "_geo.py").read_text(
+        encoding="utf-8"
+    )
+    assert re.search(r'^PROVIDERS: tuple\[str, \.\.\.\] = \("tencent",\)$', geo_src, re.M), (
+        "生产只能走腾讯；想加回百度就改这一行（并同步 docs 与本用例）"
+    )

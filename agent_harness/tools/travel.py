@@ -803,7 +803,7 @@ def _locate(name: str, city: str) -> tuple[dict[str, Any] | None, str, str]:
     if not _geo.has_any_key():
         return (
             None,
-            "未取坐标：未配置任何地图 Key（BAIDU_MAP_AK / TENCENT_MAP_KEY / AMAP_KEY）",
+            "未取坐标：未配置任何地图 Key（TENCENT_MAP_KEY）",
             "",
         )
     try:

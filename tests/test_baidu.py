@@ -7,9 +7,9 @@
 2. **错误码分得对不对**：``4`` / ``301`` / ``302`` 是额度，``401/402`` 是并发，
    ``210`` 是 IP 白名单，``240`` 是没勾服务。分错会把"额度用尽"讲成"配置有问题"，
    排查方向全错。
-3. **生产走哪几家、谁排第一**：``PROVIDERS == ("baidu", "tencent", "amap")`` 这条断言
-   是**故意会响的警报** —— 顺序决定"谁先烧额度"，改它要同时想清楚三家的额度、能力
-   与坐标系。
+3. **它在多源链里排第几**：本文件把顺序钉成 ``("baidu", "tencent", "amap")``
+   再测（生产 2026-11-25 起只走腾讯）。百度**没有删**，随时能加回第一位；
+   但"生产走哪几家"由 ``test_geo_fallback.py`` 读源码守着，不在这里断言。
 
 **全程不联网、不需要 Key**：``build_session`` 换成假 Session，``get_key`` 换成假 Key。
 """
@@ -57,9 +57,17 @@ class FakeSession:
         raise AssertionError(f"未预置该 url 的响应: {url}")
 
 
+#: 本文件测的是"百度 provider 在多源链里的行为"，不是"生产走哪几家"。
+#: 2026-11-25 起生产只走腾讯，百度退成可回滚项（实现一行没删），
+#: 所以这里把顺序显式钉回三家 —— 与 ``examples/map_fallback_smoke.py`` 同一手法：
+#: 生产配置由 ``test_geo_fallback.py`` 里读源码那条守着，两件事分开。
+BAIDU_CHAIN = ("baidu", "tencent", "amap")
+
+
 @pytest.fixture(autouse=True)
 def _isolate(monkeypatch):
-    """假 AK + 清熔断表。真 AK 在 .env 里，绝不能让用例打到真接口。"""
+    """假 AK + 清熔断表 + 钉住多源顺序。真 AK 在 .env 里，绝不能让用例打到真接口。"""
+    monkeypatch.setattr(_geo, "PROVIDERS", BAIDU_CHAIN)
     monkeypatch.setattr(_baidu, "get_key", lambda: "fake-baidu-ak")
     monkeypatch.setattr(_baidu, "get_js_key", lambda: "fake-js-ak")
     _baidu.reset_quota_state()
@@ -130,16 +138,14 @@ DRIVING_OK = {
 # ----------------------------------------------------------------------
 
 
-def test_production_providers_are_three_with_baidu_first():
-    """三家都在，百度排第一 —— 顺序是设计不是装饰。
+def test_local_chain_pins_baidu_first():
+    """本文件把多源顺序钉成百度优先 —— **是为了测百度的归一化**，不是生产配置。
 
-    ``_run`` 按元组顺序逐个试、第一个成功就返回，所以**顺序 = 谁先烧额度**。
-    百度排第一的理由是"三家商业地图里只有它允许个人认证买配额流量包"（见
-    ``_geo`` 模块 docstring），因此它烧的是可充值的池；腾讯、高德只当临时接住。
-
-    这条断言会把任何"顺手调个顺序"改动静默地变成红灯，属于故意的警报。
+    ``_run`` 按元组顺序逐个试、第一个成功就返回，所以钉住顺序才能让"百度成功 /
+    百度额度用尽切腾讯 / 两家都挂"这三种分支各走一遍。生产是单源腾讯
+    （2026-11-25 起），那条事实由 ``test_geo_fallback.py`` 读 ``_geo.py`` 源码守着。
     """
-    assert _geo.PROVIDERS == ("baidu", "tencent", "amap")
+    assert _geo.PROVIDERS == BAIDU_CHAIN
     assert _geo.PROVIDERS[0] == "baidu"
 
 
@@ -171,20 +177,26 @@ def test_transit_is_available_with_only_baidu():
 def test_path_available_only_counts_providers_that_can_draw(monkeypatch):
     """折线的可用性判据**比"地图可用"更窄**：会画 + 配了 Key。
 
-    腾讯、高德都没有 ``route_path``（``PATH_MODES`` 只有百度实现），所以只配它们
-    的时候"地图整体可用"成立、"画真实折线"不成立。这两个判断混成一个闸，
-    ``/api/route`` 就会把"没配百度"误诊成"网络失败"。
+    判据是"谁实现了 ``route_path``"，不是"谁排第一"。2026-11-25 给腾讯补上之后
+    两家都会画，高德仍然不会 —— 所以"只配高德"时地图可用、折线不可用。
+    这两个判断混成一个闸，``/api/route_path`` 就会把"没有折线源"误诊成"网络失败"。
     """
     # 本文件夹具给的是假百度 AK
     assert _geo.has_any_key() is True
     assert _geo.path_available() is True
 
-    # 换成"只有腾讯和高德"：地图仍可用，折线不可用
+    # 只有腾讯：仍然能画（它也有 route_path，只是走 direction/v1 的压缩 polyline）
     monkeypatch.setattr(_baidu, "get_key", lambda: "")
+    monkeypatch.setattr(_amap, "get_key", lambda: "")
     monkeypatch.setattr(_tencent, "get_map_key", lambda: "fake-tencent")
+    assert _geo.has_any_key() is True
+    assert _geo.path_available() is True, "腾讯实现了 route_path，不能当成没有"
+
+    # 只剩高德：地图整体可用，但没人画得出折线
+    monkeypatch.setattr(_tencent, "get_map_key", lambda: "")
     monkeypatch.setattr(_amap, "get_key", lambda: "fake-amap")
     assert _geo.has_any_key() is True
-    assert _geo.path_available() is False, "别家不会画折线，不能算可用"
+    assert _geo.path_available() is False, "高德没有 route_path，不能算可用"
 
 
 # ----------------------------------------------------------------------

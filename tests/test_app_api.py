@@ -259,6 +259,7 @@ def test_static_path_traversal_falls_back_to_shell(client):
         res = client.get(path)
         assert res.status_code == 200, path
         assert "<!DOCTYPE html>" in res.text, path
+        assert "TENCENT_MAP_KEY" not in res.text, path
         assert "BAIDU_MAP_AK" not in res.text, path
         assert "DEEPSEEK_API_KEY" not in res.text, path
 

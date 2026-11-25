@@ -315,10 +315,18 @@
       if (seen[key]) return;      // 模型重试会产生完全相同的段
       seen[key] = true;
 
+      // 跨城段与市内段是两套里程口径（直线 vs 路网），必须分开：
+      // 混在一起既会把 12 km 和 2100 km 加成一个数，也会让两边的串链互相干扰
+      // （实测同名地点在两类段里的坐标差 945~1016 m，接点根本对不上）。
+      // 判据优先用产物自带的 distance_kind，早期产物没有就按 mode 兜底。
+      var isCross = p.distance_kind === "straight_line" ||
+                    mode === "rail" || mode === "flight";
+
       out.push({
         key: key,
         artId: art.id,
         mode: mode,
+        scope: isCross ? "cross" : "city",
         from: { name: p.from.name || "起点", lat: Number(f.lat), lng: Number(f.lng) },
         to: { name: p.to.name || "终点", lat: Number(t.lat), lng: Number(t.lng) },
         km: p.distance_meters ? Math.round(p.distance_meters / 100) / 10 : null,
@@ -329,7 +337,92 @@
       });
     });
 
-    return chainSegments(out).slice(0, MAX_SEGMENTS);
+    // 两类各自串链：跨城段与市内段的接点坐标本来就对不上（见上面 isCross 的注释），
+    // 混在一起按坐标串只会让两边的顺序互相干扰。
+    var city = chainSegments(out.filter(function (s) { return s.scope === "city"; }));
+    var cross = chainSegments(out.filter(function (s) { return s.scope === "cross"; }));
+
+    // 段数组顺序就是地图与卡片的渲染顺序（data-seg 索引与 tripOf(i) 保持一致），
+    // 所以这里要把"进站前 → 跨城 → 出站后"拼对，不能简单市内在前、跨城在后。
+    return interleaveCityCross(city, cross);
+  }
+
+  /**
+   * 市内段按"跨城段的起点"切成进站前 / 出站后，把跨城段夹进去：
+   *
+   *   深圳湾公园→世界之窗 、 世界之窗→故宫博物院（跨城）、 故宫博物院→景山公园
+   *
+   * 为什么不用坐标找接点：同一地点在两类产物里坐标本来就不同（实测 945 m / 1016 m，
+   * 市内走 POI 检索、跨城走地理编码），判等必然失败，界面上就会变成"先跑完北京
+   * 再坐高铁"。所以跨类接点只认**地名**。
+   * 找不到接点就退化成"市内全在前、跨城全在后"（改动前的行为），绝不猜位置；
+   * 每个 scope 仍各自最多 MAX_SEGMENTS 段。
+   */
+  function interleaveCityCross(city, cross) {
+    var out = [];
+    if (!city.length || !cross.length) {
+      out = city.concat(cross);
+    } else {
+      var tail = [];              // 没找到接点的跨城段：放最后，保持改动前的相对位置
+      var cursor = 0;
+      cross.forEach(function (cx) {
+        var anchor = -1;
+        for (var i = cursor; i < city.length; i += 1) {
+          if (samePlace(city[i].to, cx.from)) { anchor = i; break; }
+        }
+        if (anchor < 0) { tail.push(cx); return; }
+        while (cursor <= anchor) { out.push(city[cursor]); cursor += 1; }
+        out.push(cx);
+      });
+      while (cursor < city.length) { out.push(city[cursor]); cursor += 1; }
+      out = out.concat(tail);
+    }
+
+    var nCity = 0;
+    var nCross = 0;
+    return out.filter(function (s) {
+      if (s.scope === "cross") {
+        if (nCross >= MAX_SEGMENTS) return false;
+        nCross += 1;
+      } else {
+        if (nCity >= MAX_SEGMENTS) return false;
+        nCity += 1;
+      }
+      return true;
+    });
+  }
+
+  /* 地名归一：去空白、去括号注释（"世界之窗（地铁站）" 与 "世界之窗" 是同一处）。 */
+  function placeName(n) {
+    return String((n && n.name) || "")
+      .replace(/\s+/g, "")
+      .replace(/[（(][^)）]*[)）]/g, "");
+  }
+
+  /* 跨类接点判等。名字相等或互相包含（"故宫" / "故宫博物院"）即认作同一地点，
+     但两边坐标都在国内且相距超过 5 km 时否决 —— 挡的是异地同名（两个城市的
+     "人民公园"）。5 km 远大于实测的解析偏差（945~1016 m），又远小于城市间距。 */
+  function samePlace(a, b) {
+    var na = placeName(a);
+    var nb = placeName(b);
+    if (!na || !nb) return false;
+    var hit = na === nb ||
+      (na.length >= 2 && nb.length >= 2 &&
+        (na.indexOf(nb) >= 0 || nb.indexOf(na) >= 0));
+    if (!hit) return false;
+    if (validLoc(a) && validLoc(b) && approxMeters(a, b) > 5000) return false;
+    return true;
+  }
+
+  function approxMeters(a, b) {
+    var R = 6371000;
+    var p1 = a.lat * Math.PI / 180;
+    var p2 = b.lat * Math.PI / 180;
+    var dp = p2 - p1;
+    var dl = (b.lng - a.lng) * Math.PI / 180;
+    var x = Math.sin(dp / 2) * Math.sin(dp / 2) +
+      Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(x)));
   }
 
   /**
@@ -429,59 +522,124 @@
         status;
     }
 
-    var total = 0;
-    segs.forEach(function (s) { total += s.km || 0; });
+    // 只把市内段相加。跨城段是直线距离，和路网公里不是一个口径，
+    // 加在一起会得到「约 2118.0 km」这种没有意义的数。
+    var cityKm = 0;
+    var crossCount = 0;
+    segs.forEach(function (s) {
+      if (s.scope === "cross") crossCount += 1;
+      else cityKm += s.km || 0;
+    });
+    var detail = [];
+    if (cityKm) detail.push("市内约 " + cityKm.toFixed(1) + " km");
+    // 全是跨城时不再复述段数（标题里已经是「N 段」），改说清画的是什么线：
+    // 跨城段是"接驳 + 城际 + 接驳"的复合段，详情在卡片三行里，摘要只交代线型
+    if (crossCount) {
+      detail.push(crossCount < segs.length ? "跨城 " + crossCount + " 段" : "跨城 · 直线示意");
+    }
+    detail.push("点分段放大");
 
     var cards = segs.map(function (s, i) {
+      // 跨城段的 duration_minutes 是**门到门**（接驳 + 车上 + 接驳），
+      // 写「高铁 · 649 分钟」会被读成车上坐 649 分钟 —— 实测 649 = 72 + 512 + 65。
+      // 标成「全程」才对得上下面那三行。
+      var mins = s.minutes != null
+        ? " · " + (s.scope === "cross" ? "全程 " : "") + s.minutes + " 分钟"
+        : "";
       return '<button type="button" class="seg-card" data-seg="' + i + '">' +
-        '<span class="seg-mode ' + s.mode + '">' + (MODE_CN[s.mode] || s.mode) +
-        (s.minutes != null ? " · " + s.minutes + " 分钟" : "") + "</span>" +
+        '<span class="seg-mode ' + s.mode + '">' + esc(MODE_CN[s.mode] || s.mode) +
+        esc(mins) + "</span>" +
         '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
-        '<div class="seg-meta">' + esc(segMeta(s, i)) + "</div>" +
+        '<div class="seg-meta">' + segMetaHtml(s, i) + "</div>" +
         "</button>";
     }).join("");
 
     return bar +
       '<div id="route-sheet" data-snap="half"><div class="grab"></div>' +
       '<div class="route-sum"><b>' + esc(segs.length + " 段") + "</b>" +
-      "<span>" + esc(total ? "约 " + total.toFixed(1) + " km · 点分段放大" : "点分段放大") +
-      "</span></div>" +
+      "<span>" + esc(detail.join(" · ")) + "</span></div>" +
       '<div class="seg-list">' + cards + "</div></div>" +
       status;
   }
 
-  /** 一张分段卡片下方的元信息。
+  /** 接驳那一段（`access` / `egress`）：里程与时长都可能缺，缺哪个就少写哪个。
    *
-   *  跨城段的重点不是"多远"，而是"几点发、几点该从家走" —— 用户照这个出门。
-   *  班次是异步到的，所以这里先按"跨城 · 直线"渲染，到了再回填（见 applyTrip）。 */
-  function segMeta(s, i) {
+   *  `distance_meters` 是 `app/intercity._fetch` 直接透传的字段名；老缓存里也可能
+   *  叫 `meters`，两个都认 —— 别为一个键名让整行消失。 */
+  function legText(prefix, leg, leaveBy) {
+    var bits = [];
+    if (leg) {
+      var m = leg.distance_meters != null ? leg.distance_meters : leg.meters;
+      if (m != null) bits.push((Math.round(m / 100) / 10) + " km");
+      if (leg.minutes != null) bits.push(Math.round(leg.minutes) + " 分钟");
+      if (leg.approx) bits.push("估算");
+    }
+    if (leaveBy) bits.push(leaveBy + " 前出发");
+    return bits.length ? prefix + " " + bits.join(" · ") : prefix;
+  }
+
+  /** 一张分段卡片下方的元信息，**按行返回**。
+   *
+   *  跨城段是一条"门到门"的复合段（市内接驳 + 城际 + 市内接驳），而
+   *  `distance_meters` 只是**两端直线** —— 既不是铁路里程，也不等于三段之和
+   *  （实测 G302：直线 1946.4 km，而接驳 10.1 + 车上 + 接驳 6.9）。
+   *  所以跨城段**不报这个公里**，改成三行分开写：去车站 / 班次 / 到目的地，
+   *  每行自带自己那一段的里程或时长。市内段的重点本来就是距离，仍是一行。
+   */
+  function segMetaLines(s, i) {
     var trip = window.RouteMap && window.RouteMap.tripOf ? window.RouteMap.tripOf(i) : null;
     var opt = (trip && trip.option) || null;
     var timing = (trip && trip.timing) || null;
-    var parts = [];
+    var lines = [];
 
-    if (s && s.km != null) parts.push(s.km + " km");
-    if (s && s.mode === "transit") parts.push("换乘 " + s.transfer + " 次");
+    if (s && s.scope === "cross") {
+      var flight = s.mode === "flight";
+      var acc = trip && trip.access;
+      var egr = trip && trip.egress;
 
-    if (s && (s.mode === "rail" || s.mode === "flight")) {
+      if (!trip) {
+        // 班次还在路上，或者根本没取到（原因由状态条另说）。
+        // 这里不写"正在取" —— 取失败时它会永远停在"正在"，比不说更糟。
+        lines.push(flight ? "航班 + 两端接驳" : "高铁 + 两端接驳");
+        lines.push("铁路/航路走向无可靠数据，按两点连线示意");
+        return lines;
+      }
+
+      lines.push(legText(flight ? "去机场" : "去车站", acc, timing && timing.must_leave_by));
+
       if (opt && opt.code && opt.depart) {
         // 跨夜车要写"次日"：18:25–06:32 不加前缀会被读成当天清晨到
-        parts.push(opt.code + " " + opt.depart + "–" +
-          (opt.arrive_next_day ? "次日 " : "") + opt.arrive);
-        if (opt.from_station) parts.push(opt.from_station + " → " + opt.to_station);
-        if (timing && timing.must_leave_by) parts.push(timing.must_leave_by + " 前出发");
+        var head = opt.code + " " + opt.depart + "–" +
+          (opt.arrive_next_day ? "次日 " : "") + (opt.arrive || "");
+        if (opt.ride_minutes != null) head += " · " + Math.round(opt.ride_minutes) + " 分钟";
+        if (opt.from_station && opt.to_station) {
+          head += " · " + opt.from_station + " → " + opt.to_station;
+        }
+        lines.push(head);
       } else if (opt && opt.from_station) {
         // 航班：没有真实班次，只报机场与提前量
-        parts.push(opt.from_station + " → " + opt.to_station);
+        lines.push(opt.from_station + (opt.to_station ? " → " + opt.to_station : ""));
         if (timing && timing.check_in_minutes) {
-          parts.push("起飞前 " + timing.check_in_minutes + " 分钟到机场");
+          lines.push("起飞前 " + timing.check_in_minutes + " 分钟到机场");
         }
       } else {
-        parts.push("跨城 · 直线");
+        lines.push(flight ? "航班 · 两端接驳" : "高铁 · 两端接驳");
       }
+
+      lines.push(legText(flight ? "从机场" : "从车站", egr));
+      return lines;
     }
 
-    return parts.length ? parts.join(" · ") : "距离未知";
+    if (s && s.km != null) lines.push(s.km + " km");
+    if (s && s.mode === "transit") lines.push("换乘 " + s.transfer + " 次");
+    return lines.length ? lines : ["距离未知"];
+  }
+
+  /** 行数组 -> 卡片里的 DOM 片段：每行独立成块，不靠 `·` 硬挤成一行。 */
+  function segMetaHtml(s, i) {
+    return segMetaLines(s, i).map(function (line) {
+      return '<span class="leg">' + esc(line) + "</span>";
+    }).join("");
   }
 
   /** 班次到货：只改这一张卡片的文字，不重绘抽屉（重绘会丢滚动位置与选中态）。 */
@@ -489,7 +647,7 @@
     var card = document.querySelector('#route-overlay .seg-card[data-seg="' + i + '"]');
     if (!card) return;
     var metaEl = card.querySelector(".seg-meta");
-    if (metaEl) metaEl.textContent = segMeta(lastSegs[i] || {}, i);
+    if (metaEl) metaEl.innerHTML = segMetaHtml(lastSegs[i] || {}, i);
     // 赶不上的段标红：状态条只有一行，用户翻卡片时也必须看得出来
     if (trip && trip.timing && trip.timing.feasible === false) {
       card.classList.add("miss");

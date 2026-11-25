@@ -616,6 +616,9 @@ body.lb-open { overflow: hidden; }
 .seg-mode.flight::before { border-top-style: dashed; }
 .seg-path { font-size: 13px; color: var(--ink); margin-top: 2px; line-height: 1.4; }
 .seg-meta { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+/* 跨城段是三条信息（去车站 / 班次 / 从车站），必须各占一行：
+   挤成一行时"10.1 km · G302 512 分钟 · 6.9 km"会被读成一段路走了 10.1 km */
+.seg-meta .leg { display: block; }
 
 .route-status {
   position: absolute; top: 56px; left: 12px; right: 12px;

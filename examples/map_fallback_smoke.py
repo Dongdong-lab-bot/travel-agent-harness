@@ -1,11 +1,11 @@
 """W11：地图多源兜底链冒烟 —— **纯离线、不需要任何 Key、不需要网络**。
 
-对应需求 FR-46。``_geo.PROVIDERS = ("baidu", "tencent", "amap")``，
-``_run`` 按这个顺序逐个试、第一个成功就返回。这个脚本存在的理由：
+对应需求 FR-46。``_run`` 按 ``_geo.PROVIDERS`` 的顺序逐个试、第一个成功就返回。
+这个脚本存在的理由：
 
 「百度额度用尽就切腾讯、腾讯也不行就切高德」这条链**没法靠真事实验证** ——
 得真把两家的额度烧完才能看见一次连切，而那次要等到明天才能重来。
-所以把每种情况都做成注入的假响应，**按生产顺序**从头走到尾：
+所以把每种情况都做成注入的假响应，**按三家顺序**从头走到尾：
 
 1. 百度正常 -> 后两家**一次请求都不发**（不白烧另外两份额度）；
 2. 百度 302 -> 切腾讯，返回里必须出现 ``source: tencent_lbs`` 与 ``source_note``；
@@ -14,10 +14,15 @@
 5. 公交 -> 百度断了由腾讯接住；**高德跳过且不记 attempt**（它要城市编码，我们没有）；
 6. 只配第三家 -> 工具照常可用（旧代码在"没配腾讯 Key"这一步就返回了）。
 
-**这个脚本不改 ``PROVIDERS``**：生产就是三家，演练就该走生产那条路。
-（2026-10-19 单源期间它曾把 ``PROVIDERS`` 临时钉成 ``("tencent", "amap")`` ——
-那是"生产走不到、只能人为钉住"的权宜；三家启用后这个权宜反而会掩盖真问题：
-钉住的那条链和生产跑的不是同一条。现在没有任何 monkeypatch 改动门面配置。）
+**注意：2026-11-25 起生产只走腾讯（``PROVIDERS = ("tencent",)``），
+所以本脚本**显式把顺序钉成三家**再演练。这不是"为了跑绿而改配置"，而是分工变了：
+- 生产那条链（单源腾讯）由 ``tests/test_geo_fallback.py`` 与
+  ``tests/test_tencent.py`` 守；
+- 本脚本守的是**机制本身**：切源判定、``attempts`` 留痕、``source_note``、
+  "没有这个能力就跳过且不记 attempt" —— 这些代码一行没删，只是因为单源平时
+  走不到。钉住三家才能把它们逐个走一遍。
+
+（历史：2026-10-19 单源百度期间也是这么钉的；2026-10~11 三家启用时不钉。）
 
 真的切换（打真网络）由 ``scripts/probe_map_key.py`` 负责，那一步需要真 Key。
 本脚本**永不返回 77**：它不依赖任何外部条件。
@@ -33,6 +38,10 @@ from _common import fail, ok, step, title
 
 from agent_harness.tools import _amap, _baidu, _geo, _tencent
 from agent_harness.tools.stay import find_stay
+
+#: 演练用顺序（**生产是单源腾讯**，见文档头）。只在"第 0 步"校验它已经生效。
+DRILL_PROVIDERS = ("baidu", "tencent", "amap")
+_geo.PROVIDERS = DRILL_PROVIDERS
 
 # ----------------------------------------------------------------------
 # 假对象（与离线用例同构，但这里是"演示给自己看"的）
@@ -185,10 +194,10 @@ def _wire(
 
 
 def case_order() -> None:
-    step("0) 生产顺序：本演练不修改 PROVIDERS，走的就是生产那条链")
+    step("0) 演练顺序已钉成三家；生产是单源腾讯（两件事分开说）")
     check(
-        _geo.PROVIDERS == ("baidu", "tencent", "amap"),
-        f"PROVIDERS = {_geo.PROVIDERS}（期望 ('baidu', 'tencent', 'amap')）",
+        _geo.PROVIDERS == DRILL_PROVIDERS,
+        f"演练顺序 = {_geo.PROVIDERS}（期望 {' '.join(DRILL_PROVIDERS)}）",
     )
     check(_geo.has_any_key() is True, "三家都配了假 Key，地图整体可用")
 
@@ -317,9 +326,9 @@ def case_only_amap() -> None:
 
 
 def main() -> int:
-    title("地图多源兜底链演练（百度 -> 腾讯 -> 高德，走生产顺序）—— 纯离线")
+    title("地图多源兜底链演练（百度 -> 腾讯 -> 高德，演练顺序）—— 纯离线")
 
-    print(f"提示：本演练直接走生产顺序 {_geo.PROVIDERS}，**不修改 PROVIDERS**。")
+    print(f"提示：演练把 PROVIDERS 钉成 {_geo.PROVIDERS}；生产是单源腾讯。")
     case_order()
     case_baidu_ok()
     case_switch_to_tencent()
@@ -332,7 +341,7 @@ def main() -> int:
     if failures:
         fail(f"{len(failures)} 项不符：{failures}")
         return 1
-    ok("7 段全部通过：生产顺序、不白烧额度、两级切换、三失败、公交跳过、只配第三家可用")
+    ok("7 段全部通过：顺序生效、不白烧额度、两级切换、三失败、公交跳过、只配第三家可用")
     return 0
 
 

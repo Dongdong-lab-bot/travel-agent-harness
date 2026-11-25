@@ -3,7 +3,7 @@
 对应 FR-29 / FR-30 / FR-31。已挂进 ``run_milestones.py`` 的 ``WEB_CHECKS`` 作 **W7**。
 
 **为什么现在敢挂进去了**（早先特意没挂）：`run_milestones.py` 的 ``needs_key`` 判的是
-**大模型 Key**，而地图用的是**另一把 Key**（``BAIDU_MAP_AK``，还带每日配额）。
+**大模型 Key**，而地图用的是**另一把 Key**（``TENCENT_MAP_KEY``，还带每日配额）。
 挂进去原本会出现"大模型配好了、地图配额不可用 → 验收报失败"的误报。
 现在这个顾虑已经消除：本脚本遇到"没配 Key / 配额不可用"时返回 ``_common.SKIP_EXIT``(77)，
 而 ``run_milestones.py`` 把 77 记为**「跳过」而不是「失败」**。
@@ -17,7 +17,7 @@
    所以哪怕地图配额用尽、甚至完全断网，这一段也能跑，是答辩时的兜底演示。
    （它才是"用户点得到官方入口"这件事的直接证据。）
 2. **无 Key 就直接跳过**（退出码 77，``_common.SKIP_EXIT``）。
-3. **有 Key 才真打百度接口**：先坐标对（省一次地理编码）、再地名对（触发地理编码）、
+3. **有 Key 才真打腾讯接口**：先坐标对（省一次地理编码）、再地名对（触发地理编码）、
    再步行模式，最后试一条住宿。
 
 ## 关于"配额不可用"的退出码
@@ -39,20 +39,17 @@ import math
 
 from _common import SKIP_EXIT, fail, ok, step, title
 
-from agent_harness.tools import _baidu, _geo, build_default_registry
+from agent_harness.tools import _geo, build_default_registry
 from agent_harness.tools.flight import BOOKING_NOTE as FLIGHT_NOTE
 from agent_harness.tools.flight import BOOKING_URL as FLIGHT_URL
 from agent_harness.tools.stay import ctrip_booking_url
 from agent_harness.tools.train import train_booking_url
 
 #: 这些错误码代表"环境问题"而不是"代码问题"：
-#: 百度：4 / 301 / 302 是额度类；210 是 IP 白名单、220 是 Referer、
-#: 240 是「该应用没勾这项服务」—— 都是外部配置，不是代码坏掉，
-#: 所以统一记「跳过」而不是「失败」。
-#:
-#: **240 是 2026-10-19 实测才补进来的**：跳过提示的文案里早就写了这一行，
-#: 但集合里没有它，于是真撞上 240 时会被判成"失败"——文案与代码两套说法。
-_ENV_STATUS = {4, 210, 220, 240, 301, 302}
+#: 腾讯：``121`` 是额度类（该 Key 当日用尽 / 额度没分配给该 Key）；
+#: ``110`` / ``112`` 是来源与 IP 白名单；``113`` 是「没勾 WebServiceAPI」
+#: —— 都是外部配置，不是代码坏掉，所以统一记「跳过」而不是「失败」。
+_ENV_STATUS = {110, 112, 113, 121}
 
 #: 用来演示的两个成都坐标（宽窄巷子 -> 太古里），纬度在前。
 SPOT_A = "30.669,104.063"
@@ -90,11 +87,12 @@ def main() -> int:
     if not any(keys.values()):
         print()
         print("-" * 68)
-        print("[跳过] 没配百度地图 AK —— 路线与住宿两段无法联网验证。")
+        print("[跳过] 没配腾讯地图 Key —— 路线与住宿两段无法联网验证。")
         print("       配置方法：项目根目录 .env 里填")
-        print("                 BAIDU_MAP_AK=<服务端 AK>（IP 白名单填 0.0.0.0/0）")
-        print("                 BAIDU_MAP_JS_AK=<浏览器端 AK>（网页底图用，可后填）")
-        print("       填好后再跑：python scripts\\probe_map_key.py 体检（用装好依赖的解释器）")
+        print("                 TENCENT_MAP_KEY=<腾讯位置服务 Key>（产品勾 WebServiceAPI，")
+        print("                                  白名单选「授权 IP」填 0.0.0.0/0）")
+        print("                 TENCENT_MAP_JS_KEY=<底图 Key>（可留空，留空就复用上面那把）")
+        print("       填好后再跑：python scripts\\probe_tmap_key.py 体检（用装好依赖的解释器）")
         print("       注意：这不是失败，是「本项被跳过」。")
         return SKIP_EXIT
 
@@ -170,7 +168,7 @@ def main() -> int:
     print(f"  预订入口：{stay['booking_url']}")
 
     # ---------- 6) 路线折线（FR-47） ----------
-    step("6) 路线折线：directionlite 的 steps[].path（地图上画的线是不是真路）")
+    step("6) 路线折线：腾讯 routes[0].polyline 解出来的点（地图上画的线是不是真路）")
     path_payload, path_error = _geo.route_path("driving", SPOT_A, SPOT_B)
     if path_error or path_payload is None:
         fail(f"取折线失败：{path_error}")
@@ -181,19 +179,21 @@ def main() -> int:
                                             "error": path_message + " / " + path_hint})
     path_points = (path_payload.get("result") or {}).get("path") or []
     if len(path_points) < 2:
-        fail("接口成功但折线为空 —— steps[].path 的假设不成立，回去看官方返回结构")
+        fail("接口成功但折线为空 —— polyline 压缩串的解码假设不成立，回去看返回结构")
         return 1
     head = _rough_meters(path_points[0], *_latlng(SPOT_A))
     tail = _rough_meters(path_points[-1], *_latlng(SPOT_B))
-    print(f"  折线点数：{len(path_points)}（抽稀上限 {_baidu.MAX_PATH_POINTS}）")
+    print(f"  折线点数：{len(path_points)}")
     print(f"  首点离起点 {head:.0f} m，末点离终点 {tail:.0f} m")
-    if len(path_points) > _baidu.MAX_PATH_POINTS:
-        fail("抽稀没生效 —— 会把几百个点全传给前端")
+    # 腾讯这条线**不做抽稀**（前端一次画几百个点毫无压力）：
+    # 这里只守一条上限，防的是"解码把差分累加错、点数翻倍"这类真 bug。
+    if len(path_points) > 2000:
+        fail(f"点数 {len(path_points)} 异常 —— 压缩串解码可能把差分累加错了")
         return 1
     if head > 800 or tail > 800:
-        fail("首/末点离端点太远 —— path 的经纬度顺序可能读反了（出参是 lng,lat）")
+        fail("首/末点离端点太远 —— 解码后的经纬度顺序可能读反了")
         return 1
-    ok("折线首末点都对得上端点 —— 经纬度顺序没读反")
+    ok("折线首末点都对得上端点 —— 压缩串解码与坐标顺序都对")
 
     # ---------- 7) 关键：不出现价格 ----------
     if any("price" in k.lower() and k != "price_note" for k in _all_keys(stay)):
@@ -243,10 +243,11 @@ def _handle_error(where: str, payload: dict) -> int:
         print()
         print("-" * 68)
         print(f"[跳过] 这不是失败，是**环境状况**（额度 / 授权）：status={status}。")
-        print("       302 / 4 = 当日额度用完（次日 0 点重置；也可在控制台买配额流量包）；")
-        print("       210    = IP 白名单没放行本机（服务端 AK 填 0.0.0.0/0）；")
-        print("       220    = Referer 白名单没放行（浏览器端 AK 填 *）；")
-        print("       240    = 该应用没勾这项服务（驾车/步行/公交是三个独立的勾）。")
+        print("       121    = 该 Key 当日用尽，**或**账户额度没分配给该 Key ——")
+        print("                先去控制台「配额管理 -> 账户额度」看那一行的「已分配」是不是 0；")
+        print("                不是 0 才是真用尽，次日 0 点自动重置（个人买不了腾讯配额）；")
+        print("       110/112 = 白名单没放行（WebServiceAPI 选「授权 IP」并填 0.0.0.0/0）；")
+        print("       113    = 这个 Key 没勾 WebServiceAPI（控制台 -> 启用产品）。")
         return SKIP_EXIT
     return 1
 

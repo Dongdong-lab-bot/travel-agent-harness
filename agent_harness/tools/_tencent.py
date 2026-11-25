@@ -40,6 +40,8 @@ __all__ = [
     "EXHAUSTED_STATUS",
     "GEOCODER_URL",
     "MAX_TRANSIT_SEGMENTS",
+    "PATH_MODES",
+    "PATH_URLS",
     "PLACE_URL",
     "ROUTE_MODES",
     "TENCENT_STATUS_HINTS",
@@ -48,6 +50,7 @@ __all__ = [
     "decode_polyline",
     "format_lat_lng",
     "geocode",
+    "get_js_key",
     "get_map_key",
     "is_exhausted",
     "parse_lat_lng",
@@ -57,6 +60,7 @@ __all__ = [
     "reset_quota_state",
     "reverse_geocode",
     "route",
+    "route_path",
     "transit_path",
 ]
 
@@ -69,6 +73,16 @@ DIRECTION_URLS: dict[str, str] = {
     "transit": f"{BASE}/direction/v1/transit/",
 }
 ROUTE_MODES: tuple[str, ...] = ("driving", "walking", "transit")
+
+#: **折线**用的接口。与 ``ROUTE_MODES`` 分开：骑行（``riding``）只用来画线，
+#: 不进 ``plan_route`` 的对外契约（那张表只承诺驾车/步行/公交）。
+#: 腾讯这里叫 ``bicycling``，与百度的 ``riding`` 是同一件事的两种叫法。
+PATH_URLS: dict[str, str] = {
+    "driving": DIRECTION_URLS["driving"],
+    "walking": DIRECTION_URLS["walking"],
+    "riding": f"{BASE}/direction/v1/bicycling/",
+}
+PATH_MODES: tuple[str, ...] = tuple(PATH_URLS)
 
 #: ``status`` -> 人能懂的一句话。**这是全项目唯一一份**，
 #: 体检脚本 ``scripts/probe_tmap_key.py`` 直接 import，避免两边各写一套。
@@ -172,6 +186,23 @@ def quota_snapshot() -> dict[str, str]:
 def get_map_key() -> str:
     """读腾讯地图 Key（走工具层同一入口，自动加载 ``.env``）。"""
     return get_env("TENCENT_MAP_KEY")
+
+
+def get_js_key() -> str:
+    """读**浏览器端**（腾讯地图 JS API GL 底图）用的 Key。
+
+    腾讯的 Key 是"一个 Key 勾多个产品"：控制台里勾了 `WebServiceAPI` 才能走
+    服务端接口，勾了 `JavaScript API GL` 才能当底图。所以正常情况下同一个值
+    两边都能用 —— 这时 ``TENCENT_MAP_JS_KEY`` 留空即可。
+
+    单独留一个变量是为了两种情况：
+    ① 底图 Key 要配 Referer 白名单，服务端 Key 要配 IP 白名单，两者权限不同；
+    ② 想给底图单独限流/换 Key 时不用动服务端那一把。
+
+    **只有这个值允许下发给浏览器**（``/api/state`` 的 ``map_key``）；服务端
+    ``TENCENT_MAP_KEY`` 绑的是 IP 白名单，泄露出去等于把配额送人。
+    """
+    return get_env("TENCENT_MAP_JS_KEY") or get_map_key()
 
 
 def parse_lat_lng(text: Any) -> Optional[tuple[float, float]]:
@@ -715,6 +746,53 @@ def route(
         # 会把"算出错了"伪装成"算出来但没路线"。
         return payload, None
     return _normalize_route(payload, mode), None
+
+
+def route_path(
+    mode: str, origin: str, destination: str, session: Any = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """一段路线的**折线几何**（只给前端画线，不进模型上下文）。
+
+    返回 ``{"status": 0, "result": {"path": [{"lat","lng"}, ...]}}`` —— 与
+    ``route()`` / ``transit_path()`` 同形（都有 ``status`` / ``result``），所以
+    门面的 ``check_status`` / ``outcome_of`` / ``attempts`` 全都能照用。
+
+    ## 与 ``route()`` 的分工
+
+    ``route()`` 的返回值进模型上下文，一条路线的 ``steps`` 塞进去就是几万 token
+    的纯噪音，而模型从不看坐标（它念的是"驾车 40 分钟"）。所以两条通路各自
+    投影：那边**丢**坐标，这边**只**要坐标。
+
+    ## 怎么取几何
+
+    腾讯把整条线的点压成一个压缩串 ``routes[0].polyline``（首点绝对、其后差分），
+    解码见 :func:`decode_polyline`。**不是**从 ``steps[].polyline`` 拼 —— 分段拼
+    会在换乘/转向处出现重影，而顶层那条本来就是连续的一整条。
+
+    骑行走 ``bicycling``（腾讯的叫法），与百度的 ``riding`` 是同义词。
+    """
+    url = PATH_URLS.get(mode)
+    if url is None:
+        return None, f"unsupported mode for path: {mode}"
+
+    payload, error = _call(url, {"from": origin, "to": destination}, session)
+    if error or payload is None:
+        return payload, error
+    if as_int(payload.get("status")) != 0:
+        # 业务失败原样交出去：门面要靠原始 ``status`` 走错误分表与熔断。
+        # 硬塞一个空 path 会把"算错了"伪装成"算出来但没路"。
+        return payload, None
+
+    routes = (payload.get("result") or {}).get("routes") or []
+    route = routes[0] if isinstance(routes, list) and routes else {}
+    route = route if isinstance(route, dict) else {}
+    normalized = dict(payload)
+    normalized["result"] = {
+        "path": decode_polyline(route.get("polyline")),
+        "distance": route.get("distance"),
+        "duration": route.get("duration"),
+    }
+    return normalized, None
 
 
 def transit_path(

@@ -1,33 +1,25 @@
-"""地图门面：**百度优先，腾讯、高德依次兜底**。
+"""地图门面：**当前只走腾讯**（2026-11-25 起停用百度）。
 
-``PROVIDERS = ("baidu", "tencent", "amap")``
+``PROVIDERS = ("tencent",)``
 
-## 为什么是这个顺序（2026-10-19 定）
+## 为什么换了
 
-**百度排第一**：三家商业地图里唯一允许个人认证开发者购买配额流量包的
-（30 元/万次，见 ``_baidu.py`` 开头；腾讯要营业执照、高德要「技术服务许可」），
-所以它承担日常主力 —— 勾齐"地点检索 / 地理编码 / 三种路线"后额度最宽，
-``place`` 只有 100/日 的那口井由"地理编码优先"策略绕开。
+原来（2026-10-19）是"百度主力、腾讯接公交、高德兜底"，理由是百度允许个人认证
+开发者买配额（30 元/万次），而腾讯买配额要营业执照。2026-11-25 用户决定：
+**统一到腾讯一家**，理由是坐标系统一（腾讯与 artifacts 同为 GCJ-02，不再需要
+BD-09 换算）、公交折线本来就只有腾讯能画、POI 额度 200/日 比百度 100/日 宽。
 
-**腾讯排第二**：``transit`` 实测可用（``status=0``），``place`` 200/日 比百度宽，
-百度额度用尽时能接住公交与 POI。它同样**不能充值**，所以只当"临时接住"。
+代价要记住：腾讯的免费额度**用尽之后不能充值**（要营业执照），所以一旦撞线就是
+硬停。真要兜底就把百度加回元组（``("tencent", "baidu")``）—— 它的实现一行没删。
 
-**高德排第三**：只实现了 ``driving`` / ``walking``（公交要城市编码，而本项目
-``plan_route`` 没有城市参数），``place`` 也是 100/日；它的主要价值在
-5000/日 的**地理编码**，所以放在最后兜底。
-
-**顺序不是装饰**：``_run`` 按元组顺序逐个尝试、第一个成功就返回 ——
-改顺序等于改"谁先烧额度"。加回或摘掉一家都只改这一行，消费者一行不动
-（``tests/test_tools_*`` 也是靠这个才做到"换源不用改断言"）。
-
-## 这一层仍然解决两件事
+## 这一层解决两件事
 
 上层（``plan_route`` / ``find_stay`` / ``search_hotels`` / ``poi_info`` / 网页取坐标）
 只该关心"我要一个坐标 / 一串酒店 / 一段路程"，不该关心：
 
-1. **今天额度还剩多少**（百度 ``4`` / ``301`` / ``302`` 都是额度类，命中即熔断）；
-2. **这家的错误码是什么意思**（``210`` 是 IP 白名单、``240`` 是没勾服务、``220`` 是
-   Referer —— 三个码三套排查动作，混成一句"调用失败"等于没说）。
+1. **今天额度还剩多少**（额度类错误码命中即熔断当天）；
+2. **这家的错误码是什么意思**（各家的白名单 / 没勾服务 / 签名三套排查动作，
+   混成一句"调用失败"等于没说）。
 
 ## 坐标系
 
@@ -36,15 +28,20 @@
 - 腾讯、高德原生就是 GCJ-02；
 - 百度原生是 BD-09，且它的 ``ret_coordtype=gcj02`` 实测**不生效**
   （传 ``gcj02`` 与 ``bd09`` 拿回来一模一样），所以在 ``_baidu`` 的边界上
-  **自己换**（``bd09_to_gcj02`` / ``gcj02_to_bd09``）。
+  **自己换**（``bd09_to_gcj02`` / ``gcj02_to_bd09``）。这两步只在回滚百度时才用得上。
 
-BD-09 只在浏览器端再出现一次（``webapp/route_map.js`` 喂给 BMapGL 之前转换）。
-**这两处转换不能叠加**：多转一次就是 900 m，界面不会报错，只有贴到海岸线才露馅。
+**浏览器端已经彻底没有 BD-09 了**：底图换成 TMap GL 之后，底图、折线、artifacts
+三方同为 GCJ-02，``gcj02ToBd09`` 整层删除。全链路只剩一步换算 —— 浏览器定位给的
+是 WGS-84，``webapp/route_map.js`` 里 ``wgs84ToGcj02`` 转一次。
+**这一步不能省也不能重复**：不转差几百米（点在马路对面），转两次同样几百米，
+两种错都不报错，只有贴到海岸线或路口才露馅。
 
-## 多源切换判据（**当前生效**）
+## 多源切换判据（机制还在，单源时走不到）
 
-下面这张表说明"什么时候该换下一家"。现在三家都在 ``PROVIDERS`` 里，
-所以它**真的在被执行**：百度出问题就按它判要不要切腾讯，再不行切高德。
+下面这张表说明"什么时候该换下一家"。**2026-11-25 起 ``PROVIDERS`` 只有腾讯一家，
+所以"换下一家"这条分支暂时不会被触发** —— 表留着是因为它同时定义了**错误分类**
+（返回里的 ``attempts[].outcome``、``source_note`` 的措辞都照这张表来）。
+把百度写回元组，切换立刻恢复，不用重写一遍判据。
 
 | 当前这家的情况 | 切下一家 | 归类 |
 |---|---|---|
@@ -106,13 +103,14 @@ __all__ = [
     "transit_path_available",
 ]
 
-#: 优先级顺序：**百度主力，腾讯接公交与 POI，高德最后兜底**。
-#: 理由见模块 docstring；改顺序等于改"谁先烧额度"，所以只在这里写一次。
+#: 优先级顺序：**只走腾讯**（2026-11-25 用户决定停用百度）。
+#: 百度、高德的实现**一行没删** —— ``_run`` 的循环、``attempts`` 留痕、切换判定、
+#: 错误码分表都是按"有序多家"写的，单源与多源走的是**同一条代码路径**。
+#: 想加回一家只改这一行（例如 ``("tencent", "baidu")`` 让百度接住腾讯的额度）。
 #:
-#: 三家都留成有序元组而不是三个 if：``_run`` 的循环、``attempts`` 留痕、
-#: 切换判定、错误码分表都是按"有序多家"写的 —— 单源与多源走的是**同一条代码路径**，
-#: 所以不存在"多源逻辑平时不跑、用的时候才发现坏了"。
-PROVIDERS: tuple[str, ...] = ("baidu", "tencent", "amap")
+#: 切到腾讯单源前必须先确认它**能画折线**：``_tencent.route_path`` 是本次补的
+#: （腾讯的几何在 ``routes[0].polyline``，是压缩串，不是百度那种 ``steps[].path``）。
+PROVIDERS: tuple[str, ...] = ("tencent",)
 
 #: 哪些 provider 有公交数据。百度与腾讯都有；高德的公交要城市编码，本项目的
 #: ``plan_route`` 没有城市参数，所以历史上就没接。**这个集合与 PROVIDERS 分开**：
@@ -121,15 +119,14 @@ TRANSIT_PROVIDERS: frozenset[str] = frozenset({"tencent", "baidu"})
 
 #: **一片 Key 都没有**时统一给这一句（``has_any_key()`` 为假才用它）。
 #:
-#: 推荐填百度、但也点出另外两个变量：用户手上可能只有腾讯或高德的 Key，
-#: 只说 ``BAIDU_MAP_AK`` 会让人以为"必须先去申请百度"，而他明明已经有一把能用的。
-#: 三家任一把配上，地图工具就能出数（差异见模块 docstring 的能力表）。
+#: 现在只走腾讯，所以只点名 ``TENCENT_MAP_KEY``；把百度/高德加回 ``PROVIDERS`` 时，
+#: 这句提示要跟着改 —— 否则用户会被指去申请一把当前链上根本不用的 Key。
 NO_KEY_HINT = (
-    "在项目根目录的 .env 里填一把地图 Key（推荐 BAIDU_MAP_AK=<百度服务端 AK>，"
-    "网页底图另需 BAIDU_MAP_JS_AK=<百度浏览器端 AK>；"
-    "也可以填 TENCENT_MAP_KEY / AMAP_KEY 兜底），然后运行 "
-    "scripts\\probe_map_key.py 体检（用装好依赖的那个 Python，见 docs/如何运行.md §2）。"
-    "服务端 AK 的 IP 白名单建议填 0.0.0.0/0（本地宽带是动态 IP）。"
+    "在项目根目录的 .env 里填地图 Key（TENCENT_MAP_KEY=<腾讯位置服务 Key>，"
+    "控制台里要勾 WebServiceAPI；网页底图还要勾 JavaScript API GL，"
+    "或用 TENCENT_MAP_JS_KEY 单独指定底图 Key），然后运行 "
+    "scripts\\probe_tmap_key.py 体检（用装好依赖的那个 Python，见 docs/如何运行.md §2）。"
+    "服务端 Key 的产品白名单选「授权 IP」并填 0.0.0.0/0（本地宽带是动态 IP）。"
 )
 
 #: 腾讯的配置类错误：不是额度问题，是 Key 配错了。按约定**也切**，但必须留痕。
@@ -193,8 +190,9 @@ _INTERFACE: dict[str, dict[str, str]] = {
 _CAPABILITY: dict[str, str] = {
     "path": "route_path",
     "transit_path": "transit_path",
-    # 逆地理编码只有百度实现了（腾讯/高德不是同一个形状，没人调用就没接）。
-    # 没有这个能力的 provider 由 ``_run`` 跳过，**不记 attempt**。
+    # 逆地理编码（坐标 -> 城市）百度与腾讯都有，形状已归一到同一份
+    # ``{"city","province","district","address"}``；高德没接（它要多一层 citycode 转换，
+    # 没人调用就先不写）。没有这个能力的 provider 由 ``_run`` 跳过，**不记 attempt**。
     "reverse": "reverse_geocode",
 }
 
@@ -243,9 +241,10 @@ def _has_key(provider: str) -> bool:
 def has_any_key() -> bool:
     """至少一家配了 Key 吗 —— 工具层的"能不能用地图"闸就看这个。
 
-    为什么不能用 ``_baidu.get_key()`` 直接判：``PROVIDERS`` 现在有三家，
-    "只配了腾讯"会被判成"地图整体不可用" —— 用户明明配了 Key 却拿到一句
-    "没配 Key"，这是最难自证的那种 bug。
+    为什么不能用 ``_baidu.get_key()`` 直接判：``PROVIDERS`` 现在是**只有腾讯一家**，
+    但把某一家写死当闸，就等于把"加回第二家"这件事变成一处会静默漏判的地雷
+    （只配了腾讯却被判成"地图整体不可用"—— 用户明明配了 Key 却拿到一句
+    "没配 Key"，这是最难自证的那种 bug）。
     """
     return any(_has_key(provider) for provider in PROVIDERS)
 
@@ -260,7 +259,7 @@ def transit_available() -> bool:
 
     百度与腾讯都有公交数据，高德没有（它要城市编码，而 ``plan_route`` 没有城市参数）。
     所以判据是"**有没有任意一家既配了 Key、又能做公交、且今天没熔断**"，
-    不是"百度有没有 Key" —— 这样加回第二家时不用改这里。
+    不是"当前第一家有没有 Key" —— 这样加回第二家时不用改这里。
 
     不可用时上层要**明确告诉模型"查不到公交"**，不能让它把"没查"讲成"两地不通公交"。
     """
@@ -279,14 +278,14 @@ def transit_available() -> bool:
 def path_available() -> bool:
     """折线几何现在取得到吗 —— 需要"**会画折线**且配了 Key"的 provider。
 
-    **不要拿 ``has_any_key()`` 顶替**：腾讯与高德都没有 ``route_path``，
-    所以"只配了腾讯"时 ``has_any_key()`` 为真、地图整体确实可用（能算距离、
-    能出 POI 卡片），但"画真实折线"不成立。两件事混成一个闸，后果是
-    ``/api/route`` 会把"没配百度"误诊成 ``network_error`` —— 用户照着去查网络，
-    方向全错（2026-10-19 三家启用时发现）。
+    **不要拿 ``has_any_key()`` 顶替**：不是每家都能画折线（高德就没有），
+    所以"配了 Key"为真、地图整体确实可用（能算距离、能出 POI 卡片），
+    但"画真实折线"未必成立。两件事混成一个闸，后果是 ``/api/route_path``
+    会把"没有折线源"误诊成 ``network_error`` —— 用户照着去查网络，方向全错
+    （2026-10-19 三家启用时发现）。
 
-    当前只有百度实现 ``route_path``，但这个函数**不写死百度**：
-    哪天腾讯或高德补上，这里自动跟上，消费者一行不动。
+    这里**不写死任何一家**：谁实现了 ``route_path`` 谁就参与。
+    2026-11-25 给腾讯补上之后，单源腾讯也返回真 —— 这条函数一行没改。
     """
     for provider in PROVIDERS:
         module = _PROVIDER_MODULES.get(provider)
@@ -300,9 +299,9 @@ def path_available() -> bool:
 def transit_path_available() -> bool:
     """公交**逐段几何**现在取得到吗。
 
-    与 ``transit_available()`` 是两个问题：那个问"能不能算出公交方案"（百度也算），
-    这个问"能不能画出来"（目前只有腾讯给了 ``steps[].lines[].polyline`` 与站点坐标）。
-    混成一个闸的后果是：只配百度时前端会一直请求、一直拿不到几何，最后每条
+    与 ``transit_available()`` 是两个问题：那个问"能不能算出公交方案"（腾讯、百度都算），
+    这个问"能不能画出来"（目前只有腾讯给了 ``routes[].steps[].lines[].polyline`` 与站点坐标）。
+    混成一个闸的后果是：换到只配百度的链时前端会一直请求、一直拿不到几何，最后每条
     公交都退化成一条直线，看起来像"我们没做公交"。
     """
     for provider in PROVIDERS:
@@ -340,15 +339,15 @@ def _is_exhausted(provider: str, url: str) -> bool:
 def _provider_of(payload: Any) -> str:
     """payload 出自哪家。
 
-    缺省返回 ``PROVIDERS[0]``（当前是 ``baidu``）；用例把 ``PROVIDERS``
-    monkeypatch 成 ``("tencent", ...)`` 时就是 ``tencent``。**不要写死某一个** ——
+    缺省返回 ``PROVIDERS[0]``（当前是 ``tencent``）；用例把 ``PROVIDERS``
+    monkeypatch 成 ``("baidu", ...)`` 时就是 ``baidu``。**不要写死某一个** ——
     那样换主源之后，"没标 ``_provider`` 的 payload"会被喂进错误的那张错误码表。
     """
     if isinstance(payload, dict):
         value = payload.get("_provider")
         if value in PROVIDERS:
             return str(value)
-    return PROVIDERS[0] if PROVIDERS else "baidu"
+    return PROVIDERS[0] if PROVIDERS else "tencent"
 
 
 def source_name(payload: Any) -> str:
@@ -553,7 +552,7 @@ def _call_provider(
         return module.poi_search(*args, **kwargs)
     if kind in ("path", "transit_path"):
         # 折线与公交几何都是**可选能力**：不是每家 provider 都会实现
-        # （腾讯/高德没有 ``route_path``，百度没有 ``transit_path``）。
+        # （2026-11-25 起腾讯两样都有；高德两样都没有，百度只有 ``route_path``）。
         # 用 getattr 探一步，缺了就当成"这家没有这个能力"，而不是抛 AttributeError。
         func = getattr(module, _CAPABILITY[kind], None)
         if func is None:
@@ -719,14 +718,14 @@ def _run(
 def geocode(
     address: str, session: Any = None
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """地址/地名 -> GCJ-02 坐标（当前走百度 ``geocoding/v3``）。"""
+    """地址/地名 -> GCJ-02 坐标（当前走腾讯 ``geocoder/v1``）。"""
     return _run("geocode", (address,), {"session": session})
 
 
 def reverse_geocode(
     lat: float, lng: float, session: Any = None
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """坐标 -> 所在城市（GCJ-02 进、GCJ-02 出；当前只有百度实现）。"""
+    """坐标 -> 所在城市（GCJ-02 进、GCJ-02 出；腾讯 ``geocoder/v1`` 不给坐标那一段）。"""
     return _run("reverse", (lat, lng), {"session": session})
 
 
@@ -737,7 +736,7 @@ def poi_search(
     page_index: int = 1,
     session: Any = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """地点检索（当前走百度 ``place/v2/search``；``boundary`` 仍是腾讯写法 ``region(成都,0)``）。"""
+    """地点检索（当前走腾讯 ``place/v1/search``；``boundary`` 本来就是腾讯写法 ``region(成都,0)``）。"""
     return _run(
         "poi",
         (keyword, boundary),
@@ -755,7 +754,7 @@ def route_path(
 
     它与 ``route()`` 的区别只在**给谁用**：这个结果进的是网页画线，不进模型上下文
     （唯一调用方是 ``app/mapview.route_path``，出口是 ``/api/route_path``）。公交
-    不在支持范围内 —— ``_baidu.PATH_MODES`` 里有原因。
+    不在支持范围内 —— ``_tencent.PATH_MODES`` 里有原因（公交是 ``legs`` 不是一串点）。
     """
     return _run("path", (mode, origin, destination), {"session": session})
 

@@ -339,8 +339,8 @@ def test_search_hotels_without_map_key_reports_configuration(monkeypatch):
     payload = json.loads(search_hotels(city="杭州", checkin=CHECKIN, checkout=CHECKOUT))
     assert "no map API key configured" in payload["error"]
     # 变量清单来自 ``_geo.NO_KEY_HINT``（一处定义，四家工具共用）
-    assert "BAIDU_MAP_AK" in payload["hint"]
-    assert "TENCENT_MAP_KEY" in payload["hint"] and "AMAP_KEY" in payload["hint"]
+    assert "TENCENT_MAP_KEY" in payload["hint"]
+    assert "TENCENT_MAP_KEY" in payload["hint"]
 
 
 def test_search_hotels_reports_request_failure(monkeypatch):

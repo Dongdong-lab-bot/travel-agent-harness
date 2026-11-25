@@ -3,8 +3,15 @@
     python scripts/probe_map_key.py            # 常规体检
     python scripts/probe_map_key.py --mask     # 额外打印 AK 掩码（确认读的是哪一把）
 
-**只体检百度**：`PROVIDERS = ("baidu", "tencent", "amap")` 里百度是主力，也是唯一
-能做折线的那家；腾讯/高德的 Key 配不配、通不通，都不影响本脚本的结论（脚本会提示这点）。
+> **2026-11-25 起百度已从生产链摘除**（``_geo.PROVIDERS = ("tencent",)``），
+> 所以**现在跑这个脚本必然报"没配 AK"** —— 那是预期结果，不是坏了。
+> 本脚本留在仓库里只为一件事：**回滚时能立刻体检**。
+> 把 ``("tencent", "baidu")`` 写回 ``_geo.PROVIDERS`` 之前，先跑一遍这个脚本，
+> 确认两把 AK 还能用，否则回滚会当场变成"地图整体不可用"。
+> 日常体检请看 ``scripts/probe_tmap_key.py``（服务端）与 ``scripts/probe_basemap.py``（底图）。
+
+**只体检百度**：百度、腾讯、高德的实现都在，本脚本只管百度这一家；
+其他家的 Key 配不配、通不通，都不影响本脚本的结论（脚本会提示这点）。
 
 退出码：
     0   全部通过
@@ -119,15 +126,15 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
     print()
-    print("百度地图 AK 体检（百度是主力；腾讯/高德为兜底，本脚本不体检它们）")
+    print("百度地图 AK 体检（百度已不在生产链；本脚本只用于回滚前确认）")
     print(f"  PROVIDERS：{_geo.PROVIDERS}")
     if not _baidu.get_key():
-        # 只配了兜底那两家时，本脚本会一路"没配 AK"，而地图其实能用（除了折线）。
-        # 这种误诊要在这里说清，否则用户会以为自己配错了。
+        # 生产链已是腾讯单源，走到这里几乎是常态。别让它看起来像配错了。
         others = [name for name, ok in _geo.available().items() if ok and name != "baidu"]
+        print("  说明：百度 AK 没配。当前生产链是「腾讯单源」，这是**预期**状态。")
         if others:
-            print(f"  提示：没配百度 AK，但 {' / '.join(others)} 有 Key —— 地图工具可用；")
-            print("        仅「真实路线折线」用不了（只有百度实现 route_path）。")
+            print(f"        这几家配了 Key：{' / '.join(others)} —— 地图工具正常可用。")
+        print("        真要回滚百度：先填 BAIDU_MAP_AK / BAIDU_MAP_JS_AK，再跑本脚本。")
     print()
 
     results = check_server_key() + check_js_key()
