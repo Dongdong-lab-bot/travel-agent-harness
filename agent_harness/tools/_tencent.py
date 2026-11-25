@@ -277,6 +277,56 @@ def _call(
     return payload, error
 
 
+#: 拼地址用的字段，顺序即书写顺序。``ad_info`` 里也有前三个，所以同一个
+#: 函数两份输入都能吃。
+_ADDRESS_KEYS = ("province", "city", "district", "street", "street_number")
+
+
+def _geocode_address(component: Any) -> str:
+    """把 ``address_components``（或 ``ad_info``）拼成一行给人看的地址。
+
+    **腾讯正地理编码的响应里没有 ``address`` 字段**，只有拆开的
+    ``{province, city, district, street, street_number}``；百度的
+    ``/geocoding/v3`` 同样没有（只给一个 ``level`` 说"门牌号/道路"）。
+    于是 ``map.py`` 里那句 ``result.get("address") or ""`` 从百度时代起
+    就一直拿到空串，冒烟脚本打出过 ``宽窄巷子-7号楼（）`` —— 括号里本该
+    是地址。拼在 provider 这一层，上层（工具、前端接口）两边都一样。
+
+    直辖市要注意：``province`` 与 ``city`` 都是"北京市"，直接连着写会得到
+    "北京市北京市朝阳区"，所以**只去掉紧邻的重复段**。
+    """
+    if not isinstance(component, dict):
+        return ""
+    parts: list[str] = []
+    for key in _ADDRESS_KEYS:
+        part = str(component.get(key) or "").strip()
+        if part and (not parts or parts[-1] != part):
+            parts.append(part)
+    return "".join(parts)
+
+
+def _normalize_geocode(payload: dict[str, Any]) -> dict[str, Any]:
+    """补一个 ``address`` 字段，**其余原样保留**（不改形状、不动坐标）。
+
+    只在缺的时候补：provider 真给了地址就不拿拼出来的替换它。所以这个函数
+    对"已经带 address 的响应"是幂等的，测试里的假包（``{"title": …,
+    "address": "青羊区"}``）也照旧走通。
+
+    拼不出来（``address_components`` 与 ``ad_info`` 都没有可用字段）时留
+    **空串而不是删键** —— 键在，``map.py`` 的 ``.get("address") or ""``
+    与前端拿到的 JSON 形状就都不随响应细节漂移。
+    """
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return payload
+    address = str(result.get("address") or "").strip()
+    if not address:
+        address = _geocode_address(result.get("address_components")) or _geocode_address(
+            result.get("ad_info")
+        )
+    return {**payload, "result": {**result, "address": address}}
+
+
 def geocode(
     address: str, session: Any = None
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -284,15 +334,26 @@ def geocode(
 
     成功时 ``payload["result"]`` 形如::
 
-        {"title": "成都", "address": "...", "location": {"lat": 30.57, "lng": 104.06},
-         "ad_info": {...}}
+        {"title": "宽窄巷子-7号楼", "location": {"lat": 30.66, "lng": 104.05},
+         "address": "四川省成都市青羊区宽窄巷子", "address_components": {...},
+         "ad_info": {"adcode": "510105"}, "level": 10, "reliability": 3}
+
+    注意 ``address`` **是我们拼的，不是腾讯给的** —— 见 ``_normalize_geocode``。
+    腾讯原包只有拆开的 ``address_components``，直接把原包往上传的话
+    ``map.py`` 里 ``result.get("address")`` 永远是空串。
 
     返回 ``(payload, error)``。**调用方必须再过一遍 ``check_status``** ——
-    这个函数只管"拿到没拿到 JSON"，不管"业务上成不成功"。
+    这个函数只管"拿到没拿到 JSON"，不管"业务上成不成功"（失败包原样透传，
+    错误码才不会被归一化吃掉）。
 
     ``session`` 只为测试注入（离线用例塞假 Session 进来）。
     """
-    return _call(GEOCODER_URL, {"address": address}, session)
+    payload, error = _call(GEOCODER_URL, {"address": address}, session)
+    if error or payload is None:
+        return payload, error
+    if as_int(payload.get("status")) != 0:
+        return payload, None
+    return _normalize_geocode(payload), None
 
 
 def reverse_geocode(
