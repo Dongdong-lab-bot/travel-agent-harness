@@ -46,6 +46,31 @@ def test_overlay_sits_above_the_map_layers():
     assert z > 1000, f"覆盖层 z-index={z}，压不过腾讯地图内部的 1000"
 
 
+def test_map_canvas_is_walled_off():
+    """地图容器必须自建层叠上下文（``isolation: isolate`` + ``z-index``）。
+
+    光把 overlay 抬到 1200 是"跟腾讯比数字"：它今天写 1000，明天可以写 2000，
+    而且部分机器上它把 WebGL 画布提升成独立合成层，地名会被合成到 DOM 之上 ——
+    表现就是 2026-11-26 复发的"地图文字又透在底栏上"，换机器/换窗口尺寸才现。
+
+    ``#route-canvas`` 一旦 ``isolation: isolate``，它内部写多大都封在容器里，
+    外面只要压过容器本身，就是**结构性**保证，不再靠猜。
+    """
+    block = CSS.split("#route-canvas {", 1)[1].split("}", 1)[0]
+    assert "isolation: isolate" in block
+    assert re.search(r"z-index:\s*\d+", block), "容器要给个具体 z-index，不能 auto"
+
+
+def test_sheet_is_its_own_compositing_layer():
+    """底栏自己提升成合成层：和地图画布同处 GPU 队列时，层序偶尔被打乱。
+
+    ``translateZ(0)`` 让它稳定在地图之上。副作用只有一点点显存，可接受。
+    """
+    block = CSS.split("#route-sheet {", 1)[1].split("}", 1)[0]
+    assert "translateZ(0)" in block
+    assert "isolation: isolate" in block
+
+
 def test_sheet_is_solid_not_translucent():
     """底栏是不透明白。
 

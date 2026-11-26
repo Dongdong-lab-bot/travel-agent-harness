@@ -18,7 +18,12 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field
 
 from app import auth
@@ -631,17 +636,23 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
 
     @app.get("/{full_path:path}")
-    async def spa(full_path: str) -> FileResponse:
+    async def spa(full_path: str) -> Response:
         """History API 单页：能命中静态文件就发文件，否则发 shell。
 
-        **一律 ``Cache-Control: no-cache``**。``no-cache`` 不是"不缓存"，而是
-        "用之前回来验一次" —— 命中就回 304，几十字节，代价可以忽略。
+        **缓存这条线踩过两次坑，所以做了三层**：
 
-        前端没有构建步骤、文件名也不带内容哈希（``tabs.js`` 永远叫
-        ``tabs.js``）。这种情况下浏览器会按启发式规则直接复用旧文件，
-        **改完代码却看不到效果**：2026-11-26 用户就因为缓存里的旧
-        ``tabs.js``，把已经修好的"地铁 + 五段色条"看成了"公交 + 紫线"，
-        白排查了一轮。no-cache 让每次改动在刷新后立刻生效。
+        1. 静态文件 ``Cache-Control: no-cache``：``no-cache`` 不是"不缓存"，
+           而是"用之前回来验一次"，命中回 304。
+        2. ``index.html`` 走 ``HTMLResponse`` 而不是 ``FileResponse``：后者会带
+           ``ETag``，浏览器发条件请求、命中 304，于是**页面外壳一直是旧的**，
+           而旧外壳引用的又是不带版本号的 ``style.css`` / ``tabs.js`` ——
+           整套前端就被固定在某个历史版本上，改多少都没用。``HTMLResponse``
+           没有 ETag，每次都是 200 的新内容。
+        3. ``index.html`` 里的 ``?v=__VER__`` 在发出前换成前端文件的
+           **最新 mtime**：文件一改 URL 就变，浏览器不可能复用旧内容。
+
+        2026-11-26 用户就是因为"旧 HTML + 旧 JS"，把已经修好的
+        "底栏不透地图"看成"地图文字又透上来"，白排查了一轮。
         """
         webapp = cfg.webapp_dir.resolve()
         if full_path:
@@ -653,7 +664,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         index = webapp / "index.html"
         if not index.exists():
             raise HTTPException(status_code=503, detail="webapp_not_built")
-        return FileResponse(index, media_type="text/html", headers=_NO_CACHE)
+        html = index.read_text(encoding="utf-8")
+        return HTMLResponse(
+            html.replace("__VER__", _asset_version(webapp)), headers=_NO_CACHE
+        )
 
     return app
 
@@ -706,6 +720,26 @@ _ASSET_TYPES: dict[str, str] = {
 #: 而不是"不缓存"。前端没有构建步骤、文件名不带内容哈希，一旦允许浏览器
 #: 启发式复用，改完代码刷新看不到效果 —— 见 ``spa`` 的 docstring。
 _NO_CACHE = {"Cache-Control": "no-cache"}
+
+#: 前端源码后缀。``index.html`` 里给它们挂 ``?v=__VER__``，发出前换成下面算的
+#: 版本号 —— 只要其中任一文件被改过，URL 就变了，浏览器只能重新下载。
+_FRONTEND_SUFFIXES = (".css", ".js")
+
+
+def _asset_version(webapp: Path) -> str:
+    """前端文件的"版本号"：取 ``webapp/`` 下一层 css/js 的最新 mtime。
+
+    不用内容哈希（没有构建步骤，懒得算），mtime 秒级精度足够——改文件必然
+    刷新 mtime。目录读不到就退化成 ``0``，页面照常能开。
+    """
+    newest = 0
+    try:
+        for item in webapp.iterdir():
+            if item.is_file() and item.suffix.lower() in _FRONTEND_SUFFIXES:
+                newest = max(newest, int(item.stat().st_mtime))
+    except OSError:
+        newest = 0
+    return str(newest)
 
 
 def _media_type(path: Path) -> str:

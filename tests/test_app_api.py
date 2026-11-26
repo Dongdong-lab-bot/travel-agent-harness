@@ -261,6 +261,24 @@ def test_frontend_files_must_be_revalidated(client):
         assert resp.headers.get("cache-control") == "no-cache", path
 
 
+def test_shell_ships_versioned_assets(client):
+    """``index.html`` 里的 ``?v=__VER__`` 必须换成真实版本号，且**不能带 ETag**。
+
+    前一条只管"用前验一次"，可 ``FileResponse`` 会给 index.html 挂 ETag：
+    浏览器发条件请求、命中 304，于是拿回的仍是**旧壳**，而旧壳引用的是不带
+    版本号的 ``style.css`` / ``tabs.js`` —— 整套前端被钉死在某个历史版本，
+    改多少个文件都没用（2026-11-26 "地图文字又透在底栏上"就是这么来的）。
+
+    换 ``HTMLResponse`` 就没有 ETag；``?v=<mtime>`` 让文件一改 URL 就变。
+    """
+    resp = client.get("/")
+    assert "__VER__" not in resp.text
+    assert "?v=" in resp.text
+    version = resp.text.split("?v=")[1].split('"')[0]
+    assert version.isdigit() and version != "0", version
+    assert "etag" not in {k.lower() for k in resp.headers}
+
+
 def test_static_path_traversal_falls_back_to_shell(client):
     """``webapp/`` 外面的文件一发都不能出去。
 

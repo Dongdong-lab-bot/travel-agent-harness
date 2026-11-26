@@ -558,7 +558,13 @@ body.lb-open { overflow: hidden; }
   background: var(--bg); transition: opacity .16s ease;
 }
 #panel-body.map-mode #route-map { visibility: visible; opacity: 1; pointer-events: auto; }
-#route-canvas { position: absolute; inset: 0; }
+/* 把腾讯地图内部那一堆 z-index **封在容器里**，而不是靠"猜一个更大的数"。
+   实测腾讯 GL 往这里塞了 z-index: 1000 的图层；它还会在部分机器上把
+   WebGL 画布提升成独立合成层，于是地名偶尔会被合成到 DOM 之上，
+   表现为"地图文字透在底栏上"（换机器/换窗口大小才复现，很难抓）。
+   isolation 强制建层叠上下文 + z-index: 0 之后，它内部写多大都出不来，
+   外面 #route-overlay 只需压过 0 即可。 */
+#route-canvas { position: absolute; inset: 0; z-index: 0; isolation: isolate; }
 
 /* z-index 必须压过**腾讯地图自己建的图层**。
    腾讯 GL 在 #route-canvas 里塞了一个 `z-index: 1000` 的容器放瓦片/POI/控件，
@@ -588,6 +594,11 @@ body.lb-open { overflow: hidden; }
   pointer-events: auto; background: #fff;
   border-radius: 16px; box-shadow: 0 6px 24px rgba(23, 32, 46, .22);
   transition: height .18s ease;
+  /* 自己提升成独立合成层：地图画布也是合成层，两者同在 GPU 上排队时
+     层级偶尔会被打乱（就是"字透上来"的另一种成因）。translateZ(0) 让
+     浏览器把它当地图之上的普通层处理，稳。 */
+  transform: translateZ(0);
+  isolation: isolate;
   /* 滚到底/顶时不要把滚动链丢给后面的地图（否则又变成"滚轮缩放地图"） */
   overscroll-behavior: contain;
 }
