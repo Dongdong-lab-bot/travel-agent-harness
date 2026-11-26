@@ -107,6 +107,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     _db.ensure_init(cfg)
 
+    # 几何持久层接上：取过的折线落库，历史路线回看零请求、零配额。
+    # 放在这里而不是 mapview 顶层 import —— mapview 保持纯展示、单测不建库。
+    mapview.bind_geometry(store.geometry_get, store.geometry_put)
+
     manager.configure(cfg)
 
     @asynccontextmanager

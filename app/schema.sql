@@ -102,6 +102,33 @@ CREATE TABLE IF NOT EXISTS artifacts (
 CREATE INDEX IF NOT EXISTS idx_art_conv
   ON artifacts(conversation_id, kind, created_at DESC);
 
+-- 路线折线几何的**持久缓存**。
+--
+-- 为什么不挂在 artifacts 上：几何是**客观数据**（A 点到 B 点这条路长什么样），
+-- 与"哪次对话、哪一版方案"无关。同一个起终点被十个会话请求，挂在 artifact 上
+-- 就要存十份；挂在这里只存一份，任何历史版本回看都是**零请求、零配额**。
+--
+-- key 是 ``<kind>|<mode>|<from>|<to>``（见 app/mapview.py 的 geometry_key），
+-- 坐标一律已经过 ``fmt()`` 归一 —— 否则 ``30.659800000000004`` 与 ``30.6598``
+-- 会是两条记录，同一段路反复烧配额。
+--
+-- **只存成功**（``ok=True``）。失败结论不落库：配额恢复、网络恢复、Key 换了
+-- 之后必须能重试，落库就等于把一次临时故障永久钉死。内存缓存给失败 60 秒，
+-- 这里一天都不给。
+CREATE TABLE IF NOT EXISTS route_geometry (
+  key           TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL DEFAULT '',   -- path | transit
+  mode          TEXT NOT NULL DEFAULT '',   -- driving / walking / riding / transit
+  origin        TEXT NOT NULL DEFAULT '',   -- "纬度,经度"
+  destination   TEXT NOT NULL DEFAULT '',
+  payload_json  TEXT NOT NULL,
+  bytes         INTEGER NOT NULL DEFAULT 0, -- 落库字节数，用于容量体检
+  hits          INTEGER NOT NULL DEFAULT 0, -- 被复用过几次（省了多少次请求）
+  created_at    REAL NOT NULL,
+  used_at       REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_geom_used ON route_geometry(used_at DESC);
+
 CREATE TABLE IF NOT EXISTS citations (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,

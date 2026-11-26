@@ -35,6 +35,9 @@ __all__ = [
     "add_artifact",
     "list_artifacts",
     "get_artifact",
+    "geometry_get",
+    "geometry_put",
+    "geometry_stats",
     "add_shown_photos",
     "list_shown_photos",
     "add_citations",
@@ -128,8 +131,26 @@ def rename_conversation(user_id: str, conversation_id: str, title: str) -> bool:
 
 
 def delete_conversation(user_id: str, conversation_id: str, *, hard: bool = False) -> bool:
+    """删会话。``hard=True`` 是"彻底删除"（UI 上右键 → 删除聊天）。
+
+    级联靠外键：``messages`` / ``artifacts`` / ``citations`` / ``events`` 都带
+    ``ON DELETE CASCADE``，跟着会话一起走。**``shown_photos`` 是例外** ——
+    它的 ``conversation_id`` 是个裸 TEXT（见 schema.sql 那段注释：这张表的历史
+    比 conversation 还早），没有外键，必须在这里手动清。
+
+    不清的后果不是"数据没删干净"那么轻：这张表是**跨会话的图片去重**依据，
+    留着记录会让同一个地点在新建的会话里"刚展示过"而拿不到图 —— 2026-11-26
+    清库重建时就踩过，白查一轮"图片怎么又没了"。
+
+    磁盘上的图片文件**不删**：文件名是 ``sha1(原图URL)[:16]``，同一张图被多个
+    会话/用户共用，删文件会让别的会话裂图。
+    """
     with db.tx() as conn:
         if hard:
+            conn.execute(
+                "DELETE FROM shown_photos WHERE conversation_id = ? AND user_id = ?",
+                (conversation_id, user_id),
+            )
             cur = conn.execute(
                 "DELETE FROM conversations WHERE id = ? AND user_id = ?",
                 (conversation_id, user_id),
@@ -402,6 +423,91 @@ def get_artifact(user_id: str, artifact_id: str) -> dict[str, Any] | None:
         "payload": payload,
         "created_at": row["created_at"],
     }
+
+
+# ------------------------------------------------ 路线几何的持久缓存
+
+#: 单条几何最多占多少字节。公交方案连站名带拐点一般 20~80 KB；
+#: 真出现几 MB 的那种，是上游返回了异常数据（一整天的轨迹之类），
+#: 存进去只会把库撑大、回读还慢，宁可不存（下次重取）。
+GEOMETRY_MAX_BYTES = 1024 * 1024
+
+
+def geometry_get(key: str) -> dict[str, Any] | None:
+    """按几何键取回一份**成功**的折线；没有就 ``None``。
+
+    刻意不给它加 ``user_id``：几何跟"谁在看"无关，同一段路全站共用一份。
+    这也正是它能省配额的原因 —— 不是"我的缓存"，是"这条路长什么样"。
+    """
+    row = db.get_conn().execute(
+        "SELECT payload_json FROM route_geometry WHERE key = ?", (str(key),)
+    ).fetchone()
+    if not row:
+        return None
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except (json.JSONDecodeError, ValueError):
+        # 库里坏了就当没有，顺手删掉让下次重建 —— 不能让一行坏数据永久毒住这条路
+        with db.tx() as conn:
+            conn.execute("DELETE FROM route_geometry WHERE key = ?", (str(key),))
+        return None
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return None
+
+    # 命中计数只做体检用，失败不影响取数
+    try:
+        with db.tx() as conn:
+            conn.execute(
+                "UPDATE route_geometry SET hits = hits + 1, used_at = ? WHERE key = ?",
+                (_now(), str(key)),
+            )
+    except Exception:  # noqa: BLE001 —— 统计写失败绝不能拖累画图
+        pass
+    return payload
+
+
+def geometry_put(
+    key: str,
+    *,
+    kind: str,
+    mode: str,
+    origin: str,
+    destination: str,
+    payload: Any,
+) -> bool:
+    """落一份几何。已存在就覆盖（同一段路重新取到更新的数据时以新为准）。
+
+    返回是否真的写了 —— 调用方只用它打日志，不靠它分支。
+    """
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return False  # 失败不落库，见 schema.sql 里那段注释
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    size = len(body.encode("utf-8"))
+    if size > GEOMETRY_MAX_BYTES:
+        return False
+    now = _now()
+    with db.tx() as conn:
+        conn.execute(
+            "INSERT INTO route_geometry"
+            " (key, kind, mode, origin, destination, payload_json, bytes,"
+            "  hits, created_at, used_at)"
+            " VALUES (?,?,?,?,?,?,?,0,?,?)"
+            " ON CONFLICT(key) DO UPDATE SET"
+            "   payload_json = excluded.payload_json,"
+            "   bytes = excluded.bytes,"
+            "   used_at = excluded.used_at",
+            (str(key), kind, mode, origin, destination, body, size, now, now),
+        )
+    return True
+
+
+def geometry_stats() -> dict[str, int]:
+    """容量体检：几条、多大、被复用过几次（= 省下的上游请求数）。"""
+    row = db.get_conn().execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b,"
+        " COALESCE(SUM(hits), 0) AS h FROM route_geometry"
+    ).fetchone()
+    return {"rows": int(row["n"]), "bytes": int(row["b"]), "hits": int(row["h"])}
 
 
 #: 「看过这张图」保留多久。超过就自然解封 —— 一周前看过的图不该永久封杀，

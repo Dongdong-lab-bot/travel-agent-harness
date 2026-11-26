@@ -182,6 +182,10 @@
   </div>
 
   <div class="scrim" id="scrim"></div>
+  <!-- 会话右键菜单：position:fixed，坐标由 JS 按鼠标位置算（app.js openConvMenu） -->
+  <div class="ctx-menu" id="conv-menu" role="menu"></div>
+  <!-- 确认框容器：内容每次由 confirmDialog 重建（要带上是哪个会话的名字） -->
+  <div class="modal" id="confirm"></div>
   <div class="toast" id="toast"></div>
 
   <script src="/md.js?v=__VER__"></script>

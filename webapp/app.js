@@ -287,6 +287,11 @@
       el.addEventListener("click", function () {
         if (el.dataset.id !== S.currentId) go("/c/" + el.dataset.id);
       });
+      // 右键 → 删除。**只在会话项上拦**，页面别处的右键（复制/检查）照常
+      el.addEventListener("contextmenu", function (e) {
+        e.preventDefault();
+        openConvMenu(el.dataset.id, el.querySelector(".t").textContent, e.clientX, e.clientY);
+      });
     });
   }
 
@@ -294,6 +299,118 @@
     $$(".conv-item").forEach(function (el) {
       el.classList.toggle("active", el.dataset.id === S.currentId);
     });
+  }
+
+  // ------------------------------------------------------ 会话右键菜单 / 删除
+
+  var menuConvId = "";
+
+  /** 在鼠标位置弹一个只有一个选项的菜单。
+   *
+   *  为什么不用浏览器自带菜单做删除：那是全站行为，右键正文也会出现，
+   *  而且没法把"删除"染成红色（危险动作必须一眼看出来）。 */
+  function openConvMenu(convId, title, x, y) {
+    var menu = $("#conv-menu");
+    if (!menu) return;
+    menuConvId = convId;
+    menu.dataset.title = title || "";
+    menu.innerHTML = '<button type="button" data-act="delete" class="danger">删除聊天</button>';
+    menu.classList.add("on");
+
+    // 先显示再量尺寸：display:none 时 offsetWidth 是 0，算出来永远贴左边
+    var w = menu.offsetWidth || 128;
+    var h = menu.offsetHeight || 40;
+    menu.style.left = Math.max(8, Math.min(x, window.innerWidth - w - 8)) + "px";
+    menu.style.top = Math.max(8, Math.min(y, window.innerHeight - h - 8)) + "px";
+
+    menu.querySelector("[data-act]").addEventListener("click", function () {
+      var id = menuConvId;
+      var t = menu.dataset.title;
+      closeConvMenu();
+      deleteConversation(id, t);
+    });
+  }
+
+  function closeConvMenu() {
+    var menu = $("#conv-menu");
+    if (menu) menu.classList.remove("on");
+  }
+
+  /** 通用确认框（返回 Promise<boolean>）。
+   *
+   *  **不用 `window.confirm`**：它挡不住误触（回车默认"确定"），而且删会话是
+   *  不可逆操作 —— 必须让用户看清"删的是哪个会话"再点。
+   */
+  function confirmDialog(opts) {
+    return new Promise(function (resolve) {
+      var box = $("#confirm");
+      if (!box) { resolve(false); return; }
+      box.innerHTML =
+        '<div class="modal-card" role="dialog" aria-modal="true">' +
+        '<h3>' + esc(opts.title || "确认操作？") + "</h3>" +
+        '<p>' + esc(opts.desc || "") + "</p>" +
+        '<div class="modal-actions">' +
+        '<button type="button" class="btn" data-act="cancel">' + esc(opts.cancel || "取消") + "</button>" +
+        '<button type="button" class="btn danger-solid" data-act="ok">' + esc(opts.ok || "确定") + "</button>" +
+        "</div></div>";
+      box.classList.add("on");
+
+      function done(v) {
+        box.classList.remove("on");
+        box.innerHTML = "";
+        box.removeEventListener("click", onClick);
+        document.removeEventListener("keydown", onKey);
+        resolve(v);
+      }
+      function onClick(e) {
+        var btn = e.target.closest ? e.target.closest("[data-act]") : null;
+        if (btn) { done(btn.dataset.act === "ok"); return; }
+        if (e.target === box) done(false);        // 点遮罩＝取消
+      }
+      function onKey(e) { if (e.key === "Escape") done(false); }
+
+      box.addEventListener("click", onClick);
+      document.addEventListener("keydown", onKey);
+    });
+  }
+
+  /** 彻底删除一个会话：库里的消息/产物/图片记录一起走，面板与地图立刻清空。
+   *
+   *  磁盘上的图片文件**不删** —— 那是按 `sha1(原图URL)` 命名、跨会话共享的
+   *  内容缓存，删了别的会话会裂图（后端的 `delete_conversation(hard=True)`
+   *  也只清记录）。
+   */
+  async function deleteConversation(convId, title) {
+    var ok = await confirmDialog({
+      title: "删除这个对话？",
+      desc: "「" + (title || "这个对话") + "」的聊天记录、行程、路线和配图记录都会永久删除，无法恢复。",
+      ok: "删除",
+    });
+    if (!ok) return;
+
+    try {
+      await api("/conversations/" + convId + "?hard=1", { method: "DELETE" });
+    } catch (e) {
+      toast(e.message || "删除失败");
+      return;
+    }
+
+    var wasCurrent = convId === S.currentId;
+    S.convs = S.convs.filter(function (c) { return c.id !== convId; });
+    renderConvList(S.convs);
+
+    if (wasCurrent) {
+      // 面板是"当前会话的投影"，会话没了就必须一起清，否则旧路线还挂在那儿
+      S.currentId = null;
+      S.messages = [];
+      S.artifacts = [];
+      if (window.Tabs) window.Tabs.reset(null);
+      if (window.RouteMap) window.RouteMap.clear();
+      go("/");
+    } else {
+      loadConvs();
+    }
+    toast("已删除");
   }
 
   function onSearchInput(e) {
@@ -615,6 +732,25 @@
     $("#scrim").classList.add("on");
   }
 
+  /** 把右侧面板"弄出来"（宽屏可能被折叠过，窄屏是抽屉）。
+   *
+   *  聊天里的「查看路线」按钮靠它把面板提到用户眼前。**调用顺序有讲究**：
+   *  先切 tab 再开面板的话，地图容器此刻还是 0 宽，`ensureMap()` 会返回 false、
+   *  把绘制挂起到 `st.pending`；反过来先开面板、再切 tab，容器已经有尺寸。
+   */
+  function openPanel() {
+    var app = $("#app");
+    if (narrow()) {
+      closeDrawers();
+      openDrawer($("#panel"));
+      return;
+    }
+    if (app.classList.contains("hide-right")) {
+      app.classList.remove("hide-right");
+      syncLayoutButtons();
+    }
+  }
+
   // ---------------------------------------------------------------- 输入框自适应
 
   /** 输入框长高：跟着内容走，但有两道闸 ——
@@ -813,6 +949,8 @@
 
     // 站内链接走前端路由，避免整页刷新（刷新会重连 SSE、丢掉正在跑的进度）
     document.addEventListener("click", function (e) {
+      // 点别处关掉右键菜单（菜单项自己的 click 先冒泡到 menu，再到这里）
+      if (!(e.target.closest && e.target.closest("#conv-menu"))) closeConvMenu();
       var a = e.target && e.target.closest ? e.target.closest("a[href^='/']") : null;
       if (!a) return;
       if (a.target === "_blank" || a.hasAttribute("download")) return;
@@ -842,6 +980,9 @@
     markActiveConv: markActiveConv,
     autoGrow: autoGrow,
     createAndSend: createAndSend,
+    openPanel: openPanel,
+    confirmDialog: confirmDialog,
+    deleteConversation: deleteConversation,
   };
 
   document.addEventListener("DOMContentLoaded", boot);

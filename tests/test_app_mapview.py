@@ -15,8 +15,13 @@ DEST = "30.642100,104.083100"
 
 @pytest.fixture(autouse=True)
 def _clean_cache():
+    # 持久层在这里**断开**：本文件只验内存缓存与上游取数，不建库。
+    # 不断开的话，别处 create_app 注入过的挂钩会真写库（而本文件多数用例
+    # 根本没初始化数据库），断言就变成"看测试执行顺序"的偶发红。
+    mapview.bind_geometry(None, None)
     mapview.reset_cache()
     yield
+    mapview.bind_geometry(None, None)
     mapview.reset_cache()
 
 
@@ -146,7 +151,7 @@ def test_failed_results_do_not_poison_stats(monkeypatch):
     monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
     monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (_payload(), None))
     mapview.route_path("driving", ORIGIN, DEST)
-    assert mapview.stats() == {"cached": 1, "ok": 1, "cities": 0}
+    assert mapview.stats() == {"cached": 1, "ok": 1, "cities": 0, "persisted": 0}
 
 
 # ----------------------------------------------------------------------
@@ -358,3 +363,59 @@ def test_leg_with_too_few_points_is_dropped(monkeypatch):
     out = mapview.transit_path(ORIGIN, DEST)
     assert len(out["legs"]) == 1
     assert out["legs"][0]["kind"] == "ride"
+
+
+# ----------------------------------------------------------------------
+# 持久层：库里有几何就别再打上游（2026-11-26 新增 route_geometry）
+# ----------------------------------------------------------------------
+
+def test_persisted_geometry_short_circuits_upstream(monkeypatch):
+    """库里命中就**一次上游都不打**，并且标明 ``persisted``。
+
+    这是"历史版本回看零请求"的核心保证：没有它，回看一版就要重取一次
+    （重启、换会话、切版本都会重取），既烧 ``direction`` 配额又慢。
+    """
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(a)
+        raise AssertionError("命中库之后不该再打上游")
+
+    load = lambda key: {"ok": True, "mode": "driving", "points": [
+        {"lat": 30.6598, "lng": 104.0633}, {"lat": 30.6421, "lng": 104.0831}]}
+    mapview.bind_geometry(load, lambda *a, **k: True)
+    monkeypatch.setattr(mapview, "_fetch", boom)
+
+    out = mapview.route_path("driving", ORIGIN, DEST)
+
+    assert out["ok"] is True
+    assert out.get("persisted") is True
+    assert calls == []
+
+
+def test_successful_fetch_is_written_back(monkeypatch):
+    """成功取到的几何要落库一次；失败的不许落（否则一次故障被永久钉死）。"""
+    saved = []
+    mapview.bind_geometry(lambda key: None, lambda *a, **k: saved.append(k) or True)
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (_payload(), None))
+
+    mapview.route_path("driving", ORIGIN, DEST)
+
+    assert len(saved) == 1
+    assert saved[0]["mode"] == "driving"
+    assert saved[0]["payload"]["ok"] is True
+    # 统计字段不能顺手写进库：下次读出来会永远显示"命中缓存"
+    assert "cached" not in saved[0]["payload"]
+
+
+def test_failed_fetch_is_not_persisted(monkeypatch):
+    saved = []
+    mapview.bind_geometry(lambda key: None, lambda *a, **k: saved.append(k) or True)
+    monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
+    monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (None, "boom"))
+
+    out = mapview.route_path("driving", ORIGIN, DEST)
+
+    assert out["ok"] is False
+    assert saved == []

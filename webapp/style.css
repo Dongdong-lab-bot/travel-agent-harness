@@ -872,3 +872,55 @@ body.lb-open { overflow: hidden; }
    grid-template-columns，这样宽/窄屏两套列定义都不用跟着改。 */
 #app.no-panel { --panel-w: 0px; --gut-r: 0px; }
 #app.no-panel #panel, #app.no-panel #gutter-right { display: none; }
+
+/* ------------------------------------------------------- 会话右键菜单
+   坐标由 JS 按鼠标位置写进内联 left/top（app.js 的 openConvMenu），这里只管长相。
+   z-index 必须高于 toast(60) 与抽屉(40)：菜单弹在会话列表上，可能压到抽屉边缘。
+   默认 display:none —— 否则空容器会先在左上角闪一下。 */
+.ctx-menu {
+  position: fixed; left: 0; top: 0; display: none;
+  min-width: 132px; padding: 6px;
+  background: #fff; border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(23, 32, 46, .18);
+  z-index: 2000;
+}
+.ctx-menu.on { display: block; }
+.ctx-menu button {
+  display: block; width: 100%; padding: 8px 12px; text-align: left;
+  border: 0; background: none; border-radius: 7px;
+  font-size: 14px; cursor: pointer;
+}
+.ctx-menu button:hover { background: var(--bg); }
+/* 删除是**不可逆**动作，红字是这个菜单唯一的语义色：不靠图标、不靠位置，
+   扫一眼就知道哪一项危险。 */
+.ctx-menu .danger { color: var(--danger); }
+.ctx-menu .danger:hover { background: #fdecec; }
+
+/* ------------------------------------------------------------ 确认框
+   不用 <dialog>：它自带焦点陷阱/backdrop，和窄屏抽屉的层级容易打架；
+   这里只要能盖住全屏、点遮罩取消、Esc 取消就够（逻辑在 app.js confirmDialog）。 */
+.modal {
+  position: fixed; inset: 0; display: none;
+  align-items: center; justify-content: center;
+  padding: 20px; background: rgba(16, 24, 36, .38);
+  z-index: 2100;
+}
+.modal.on { display: flex; }
+.modal-card {
+  width: min(380px, 100%);
+  padding: 20px 22px 16px;
+  background: #fff; border-radius: 16px;
+  box-shadow: 0 18px 48px rgba(23, 32, 46, .28);
+}
+.modal-card h3 { margin: 0 0 8px; font-size: 16px; }
+.modal-card p { margin: 0 0 18px; color: var(--ink-2); font-size: 13.5px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; }
+.modal-actions .btn {
+  padding: 8px 16px; border-radius: 9px;
+  border: 1px solid var(--line); background: #fff; cursor: pointer;
+}
+.modal-actions .btn:hover { background: var(--bg); }
+.modal-actions .danger-solid {
+  background: var(--danger); border-color: var(--danger); color: #fff;
+}
+.modal-actions .danger-solid:hover { background: #b91c1c; }

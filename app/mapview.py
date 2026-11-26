@@ -29,9 +29,11 @@ from agent_harness.tools import _geo, _tencent
 
 __all__ = [
     "MODES",
+    "bind_geometry",
     "browser_key",
     "city_point",
     "fmt",
+    "geometry_key",
     "parse_latlng",
     "route_path",
     "reset_cache",
@@ -60,6 +62,39 @@ LNG_MIN, LNG_MAX = 73.0, 136.0
 _lock = threading.Lock()
 _cache: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
 _city_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+#: 持久层挂钩（由 ``api.create_app`` 注入 ``store.geometry_get/put``）。
+#:
+#: **故意不做顶层 import**：``mapview`` 是纯展示层，单测里根本不建库。
+#: 挂钩为空时它就是"只有内存缓存"的老行为，测试不用改一行；注入失败也只是
+#: 退化成内存缓存，绝不能因为"存不了"而让地图画不出来。
+_geom_load: Any = None
+_geom_save: Any = None
+
+#: 落库次数上限：同一进程里反复取同一段路的成功几何，只在第一次写库。
+#: 内存缓存已经在前面挡掉了绝大多数重复，这里再挡一层，省掉每轮一次 UPDATE。
+_saved_keys: set[str] = set()
+
+
+def bind_geometry(load: Any, save: Any) -> None:
+    """把持久层接上（幂等）。传 ``None`` 就是断开。"""
+    global _geom_load, _geom_save
+    _geom_load, _geom_save = load, save
+    with _lock:
+        _saved_keys.clear()
+
+
+def geometry_key(kind: str, mode: str, origin: str, destination: str) -> str:
+    """几何的**全局唯一键**：``<kind>|<mode>|<from>|<to>``。
+
+    不含用户、不含会话、不含 artifact —— 几何是客观数据，一段路长什么样
+    与"谁问的、哪一版方案"无关。所以同一个起终点在十个会话里被问过，
+    库里也只有一行，回看任何历史版本都是零请求。
+
+    ``origin`` / ``destination`` 必须是 ``fmt()`` 归一过的坐标；不归一的话
+    ``30.659800000000004`` 与 ``30.6598`` 会算成两条路，同一段路反复烧配额。
+    """
+    return "|".join((str(kind), str(mode), str(origin), str(destination)))
 
 
 def browser_key() -> str:
@@ -126,16 +161,33 @@ def transit_path(origin: str, destination: str) -> dict[str, Any]:
 
 
 def _cached(key: tuple[str, ...], build: Any) -> dict[str, Any]:
-    """缓存口径：成功永久有效，失败只钉 ``FAIL_TTL`` 秒。
+    """三级取数：内存 → 库 → 上游。成功落库，失败只在内存里钉 ``FAIL_TTL`` 秒。
 
     折线与公交几何共用这一个入口 —— 两条通路如果各自抄一遍淘汰逻辑，
     "失败要不要过期"这种口径迟早会分叉。
+
+    **为什么库排在上游前面**：历史路线的回看不该再烧一次配额，也不该再等一秒。
+    2026-11-26 之前几何只活在进程内存里，服务一重启、或者换个会话看同一段路，
+    就得重新问腾讯 —— 用户说的"历史路线能不能存起来"就是这件事。
     """
     with _lock:
         hit = _cache.get(key)
     if hit is not None and not _expired(hit):
         result = dict(hit["result"])
         result["cached"] = True
+        return result
+
+    gkey = geometry_key(
+        "transit" if key[0] == "transit" else "path", key[0], key[1], key[2]
+    )
+    stored = _load_geometry(gkey)
+    if stored is not None:
+        with _lock:
+            _cache[key] = {"ts": time.time(), "result": stored}
+            _cache.move_to_end(key)
+        result = dict(stored)
+        result["cached"] = True
+        result["persisted"] = True
         return result
 
     result = build()
@@ -147,9 +199,49 @@ def _cached(key: tuple[str, ...], build: Any) -> dict[str, Any]:
             # 先进先出就够：这里不是热路径，没必要为它维护 LRU 计数器
             _cache.popitem(last=False)
 
+    if result.get("ok"):
+        _save_geometry(gkey, key, result)
+
     out = dict(result)
     out["cached"] = False
     return out
+
+
+def _load_geometry(gkey: str) -> dict[str, Any] | None:
+    """库里的几何。任何异常都当成"没有" —— 存不了/读不了绝不能挡住画图。"""
+    if _geom_load is None:
+        return None
+    try:
+        payload = _geom_load(gkey)
+    except Exception:  # noqa: BLE001 —— 见 docstring
+        return None
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return None
+    return payload
+
+
+def _save_geometry(gkey: str, key: tuple[str, ...], result: dict[str, Any]) -> None:
+    """把成功的几何写库（每进程每条只写一次，覆盖由 SQL 的 upsert 保证）。
+
+    注意 ``cached`` 这个字段是 ``_cached`` 自己加的，不能写进库 ——
+    否则下次读出来会永远显示"命中缓存"，虽然无害，但语义就脏了。
+    """
+    if _geom_save is None or gkey in _saved_keys:
+        return
+    body = {k: v for k, v in result.items() if k not in ("cached", "persisted")}
+    try:
+        _geom_save(
+            gkey,
+            kind="transit" if key[0] == "transit" else "path",
+            mode=key[0],
+            origin=key[1],
+            destination=key[2],
+            payload=body,
+        )
+    except Exception:  # noqa: BLE001
+        return
+    with _lock:
+        _saved_keys.add(gkey)
 
 
 def _fetch(mode: str, origin: str, destination: str) -> dict[str, Any]:
@@ -412,16 +504,18 @@ def _expired(entry: dict[str, Any]) -> bool:
 
 
 def reset_cache() -> None:
-    """清空缓存（测试与"换 Key 后重试"用）。"""
+    """清空缓存（测试与"换 Key 后重试"用）。**不动库** —— 库里的几何是资产。"""
     with _lock:
         _cache.clear()
         _city_cache.clear()
+        _saved_keys.clear()
 
 
 def stats() -> dict[str, int]:
-    """给调试面板/测试看：缓存了多少条，其中成功多少。"""
+    """给调试面板/测试看：缓存了多少条，其中成功多少，落库了多少条。"""
     with _lock:
         total = len(_cache)
         ok = sum(1 for item in _cache.values() if item["result"].get("ok"))
         cities = len(_city_cache)
-    return {"cached": total, "ok": ok, "cities": cities}
+        persisted = len(_saved_keys)
+    return {"cached": total, "ok": ok, "cities": cities, "persisted": persisted}
