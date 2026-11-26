@@ -47,6 +47,82 @@
     flight: "flight", plane: "flight", air: "flight", fly: "flight"
   };
 
+  /* 地图那边的调色板（route_map.js 定义、挂在 window 上共享一份）。**不在这里
+     另抄常量**：抄一份就会漂移，而漂移的后果正是"地图上橙绿相间、卡片上一片紫"。
+     route_map.js 在 index.html 里先于本文件加载，所以这里读到的一定是那一份。 */
+  function legPalette() {
+    var pal = window.TravelPalette;
+    return (pal && pal.LEG) || {};
+  }
+
+  /**
+   * 把 ``plan_route`` 的换乘链压成"色段"（相邻同色合并、带耗时）。
+   *
+   * 地图画公交是**按每一小段**上色的（步行绿 / 公交紫 / 地铁橙），所以卡片也
+   * 必须按同一条链子上色，否则同一条线在两处是两种颜色 —— 换腾讯之后公交有了
+   * 逐段几何，这个口径差才暴露出来（2026-11-26 用户反馈"颜色对不上"）。
+   *
+   * 返回 ``null`` 表示"没有换乘链"（老产物 / 接口只给到汇总）：此时卡片退回
+   * 单色徽章，与地图退回 ``MODE[transit]`` 那条兜底紫线**恰好是同一套口径**。
+   */
+  function legChain(raw) {
+    if (!Array.isArray(raw) || !raw.length) return null;
+    var out = [];
+    raw.forEach(function (x) {
+      if (!x) return;
+      var vehicle = String(x.vehicle || "").toUpperCase();
+      var kind = x.kind === "walk"
+        ? "walk"
+        : ((x.subway || vehicle === "SUBWAY") ? "subway"
+          : (vehicle === "RAIL" || vehicle === "TRAIN" ? "rail" : "bus"));
+      var mins = Number(x.duration_minutes);
+      if (!isFinite(mins) || mins < 0) mins = 0;
+      var last = out[out.length - 1];
+      if (last && last.kind === kind) { last.minutes += mins; return; }
+      out.push({ kind: kind, minutes: mins });
+    });
+    return out.length ? out : null;
+  }
+
+  /** 公交段的文字按链子说清：地铁就是地铁，不再一律写"公交"。 */
+  function legLabel(legs) {
+    if (!legs || !legs.length) return "";
+    var order = [];
+    legs.forEach(function (l) {
+      var cn = l.kind === "subway" ? "地铁" : (l.kind === "bus" ? "公交" : "");
+      if (cn && order.indexOf(cn) < 0) order.push(cn);
+    });
+    return order.length ? order.join("+") : "步行";
+  }
+
+  /** 卡片色条：段序与地图一致，宽度按耗时占比（没有耗时则均分）。 */
+  function legBar(legs) {
+    if (!legs || !legs.length) return "";
+    var pal = legPalette();
+    var total = 0;
+    var n = legs.length;
+    legs.forEach(function (l) { total += l.minutes || 0; });
+    var html = '<i class="seg-bar">';
+    legs.forEach(function (l) {
+      var color = (pal[l.kind] || {}).color || "currentColor";
+      var share = total > 0
+        ? Math.max(8, Math.round((l.minutes / total) * 100))
+        : Math.round(100 / n);
+      html += '<i style="flex:' + share + ';background:' + color + '"></i>';
+    });
+    return html + "</i>";
+  }
+
+  /** 这条线上"最占时间"的那一小段用什么颜色 —— 徽章文字跟着它上色。 */
+  function legTint(legs) {
+    var pal = legPalette();
+    var best = null;
+    (legs || []).forEach(function (l) {
+      if (!best || (l.minutes || 0) > (best.minutes || 0)) best = l;
+    });
+    return best ? ((pal[best.kind] || {}).color || "") : "";
+  }
+
   var SLOT_LABEL = { morning: "上午", afternoon: "下午", evening: "晚上" };
   var BUD_LABEL = {
     lodging: "住宿",
@@ -326,6 +402,8 @@
         key: key,
         artId: art.id,
         mode: mode,
+        // 公交段带上换乘链：卡片据此画出与地图逐段一致的色条（见 legChain 注释）
+        legs: mode === "transit" ? legChain(p.segments) : null,
         scope: isCross ? "cross" : "city",
         from: { name: p.from.name || "起点", lat: Number(f.lat), lng: Number(f.lng) },
         to: { name: p.to.name || "终点", lat: Number(t.lat), lng: Number(t.lng) },
@@ -546,9 +624,15 @@
       var mins = s.minutes != null
         ? " · " + (s.scope === "cross" ? "全程 " : "") + s.minutes + " 分钟"
         : "";
+      // 公交段：徽章文字按换乘链说（地铁/公交/地铁+公交），颜色取"最占时间那段的
+      // 颜色"，并在前面画一条与地图同色的色条 —— 卡片与线从此是同一套语言。
+      var legs = s.legs;
+      var label = (legs && legLabel(legs)) || MODE_CN[s.mode] || s.mode;
+      var tint = legs ? legTint(legs) : "";
       return '<button type="button" class="seg-card" data-seg="' + i + '">' +
-        '<span class="seg-mode ' + s.mode + '">' + esc(MODE_CN[s.mode] || s.mode) +
-        esc(mins) + "</span>" +
+        '<span class="seg-mode ' + s.mode + (legs ? " has-legs" : "") + '"' +
+        (tint ? ' style="color:' + tint + '"' : "") + ">" +
+        legBar(legs) + esc(label) + esc(mins) + "</span>" +
         '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
         '<div class="seg-meta">' + segMetaHtml(s, i) + "</div>" +
         "</button>";

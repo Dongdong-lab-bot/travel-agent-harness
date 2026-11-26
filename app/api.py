@@ -288,7 +288,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """一段路线的折线几何（地图画线用，**不进模型上下文**）。
 
         ``from`` / ``to`` 一律 **``纬度,经度``**，与 ``plan_route`` 的入参一致；
-        返回的 ``points`` 是 ``{"lat","lng"}`` 对象数组（GCJ-02），由前端转 BD-09 后上图。
+        返回的 ``points`` 是 ``{"lat","lng"}`` 对象数组（GCJ-02），前端**直接用**
+        上图 —— 2026-11-25 底图换成腾讯 GL 之后全链路都是 GCJ-02，
+        原先那句"转 BD-09 后上图"已经不成立。
 
         为什么不用 ``async def`` 直接调：``_geo.route_path`` 是同步 HTTP，
         放到事件循环里会卡住整站的 SSE。``to_thread`` 是最小改动。

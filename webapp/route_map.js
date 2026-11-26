@@ -73,6 +73,15 @@
     flight: { color: "#0891b2", weight: 5 }     // 航班
   };
 
+  /* 调色板**只能有一份**。卡片（tabs.js）要把同一套颜色用在分段色条上：
+     地图按 legs 逐段上色（步行绿 / 公交紫 / 地铁橙），卡片若各抄一份常量，
+     就会重演 2026-11-26 那个 bug —— 同一条线在地图上橙绿相间、在列表里却是
+     一片紫色「公交」，用户一眼看出"颜色对不上"。
+     两个文件都是零构建的 IIFE，所以用 window 挂一份共享引用，不引入构建。 */
+  if (typeof window !== "undefined") {
+    window.TravelPalette = { MODE: MODE, LEG: LEG };
+  }
+
   /* 跨城的方式：**中间那段只连直线**。
    *
    * 不是因为"取不到几何就凑合"，而是因为跨城铁路/航路本来就没有可靠数据源：
@@ -1493,6 +1502,29 @@
         center: { lat: c.lat, lng: c.lng },
         insetBottom: insetBottom,
         autoFit: autoFit
+      };
+    },
+    /** 供调试/用例看：**每段实际画出来的线**是什么颜色、几根、什么样式。
+     *
+     *  "颜色对不上"这类反馈光靠截图猜会绕很久：把「卡片想表达的颜色」和
+     *  「真正画到图上的颜色」两张表并排一放，是卡片错了还是线错了立刻分明。
+     *  公交一段会画多根（步行 / 公交 / 地铁各一根），所以返回的是二维数组。 */
+    lineInfo: function () {
+      return {
+        segments: (st.segs || []).length,
+        lines: (st.lines || []).map(function (ids) {
+          return (ids || []).map(function (id) {
+            var rec = lineRecById[id];
+            return rec
+              ? {
+                  color: rec.color,
+                  weight: rec.weight,
+                  opacity: rec.opacity,
+                  dashed: !!rec.dashed
+                }
+              : null;
+          }).filter(Boolean);
+        })
       };
     },
     wgs84ToGcj02: wgs84ToGcj02
