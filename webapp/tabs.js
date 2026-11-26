@@ -817,61 +817,101 @@
   }
 
   /**
-   * 底部抽屉的三档吸附。
+   * 底部抽屉：**拖到哪儿停哪儿**，靠近三档吸附点才自动归位。
    *
-   * 两个细节：
+   * 四个细节，都是实测踩出来的：
+   *
    * 1. `pointerdown` 必须 `stopPropagation` + `preventDefault`，否则会连着拖动
-   *    下面的地图（触摸端还会把页面一起滚）。
-   * 2. 吸附结束后只改"视野留白"（`setBottomInset`），不调 `map.resize()` ——
-   *    容器尺寸没变，resize 只会让底图抖一下。
+   *    下面的地图（触摸端还会把页面一起滚）；
+   * 2. 抓手不只是那根 4px 的小横条 —— 20px 的把手实测很难一次抓住，摘要那一行
+   *    也一起当拖拽区；
+   * 3. 松手后只改"视野留白"（`setBottomInset`），不调 `map.resize()` ——
+   *    容器尺寸没变，resize 只会让底图抖一下；
+   * 4. 滚轮必须**在这里吃掉**。底栏是地图上的一块浮层，滚轮一旦冒泡出去，
+   *    腾讯地图就把当成了"在地图上滚" → 一路放大地图（用户原话：
+   *    "鼠标放这个底栏上滚轮，地图在变大"）。`seg-list` 自己的滚动仍然照常，
+   *    因为那是这张浮层内部的滚动，不会冒到地图上。
    */
+  var SNAP_PEEK = 96;
+  var SNAP_MAGNET = 28;   // 离吸附点 28px 以内就归位，超出则保留用户拖的高度
+
+  function snapTargets(hostH) {
+    return {
+      peek: SNAP_PEEK,
+      half: Math.round(hostH * 0.44),
+      full: Math.round(hostH * 0.82)
+    };
+  }
+
   function bindSheetDrag() {
     var sheet = $("#route-sheet");
     if (!sheet || sheet._dragBound) return;
-    var grab = sheet.querySelector(".grab");
-    if (!grab) return;
     sheet._dragBound = true;
 
-    var startY = 0, startH = 0, hostH = 0;
+    // 滚轮隔离：不管指针在卡片上还是空白处，都不让事件跑到地图那一层。
+    // passive 让浏览器不因为"可能 preventDefault"而等主线程。
+    sheet.addEventListener("wheel", function (e) { e.stopPropagation(); }, { passive: true });
+
+    // 拖拽区：把手 + 摘要行（两处都试，哪个存在绑哪个）
+    var handles = [sheet.querySelector(".grab"), sheet.querySelector(".route-sum")]
+      .filter(Boolean);
+    if (!handles.length) return;
+
+    var startY = 0, startH = 0, hostH = 0, dragging = false;
 
     function onMove(e) {
-      if (!hostH) return;
+      if (!dragging || !hostH) return;
       var dy = startY - e.clientY;              // 往上拖 = 变高
-      var next = Math.min(Math.max(startH + dy, 96), Math.round(hostH * 0.82));
+      var next = Math.min(Math.max(startH + dy, SNAP_PEEK), Math.round(hostH * 0.92));
       sheet.style.height = next + "px";
     }
 
     function onUp() {
-      grab.removeEventListener("pointermove", onMove);
-      grab.removeEventListener("pointerup", onUp);
-      grab.removeEventListener("pointercancel", onUp);
+      if (!dragging) return;
+      dragging = false;
+      document.removeEventListener("pointermove", onMove, true);
+      document.removeEventListener("pointerup", onUp, true);
+      document.removeEventListener("pointercancel", onUp, true);
       sheet.classList.remove("dragging");
 
       var h = sheet.getBoundingClientRect().height;
-      var peek = 96;
-      var half = Math.round(hostH * 0.44);
-      var full = Math.round(hostH * 0.82);
-      var snap = h < (peek + half) / 2 ? "peek" : h < (half + full) / 2 ? "half" : "full";
+      var t = snapTargets(hostH);
+      var snap = "free";
+      var best = SNAP_MAGNET;
+      Object.keys(t).forEach(function (name) {
+        var d = Math.abs(h - t[name]);
+        if (d <= best) { best = d; snap = name; }
+      });
 
-      sheet.style.height = "";
-      sheet.dataset.snap = snap;
+      if (snap === "free") {
+        // 保住用户拖出来的高度：内联 height 留着，data-snap 只用于"peek 时要藏列表"
+        sheet.dataset.snap = h <= SNAP_PEEK + 4 ? "peek" : "free";
+      } else {
+        sheet.style.height = "";
+        sheet.dataset.snap = snap;
+      }
 
       requestAnimationFrame(function () {
         if (window.RouteMap) window.RouteMap.setBottomInset(sheet.offsetHeight);
       });
     }
 
-    grab.addEventListener("pointerdown", function (e) {
-      e.preventDefault();
-      e.stopPropagation();
-      startY = e.clientY;
-      startH = sheet.getBoundingClientRect().height;
-      hostH = (sheet.parentNode && sheet.parentNode.clientHeight) || 0;
-      sheet.classList.add("dragging");
-      try { grab.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
-      grab.addEventListener("pointermove", onMove);
-      grab.addEventListener("pointerup", onUp);
-      grab.addEventListener("pointercancel", onUp);
+    handles.forEach(function (handle) {
+      handle.addEventListener("pointerdown", function (e) {
+        if (e.button != null && e.button !== 0) return;   // 只认左键，右键菜单不拖
+        e.preventDefault();
+        e.stopPropagation();
+        dragging = true;
+        startY = e.clientY;
+        startH = sheet.getBoundingClientRect().height;
+        hostH = (sheet.parentNode && sheet.parentNode.clientHeight) || 0;
+        sheet.classList.add("dragging");
+        // 指针捕获挂在 sheet 上：从把手拖到地图区域也不会被地图抢走事件
+        try { sheet.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+        document.addEventListener("pointermove", onMove, true);
+        document.addEventListener("pointerup", onUp, true);
+        document.addEventListener("pointercancel", onUp, true);
+      });
     });
   }
 

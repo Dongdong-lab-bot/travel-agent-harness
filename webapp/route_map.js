@@ -317,6 +317,48 @@
      路线仍是视野里最跳的那一层。要恢复低饱和底图：控制台建样式 -> 把 ID 传给
      ``setMapStyleId``，别在这里再拼 JSON。 */
 
+  /**
+   * 拖拽"粘住"的兜底。
+   *
+   * 真机上出现过"我没按左键，地图却跟着鼠标动"。成因是地图内部的拖拽状态没被
+   * 收回：松手那一刻如果落在拖拽容器之外（底栏那层浮层、浏览器窗口外、切换了
+   * 应用），地图收不到 `mouseup`，就仍然认为手指按着，之后每一次 mousemove
+   * 都在平移地图。
+   *
+   * 做法：**只在"地图自己报了 dragstart、却没报 dragend"时才动手** ——
+   * `pointerup` 之后用一个 setTimeout 让地图自己的 handler 先跑完（所以正常
+   * 拖拽的惯性滑动不会被误杀），再看状态；仍是拖拽中，就 `stopMoving()`
+   * 强行收手。`blur` / 切标签页 也走同一条路 —— 那两个场景同样收不到 mouseup。
+   */
+  function bindUnstick() {
+    var dragging = false;
+    try {
+      map.on("dragstart", function () { dragging = true; autoFit = false; });
+    } catch (e) { /* ignore */ }
+    try {
+      map.on("dragend", function () { dragging = false; });
+    } catch (e) { /* 个别版本没有 dragend：退化成"松手即停"，反而更符合直觉 */ }
+
+    function unstick() {
+      if (!dragging) return;
+      dragging = false;
+      // 两个都试：stopMoving 收手势，stopEase 收惯性动画；哪个不存在就跳过
+      try { map.stopMoving(); } catch (e) { /* ignore */ }
+      try { map.stopEase(); } catch (e) { /* ignore */ }
+    }
+
+    // 捕获阶段先挂、但延后执行 —— 顺序不能反，否则会在 map 自己的 handle 之前
+    // 把状态清掉，等于每次拖完都"死停"，惯性没了。
+    function later() { setTimeout(unstick, 0); }
+    ["pointerup", "pointercancel", "mouseup", "touchend"].forEach(function (name) {
+      document.addEventListener(name, later, true);
+    });
+    window.addEventListener("blur", later);
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) later();
+    });
+  }
+
   function ensureMap() {
     var el = container();
     // 容器在 display:none / 未布局时宽度是 0，此时初始化会得到一张永远空白的画布
@@ -340,9 +382,7 @@
     try { map.setDraggable(true); } catch (e) { /* ignore */ }
     try { map.setScrollable(true); } catch (e) { /* 老版本只在构造参数里认 */ }
 
-    try {
-      map.on("dragstart", function () { autoFit = false; });
-    } catch (e) { /* ignore */ }
+    bindUnstick();
 
     // 蓝点和所有站点标签都是 DOM 层，地图一动就要重新钉位置。
     // ``pan`` / ``zoom`` 在交互过程中持续触发（不是结束才触发），手指拖的时候

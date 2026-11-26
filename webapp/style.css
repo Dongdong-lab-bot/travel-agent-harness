@@ -455,7 +455,21 @@ body.lb-open { overflow: hidden; }
 /* 输入区 */
 #composer {
   border-top: 1px solid var(--line); padding: 12px 18px 16px;
-  background: var(--panel);
+  background: var(--panel); position: relative;
+}
+/* 输入框上沿的拖拽把手：往上拖 = 输入框变高（双击回到自动高度）。
+   有了它，写"从 X 到 Y 怎么走、要能画线"这种长要求不用在三行里打滚。 */
+.composer-grab {
+  position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: 96px; height: 12px; display: grid; place-items: center;
+  cursor: ns-resize; touch-action: none;
+}
+.composer-grab::before {
+  content: ""; width: 34px; height: 4px; border-radius: 2px;
+  background: #d5dbe4; transition: background .15s, width .15s;
+}
+.composer-grab:hover::before, #composer.resizing .composer-grab::before {
+  background: var(--brand); width: 52px;
 }
 .composer-inner {
   max-width: 760px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end;
@@ -465,7 +479,8 @@ body.lb-open { overflow: hidden; }
 .composer-inner:focus-within { border-color: var(--brand); background: #fff; }
 .composer-inner textarea {
   flex: 1; border: 0; outline: none; background: transparent; resize: none;
-  max-height: 160px; padding: 6px 0; line-height: 1.6;
+  /* 上限交给 autoGrow 按视口算（45vh / 420px），这里只兜住极端情况 */
+  max-height: 45vh; padding: 6px 0; line-height: 1.6;
 }
 .btn-stop {
   border: 1px solid var(--line); background: #fff; border-radius: 10px;
@@ -545,7 +560,12 @@ body.lb-open { overflow: hidden; }
 #panel-body.map-mode #route-map { visibility: visible; opacity: 1; pointer-events: auto; }
 #route-canvas { position: absolute; inset: 0; }
 
-#route-overlay { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+/* z-index 必须压过**腾讯地图自己建的图层**。
+   腾讯 GL 在 #route-canvas 里塞了一个 `z-index: 1000` 的容器放瓦片/POI/控件，
+   而这块覆盖层原来只有 5 —— 于是底栏、全览/定位按钮全被压在下面：
+   浏览器实测 `elementFromPoint` 命中地图的 DIV，表现就是"底栏像不存在、
+   点不动、滚轮缩放的是地图、地图文字透在卡片上"。1200 是量出来的值。 */
+#route-overlay { position: absolute; inset: 0; z-index: 1200; pointer-events: none; }
 #route-overlay .route-bar {
   position: absolute; top: 10px; left: 10px;
   display: flex; gap: 8px; pointer-events: auto;
@@ -559,33 +579,48 @@ body.lb-open { overflow: hidden; }
 #route-overlay .route-bar button:hover { color: var(--brand); }
 #route-overlay .route-bar button:active { transform: scale(.96); }
 
-/* 底部抽屉：三档高度。底部固定留 28px —— 百度 logo 与版权必须一直看得见。 */
+/* 底部抽屉：可拖高度。底部固定留 28px —— 腾讯 logo 与审图号必须一直看得见。
+   **背景必须是不透明白**：这块原来是 rgba(...,.96)，配上被地图压住的层级问题，
+   看上去就是"地图文字透在卡片上"。实心之后地图再花也不会脏到字。 */
 #route-sheet {
   position: absolute; left: 8px; right: 8px; bottom: 28px; height: 44%;
   display: flex; flex-direction: column; overflow: hidden;
-  pointer-events: auto; background: rgba(255, 255, 255, .96);
-  border-radius: 16px; box-shadow: 0 6px 24px rgba(23, 32, 46, .18);
+  pointer-events: auto; background: #fff;
+  border-radius: 16px; box-shadow: 0 6px 24px rgba(23, 32, 46, .22);
   transition: height .18s ease;
+  /* 滚到底/顶时不要把滚动链丢给后面的地图（否则又变成"滚轮缩放地图"） */
+  overscroll-behavior: contain;
 }
 #route-sheet[data-snap="peek"] { height: 96px; }
 #route-sheet[data-snap="half"] { height: 44%; }
 #route-sheet[data-snap="full"] { height: 82%; }
+/* free = 用户拖到哪儿就停在哪儿（内联 height 生效，上面三条不参与）。
+   靠近某个吸附点时才会自动归位，见 tabs.js 的 bindSheetDrag。 */
 #route-sheet.dragging { transition: none; }
 #route-sheet .grab {
-  flex: 0 0 20px; display: flex; align-items: center; justify-content: center;
+  flex: 0 0 22px; display: flex; align-items: center; justify-content: center;
   cursor: grab; touch-action: none;
 }
 #route-sheet .grab::before {
-  content: ""; width: 36px; height: 4px; border-radius: 2px; background: #d5dbe4;
+  content: ""; width: 42px; height: 4px; border-radius: 2px;
+  background: #c9d1dc; transition: background .15s, width .15s;
 }
+#route-sheet .grab:hover::before { background: var(--brand); width: 56px; }
 #route-sheet.dragging .grab { cursor: grabbing; }
+#route-sheet.dragging .grab::before { background: var(--brand); width: 56px; }
+/* 摘要那一行也能拖 —— 20px 的把手太窄，实测很难一次抓住 */
 #route-sheet .route-sum {
   flex: 0 0 auto; padding: 0 14px 8px;
   display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  cursor: grab; touch-action: none; user-select: none;
 }
+#route-sheet.dragging .route-sum { cursor: grabbing; }
 #route-sheet .route-sum b { font-size: 14px; }
 #route-sheet .route-sum span { font-size: 11.5px; color: var(--muted); }
-#route-sheet .seg-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 10px; }
+#route-sheet .seg-list {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 10px;
+  overscroll-behavior: contain;
+}
 #route-sheet[data-snap="peek"] .seg-list { display: none; }
 #route-sheet .route-empty { padding: 2px 14px 16px; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
 

@@ -18,6 +18,8 @@
     running: false,
     tab: "itinerary",
     searchTimer: 0,
+    // 用户拖出来的输入框高度（px）。0 = 没拖过，跟着内容长。
+    inputMin: 0,
   };
 
   // ---------------------------------------------------------------- API
@@ -615,9 +617,82 @@
 
   // ---------------------------------------------------------------- 输入框自适应
 
+  /** 输入框长高：跟着内容走，但有两道闸 ——
+   *
+   * 1. **上限**：`max-height: 160px` 写死在 CSS 里时，一段行程要求写到六七行就
+   *    开始内部滚动，看着自己的字往上跑。改成按视口给（45vh 且不超过 420px）；
+   * 2. **下限**：用户用把手拖出来的高度（`S.inputMin`）。没有这条，拖高之后
+   *    打一个字就被 `autoGrow` 缩回去，等于白拖。
+   */
   function autoGrow(ta) {
     ta.style.height = "auto";
-    ta.style.height = Math.min(ta.scrollHeight, 160) + "px";
+    var cap = Math.min(Math.max(window.innerHeight * 0.45, 160), 420);
+    var h = Math.min(ta.scrollHeight, cap);
+    ta.style.height = Math.max(h, S.inputMin || 0) + "px";
+  }
+
+  /** 输入框拖高。把手在输入框上沿的中间，高度记在 localStorage。
+   *
+   *  只在对话页生效（首页那个 hero 输入框是另一套，不需要拖）。
+   *  细节：监听挂在 document 的捕获阶段 + 指针捕获 —— 否则把指针拖出把手
+   *  十几像素就断，手感很差。
+   */
+  function bindComposerResize() {
+    var composer = $("#composer");
+    var grab = $("#composer-grab");
+    var ta = $("#chat-input");
+    if (!composer || !grab || !ta) return;
+
+    var KEY = "travel.composerH";
+
+    function clamp(h) {
+      return Math.max(38, Math.min(Math.round(h), Math.round(window.innerHeight * 0.5)));
+    }
+    function apply(h) {
+      S.inputMin = clamp(h);
+      ta.style.height = S.inputMin + "px";
+    }
+
+    var saved = Number(localStorage.getItem(KEY) || 0);
+    if (saved > 0) apply(saved);
+
+    var startY = 0, startH = 0, dragging = false;
+
+    function onMove(e) {
+      if (!dragging) return;
+      apply(startH + (startY - e.clientY));   // 往上拖 = 变高
+    }
+    function onUp() {
+      if (!dragging) return;
+      dragging = false;
+      composer.classList.remove("resizing");
+      document.removeEventListener("pointermove", onMove, true);
+      document.removeEventListener("pointerup", onUp, true);
+      document.removeEventListener("pointercancel", onUp, true);
+      try { localStorage.setItem(KEY, String(S.inputMin || 0)); } catch (e) { /* 隐身模式 */ }
+      ta.focus();
+    }
+
+    grab.addEventListener("pointerdown", function (e) {
+      if (e.button != null && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragging = true;
+      startY = e.clientY;
+      startH = ta.getBoundingClientRect().height;
+      composer.classList.add("resizing");
+      try { grab.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      document.addEventListener("pointermove", onMove, true);
+      document.addEventListener("pointerup", onUp, true);
+      document.addEventListener("pointercancel", onUp, true);
+    });
+
+    // 双击把手 = 回到"跟着内容长"
+    grab.addEventListener("dblclick", function () {
+      S.inputMin = 0;
+      try { localStorage.removeItem(KEY); } catch (e) { /* ignore */ }
+      autoGrow(ta);
+    });
   }
 
   // ---------------------------------------------------------------- 品牌
@@ -712,6 +787,7 @@
 
     // 三栏：两条分隔条可拖拽，左右两侧各有一个收起/展开按钮
     initGutters();
+    bindComposerResize();
     $("#toggle-sidebar").addEventListener("click", function () { toggleSide("left"); });
     $("#toggle-panel").addEventListener("click", function () { toggleSide("right"); });
     var collapse = $("#collapse-sidebar");
