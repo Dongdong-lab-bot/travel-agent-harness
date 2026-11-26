@@ -94,6 +94,14 @@ class PlanBody(BaseModel):
 
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or AppConfig.from_env(ROOT / ".env")
+
+    # ``--reload`` 的 factory 模式跑在**子进程**里，那里没人调过 ``init_db``，
+    # 不在这里兜住的话所有 ``/api/*`` 都会 500（而首页还是 200，很容易误判成
+    # "只是后端某处写坏了"）。已初始化过时它就是一次无副作用的 no-op。
+    from app import db as _db
+
+    _db.ensure_init(cfg)
+
     manager.configure(cfg)
 
     @asynccontextmanager
@@ -624,16 +632,28 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @app.get("/{full_path:path}")
     async def spa(full_path: str) -> FileResponse:
-        """History API 单页：能命中静态文件就发文件，否则发 shell。"""
+        """History API 单页：能命中静态文件就发文件，否则发 shell。
+
+        **一律 ``Cache-Control: no-cache``**。``no-cache`` 不是"不缓存"，而是
+        "用之前回来验一次" —— 命中就回 304，几十字节，代价可以忽略。
+
+        前端没有构建步骤、文件名也不带内容哈希（``tabs.js`` 永远叫
+        ``tabs.js``）。这种情况下浏览器会按启发式规则直接复用旧文件，
+        **改完代码却看不到效果**：2026-11-26 用户就因为缓存里的旧
+        ``tabs.js``，把已经修好的"地铁 + 五段色条"看成了"公交 + 紫线"，
+        白排查了一轮。no-cache 让每次改动在刷新后立刻生效。
+        """
         webapp = cfg.webapp_dir.resolve()
         if full_path:
             target = (webapp / full_path).resolve()
             if target.is_file() and str(target).startswith(str(webapp)):
-                return FileResponse(target, media_type=_media_type(target))
+                return FileResponse(
+                    target, media_type=_media_type(target), headers=_NO_CACHE
+                )
         index = webapp / "index.html"
         if not index.exists():
             raise HTTPException(status_code=503, detail="webapp_not_built")
-        return FileResponse(index, media_type="text/html")
+        return FileResponse(index, media_type="text/html", headers=_NO_CACHE)
 
     return app
 
@@ -680,6 +700,12 @@ _ASSET_TYPES: dict[str, str] = {
     ".gif": "image/gif",
     ".ico": "image/x-icon",
 }
+
+
+#: 前端静态文件的缓存策略。``no-cache`` = "用之前回来验一次"（304 很便宜），
+#: 而不是"不缓存"。前端没有构建步骤、文件名不带内容哈希，一旦允许浏览器
+#: 启发式复用，改完代码刷新看不到效果 —— 见 ``spa`` 的 docstring。
+_NO_CACHE = {"Cache-Control": "no-cache"}
 
 
 def _media_type(path: Path) -> str:

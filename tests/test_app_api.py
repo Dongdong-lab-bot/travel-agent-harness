@@ -245,6 +245,22 @@ def test_static_assets_are_served(client):
     assert js.headers["content-type"].split(";")[0] == "application/javascript"
 
 
+def test_frontend_files_must_be_revalidated(client):
+    """前端静态文件必须带 ``Cache-Control: no-cache``。
+
+    ``no-cache`` ≠ 不缓存，而是"用之前回来验一次"：命中也只回 304，几十字节。
+    为什么非要它：前端没有构建步骤、文件名也不带内容哈希（``tabs.js`` 永远叫
+    ``tabs.js``），浏览器会按启发式规则直接复用旧文件 —— 2026-11-26 就因此
+    白排查了一轮：代码已经改好（卡片显示"地铁 + 五段色条"），用户刷新看到的
+    还是缓存里的旧 ``tabs.js``（"公交 + 紫线"），被当成没修。
+
+    index.html 也要带：它是唯一引用那些脚本的地方，它不刷新，脚本改了也没用。
+    """
+    for path in ("/app.js", "/tabs.js", "/route_map.js", "/style.css", "/"):
+        resp = client.get(path)
+        assert resp.headers.get("cache-control") == "no-cache", path
+
+
 def test_static_path_traversal_falls_back_to_shell(client):
     """``webapp/`` 外面的文件一发都不能出去。
 

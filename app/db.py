@@ -19,7 +19,14 @@ from typing import Iterator
 
 from app.config import AppConfig
 
-__all__ = ["init_db", "get_conn", "tx", "reset_connections", "SCHEMA_PATH"]
+__all__ = [
+    "init_db",
+    "ensure_init",
+    "get_conn",
+    "tx",
+    "reset_connections",
+    "SCHEMA_PATH",
+]
 
 SCHEMA_PATH = Path(__file__).resolve().parent / "schema.sql"
 
@@ -58,6 +65,23 @@ def init_db(config: AppConfig) -> Path:
         # 已存在的线程连接指向旧库时要丢掉，否则测试里换库不生效
         reset_connections()
     return path
+
+
+def ensure_init(config: AppConfig) -> Path:
+    """惰性建库：只在"还没指向任何库"时做一次。
+
+    **为什么需要它**：``uvicorn --reload`` 不是原地重载，而是**另起一个子进程**
+    去 import ``app.api:create_app``。那是全新的解释器，模块级的 ``_db_path``
+    还是 ``None`` —— 主进程里 ``main()`` 调过 ``init_db`` 一点用都没有，子进程
+    里每个请求都抛「数据库尚未初始化」。（2026-11-26 实测：``--reload`` 下所有
+    ``/api/*`` 全 500，页面能开但一条会话也建不出来。）
+
+    已经初始化过就**什么都不做**：测试常常先 ``init_db(临时库)`` 再
+    ``create_app()``，这里要是无条件重建，会把测试用的库顶掉。
+    """
+    if _db_path is not None:
+        return _db_path
+    return init_db(config)
 
 
 def _seed_demo(conn: sqlite3.Connection, config: AppConfig) -> None:

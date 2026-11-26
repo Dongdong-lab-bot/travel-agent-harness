@@ -493,3 +493,49 @@ def test_remember_shown_photos_only_counts_what_the_answer_shows(appdb, monkeypa
     assert [row["file"] for row in got] == ["a.jpg"]
     assert got[0]["origin"] == "https://img/a.jpg"
     assert got[0]["page_title"] == "第一篇"
+
+
+def test_ensure_init_is_a_noop_once_initialised(tmp_path):
+    """``ensure_init`` 只能"补建"，不能"顶掉"已有的库。
+
+    它存在的理由：``uvicorn --reload`` 是**另起子进程**，那里没人调过
+    ``init_db``，模块级 ``_db_path`` 还是 ``None`` → 所有 ``/api/*`` 全 500
+    而首页仍 200（很容易误判成"后端某处写坏了"）。
+
+    但它必须幂等：测试与嵌入式启动常常先 ``init_db(临时库)`` 再
+    ``create_app()``，这时要是无条件重建，临时库就被真实库顶掉了 ——
+    用例会莫名其妙地读写到 ``data/app.db``。
+    """
+    first = replace(AppConfig(), db_path=tmp_path / "a.db")
+    db.init_db(first)
+
+    second = replace(AppConfig(), db_path=tmp_path / "b.db")
+    got = db.ensure_init(second)
+
+    assert got == tmp_path / "a.db"
+    assert not (tmp_path / "b.db").exists()
+
+    db.reset_connections()
+
+
+def test_ensure_init_is_a_noop_once_initialised(tmp_path):
+    """``ensure_init`` 只能"补建"，不能"顶掉"已有的库。
+
+    它存在的理由：``uvicorn --reload`` 是**另起子进程**，那里没人调过
+    ``init_db``，模块级 ``_db_path`` 还是 ``None`` → 所有 ``/api/*`` 全 500
+    而首页仍 200（很容易误判成"后端某处写坏了"）。
+
+    但它必须幂等：测试与嵌入式启动常常先 ``init_db(临时库)`` 再
+    ``create_app()``，这时要是无条件重建，临时库就被真实库顶掉了 ——
+    用例会莫名其妙地读写到 ``data/app.db``。
+    """
+    first = replace(AppConfig(), db_path=tmp_path / "a.db")
+    db.init_db(first)
+
+    second = replace(AppConfig(), db_path=tmp_path / "b.db")
+    got = db.ensure_init(second)
+
+    assert got == tmp_path / "a.db"
+    assert not (tmp_path / "b.db").exists()
+
+    db.reset_connections()
