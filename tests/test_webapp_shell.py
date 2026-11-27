@@ -18,6 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 APP = (ROOT / "webapp" / "app.js").read_text(encoding="utf-8")
+TABS = (ROOT / "webapp" / "tabs.js").read_text(encoding="utf-8")
 HTML = (ROOT / "webapp" / "index.html").read_text(encoding="utf-8")
 CSS = (ROOT / "webapp" / "style.css").read_text(encoding="utf-8")
 
@@ -103,3 +104,49 @@ def test_confirm_is_not_the_browser_native_dialog():
     """不用 ``window.confirm``：它挡不住误触（回车默认确定），也不能带会话名。"""
     assert "window.confirm(" not in APP
     assert "confirmDialog" in APP
+
+
+# ----------------------------------------------------------------------
+# 空态：六个 tab 说同一句话
+# ----------------------------------------------------------------------
+
+#: 空态的固定开头。**不是"还没有"**：用户要能一眼分清"这一条对话还没有"
+#: 和"这条消息没有引用网页"—— 后者不是空会话，文案不能跟着统一。
+EMPTY_PREFIX = "这一段对话还没有"
+
+#: 允许不遵循统一句式的两条：它们是**数据边界**，不是空会话。
+#: - 预算产物存在但分项为空（模型给了个空结构）
+#: - 某条回答没有引用外部网页（会话里明明有别的来源）
+NOT_CONVERSATION_EMPTY = {
+    "预算结果里没有分项。",
+    "这一条没有引用外部网页（可能是纯行程计算或本地估算）。",
+}
+
+
+def test_every_empty_tab_speaks_with_one_voice():
+    """所有 ``empty(...)`` 都用「这一段对话还没有…」开头。
+
+    以前是「还没有行程」「这次对话还没有配图」「还没有预算」各说各的 ——
+    同一个空白状态三种人称，用户会以为是不同的东西。
+    """
+    msgs = re.findall(r'empty\("([^"]+)"', TABS)
+    assert len(msgs) >= 5, "空态数量不对，检查是不是有 tab 忘了占位"
+    for m in msgs:
+        assert m.startswith(EMPTY_PREFIX) or m in NOT_CONVERSATION_EMPTY, m
+
+
+def test_route_sheet_placeholder_matches_the_rest():
+    """路线页的占位在抽屉里（不走 ``empty()``），但话必须一样。"""
+    assert "这一段对话还没有路线" in TABS
+
+
+def test_route_sheet_placeholder_is_gray_too():
+    """抽屉里的占位也得是灰的。
+
+    有条目时那个 ``<b>`` 是加粗摘要，没有条目时它只是占位 —— 不染灰的话，
+    同一个"什么都没有"在抽屉里像标题、在面板里像提示，看着像两种状态。
+    """
+    assert 'class="is-empty"' in TABS
+    block = _rule("#route-sheet.is-empty .route-sum b")
+    assert "var(--muted)" in block
+

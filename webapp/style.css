@@ -628,6 +628,11 @@ body.lb-open { overflow: hidden; }
 #route-sheet.dragging .route-sum { cursor: grabbing; }
 #route-sheet .route-sum b { font-size: 14px; }
 #route-sheet .route-sum span { font-size: 11.5px; color: var(--muted); }
+/* 空态：抽屉里的占位也必须是灰的。
+   标题在有条目时是加粗的"路线摘要"，没有条目时它只是占位 —— 跟六个 tab 的
+   `.empty-tab` 一样用 --muted，否则同一个"什么都没有"在抽屉里像个标题、
+   在面板里像个提示，用户会以为是两种状态。 */
+#route-sheet.is-empty .route-sum b { color: var(--muted); font-weight: 600; }
 #route-sheet .seg-list {
   flex: 1; min-height: 0; overflow-y: auto; padding: 0 10px 10px;
   overscroll-behavior: contain;

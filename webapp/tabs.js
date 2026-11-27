@@ -331,7 +331,7 @@
   function renderItinerary() {
     var p = itineraryData();
     if (!p) {
-      return empty("还没有行程。在对话里说一句「深圳三天怎么玩」，我就把日程排到这里。");
+      return empty("这一段对话还没有行程。说一句「深圳三天怎么玩」，日程就会排到这里。");
     }
     var html = [];
     p.itinerary.forEach(function (day) {
@@ -594,8 +594,8 @@
 
     if (!segs.length) {
       return bar +
-        '<div id="route-sheet" data-snap="peek"><div class="grab"></div>' +
-        '<div class="route-sum"><b>还没有路线</b>' +
+        '<div id="route-sheet" data-snap="peek" class="is-empty"><div class="grab"></div>' +
+        '<div class="route-sum"><b>这一段对话还没有路线</b>' +
         '<span>说一句「从酒店到机场怎么走」</span></div></div>' +
         status;
     }
@@ -937,7 +937,7 @@
   function renderPhotos() {
     var items = photoItems();
     if (!items.length) {
-      return empty("这次对话还没有配图。问一句「深圳湾公园图片」试试。");
+      return empty("这一段对话还没有配图。问一句「深圳湾公园图片」试试。");
     }
     var cards = items
       .map(function (p) {
@@ -958,7 +958,7 @@
   function renderBudget() {
     var art = loaded.budget;
     if (!art || !art.payload) {
-      return empty("还没有预算。问一句「两个人三天大概花多少」，这里会给出分项。");
+      return empty("这一段对话还没有预算。问一句「两个人三天大概花多少」，这里会给出分项。");
     }
     var p = art.payload;
     var bd = p.breakdown || {};
@@ -1007,7 +1007,7 @@
 
   function renderFlow() {
     var days = flowModel();
-    if (!days) return empty("排好行程后，这里会画出每天的参观顺序。");
+    if (!days) return empty("这一段对话还没有行程。排好后这里会画出每天的参观顺序。");
 
     var NODE_W = 132, NODE_H = 34, GAP_X = 34, GAP_Y = 26, LEFT = 54, TOP = 16;
     var maxCols = 1;
@@ -1089,7 +1089,7 @@
     setTab("sources");
     var mid = messageId || (latestAssistantMessage() || {}).id;
     if (!mid) {
-      $("#tab-body").innerHTML = empty("还没有可查的来源。");
+      $("#tab-body").innerHTML = empty("这一段对话还没有可查的来源。");
       return;
     }
     if (currentSources && currentSources.message_id === mid) {
@@ -1111,7 +1111,7 @@
     if (!currentSources) {
       var m = latestAssistantMessage();
       if (m) { showSources(m.id); return; }
-      body.innerHTML = empty("还没有来源。回答里用到的网页会出现在这里。");
+      body.innerHTML = empty("这一段对话还没有来源。回答里用到的网页会出现在这里。");
       return;
     }
     var items = currentSources.items;
