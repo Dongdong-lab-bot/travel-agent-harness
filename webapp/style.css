@@ -599,10 +599,10 @@ body.lb-open { overflow: hidden; }
 /* 水滴：左下角留直角，逆时针 45° 转过来正好朝下。bottom 的 6px 是旋转后
    尖端的补偿量 —— 不补的话针尖会落在中心点下方约 6px，选哪都差一截。 */
 #route-overlay .pick-pin::before {
-  content: ""; position: absolute; left: -14px; bottom: 6px;
-  width: 28px; height: 28px; background: var(--brand);
-  border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
-  box-shadow: 0 3px 10px rgba(15, 22, 33, .35);
+  content: ""; position: absolute; left: -16px; bottom: 7px;
+  box-sizing: border-box; width: 32px; height: 32px; background: var(--brand);
+  border: 2px solid #fff; border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
+  box-shadow: 0 3px 12px rgba(15, 22, 33, .4);
 }
 /* 中心锚点：明确"落点就是这个坐标"，也方便放大时看针尖对得准不准 */
 #route-overlay .pick-pin::after {
