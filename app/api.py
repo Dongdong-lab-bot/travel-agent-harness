@@ -432,6 +432,23 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         """
         return await asyncio.to_thread(mapview.city_point, name)
 
+    @app.get("/api/reverse_geocode")
+    async def reverse_geocode(
+        lat: float = Query(..., ge=-90.0, le=90.0),
+        lng: float = Query(..., ge=-180.0, le=180.0),
+        _uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """坐标 -> 地址（逆地理）。给"在地图上手动指定我的位置"用。
+
+        **这是目前唯一能把位置落到街道/楼一级的路**：桌面浏览器的精确定位
+        依赖 Google / Mozilla 的 Wi-Fi 指纹库，境内整条不通；IP 只到城市。
+        让用户自己在地图上指一下，再用这条把坐标翻译成人话，用户才能核对。
+
+        走 ``geocoder`` 池（6000/日），**不碰** ``place`` 那个 200/日 的池子。
+        失败返回 ``ok=False``，前端保持"已选定这个点"的兜底文案，不弹报错。
+        """
+        return await asyncio.to_thread(mapview.reverse_point, lat, lng)
+
     @app.post("/api/plan", status_code=202)
     async def plan(body: PlanBody, uid: str = Depends(user_id)) -> dict[str, Any]:
         """表单直出规划：把表单拼成一句自然语言，交给同一个 Agent（契约 4.5）。

@@ -536,3 +536,27 @@ def test_private_addresses_are_not_sent_upstream():
     for host in ("127.0.0.1", "10.0.0.5", "192.168.1.4", "172.16.0.2", "testclient"):
         assert _client_ip(_Req(host)) == "", host
     assert _client_ip(_Req("183.11.219.56")) == "183.11.219.56"
+
+
+def test_reverse_geocode_endpoint_passes_coords(client, monkeypatch):
+    """地图手动选点的落点 -> 地址。坐标原样透传，返回原样给出。"""
+    from app import mapview
+
+    seen = []
+    monkeypatch.setattr(
+        mapview,
+        "reverse_point",
+        lambda lat, lng: seen.append((lat, lng)) or {"ok": True, "label": "福田区福中三路"},
+    )
+
+    res = client.get("/api/reverse_geocode?lat=22.5431&lng=114.0579")
+
+    assert res.status_code == 200
+    assert res.json()["label"] == "福田区福中三路"
+    assert seen == [(22.5431, 114.0579)]
+
+
+def test_reverse_geocode_rejects_impossible_latitude(client):
+    """纬度超出 ±90 直接 422，不把脏参数带到上游配额里。"""
+    res = client.get("/api/reverse_geocode?lat=999&lng=114")
+    assert res.status_code == 422

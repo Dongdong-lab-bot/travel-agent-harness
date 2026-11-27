@@ -589,6 +589,7 @@
     var bar = '<div class="route-bar">' +
       '<button type="button" data-act="all" title="全览整条路线" aria-label="全览">全览</button>' +
       '<button type="button" data-act="me" title="回到我的位置" aria-label="定位">定位</button>' +
+      '<button type="button" data-act="pick" title="在地图上指定我的位置" aria-label="设位置">设位置</button>' +
       "</div>";
     var status = '<div class="route-status" id="route-status" hidden></div>';
 
@@ -749,6 +750,7 @@
         if (!window.RouteMap) return;
         if (btn.dataset.act === "all") window.RouteMap.fitAll();
         if (btn.dataset.act === "me") window.RouteMap.locate();
+        if (btn.dataset.act === "pick") window.RouteMap.startPick();
       });
     });
     bindSheetDrag();

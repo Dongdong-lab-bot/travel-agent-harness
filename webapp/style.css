@@ -577,13 +577,62 @@ body.lb-open { overflow: hidden; }
   display: flex; gap: 8px; pointer-events: auto;
 }
 #route-overlay .route-bar button {
-  width: 38px; height: 38px; padding: 0; border: 0; border-radius: 50%;
+  min-width: 38px; height: 38px; padding: 0 11px; border: 0; border-radius: 19px;
   background: rgba(255, 255, 255, .96); color: var(--ink-2);
   box-shadow: 0 2px 10px rgba(23, 32, 46, .18); cursor: pointer;
-  display: grid; place-items: center; font-size: 12.5px;
+  display: grid; place-items: center; font-size: 12.5px; white-space: nowrap;
 }
 #route-overlay .route-bar button:hover { color: var(--brand); }
 #route-overlay .route-bar button:active { transform: scale(.96); }
+
+/* ---- 手动选点 ----
+   图钉钉在容器正中央，拖动地图时它天然不动（不需要监听移动去重算像素）。
+   这就是微信「发送位置」的交互：手指停在空白处，边拖边看，松手落位。 */
+#route-overlay .pick-layer { position: absolute; inset: 0; pointer-events: none; }
+#route-overlay .pick-layer[hidden] { display: none; }
+/* 极淡的暗层：把注意力收到图钉上，同时暗示"这块地图可以拖" */
+#route-overlay .pick-layer::before {
+  content: ""; position: absolute; inset: 0; background: rgba(15, 22, 33, .14);
+}
+
+#route-overlay .pick-pin { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
+/* 水滴：左下角留直角，逆时针 45° 转过来正好朝下。bottom 的 6px 是旋转后
+   尖端的补偿量 —— 不补的话针尖会落在中心点下方约 6px，选哪都差一截。 */
+#route-overlay .pick-pin::before {
+  content: ""; position: absolute; left: -14px; bottom: 6px;
+  width: 28px; height: 28px; background: var(--brand);
+  border-radius: 50% 50% 50% 0; transform: rotate(-45deg);
+  box-shadow: 0 3px 10px rgba(15, 22, 33, .35);
+}
+/* 中心锚点：明确"落点就是这个坐标"，也方便放大时看针尖对得准不准 */
+#route-overlay .pick-pin::after {
+  content: ""; position: absolute; left: -4px; top: -4px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 2px rgba(31, 122, 236, .6);
+}
+
+#route-overlay .pick-tip {
+  position: absolute; left: 50%; top: 58px; transform: translateX(-50%);
+  max-width: min(80%, 360px); padding: 7px 14px; border-radius: 999px;
+  background: rgba(23, 32, 46, .88); color: #fff;
+  font-size: 12.5px; line-height: 1.45; text-align: center;
+}
+#route-overlay .pick-tip.busy { color: #cfe0ff; }
+
+#route-overlay .pick-bar {
+  position: absolute; left: 50%; bottom: 140px;
+  transform: translateX(-50%);
+  display: flex; gap: 10px; pointer-events: auto;
+}
+#route-overlay .pick-bar button {
+  height: 40px; padding: 0 20px; border: 0; border-radius: 20px;
+  font-size: 13.5px; cursor: pointer;
+  background: #fff; color: var(--ink-2);
+  box-shadow: 0 2px 12px rgba(23, 32, 46, .2);
+}
+#route-overlay .pick-bar .pick-ok { background: var(--brand); color: #fff; }
+#route-overlay .pick-bar button:disabled { opacity: .5; cursor: default; }
+#route-overlay .pick-bar button:active:not(:disabled) { transform: scale(.97); }
 
 /* 底部抽屉：可拖高度。底部固定留 28px —— 腾讯 logo 与审图号必须一直看得见。
    **背景必须是不透明白**：这块原来是 rgba(...,.96)，配上被地图压住的层级问题，

@@ -747,3 +747,56 @@ def test_only_precise_position_draws_the_dot():
     """
     assert "if (!map || !me.bd || !me.precise) return;" in RM
     assert "if (!map || !me.bd || !me.precise) { el.style.display = \"none\"; return; }" in RM
+
+
+# ----------------------------------------------------------------------
+# 手动选点：桌面浏览器唯一能落到街道/楼的路
+# ----------------------------------------------------------------------
+
+PICK_BLOCK = RM[RM.index("function startPick") : RM.index("function locate(force)")]
+
+
+def test_pick_pin_sits_at_container_center():
+    """图钉钉在正中央、拖地图时天然不动，不是"点一下地图落个点"。
+
+    手指按下去会盖住落点，点完想微调只能重来；居中图钉可以边拖边看，
+    松手才落位 —— 和微信「发送位置」同一套交互。
+    """
+    assert "#route-overlay .pick-pin" in CSS
+    assert "left: 50%; top: 50%" in CSS
+    assert ".pick-bar" in CSS and ".pick-tip" in CSS
+
+
+def test_pick_never_touches_browser_geolocation():
+    """选点全程不碰 ``navigator.geolocation``。
+
+    这正是它的价值：非 HTTPS 的局域网地址上 ``getCurrentPosition`` 会直接
+    失败，而选点走的是自己服务端的逆地理接口，照样能用。
+    """
+    assert "navigator.geolocation" not in PICK_BLOCK
+    assert "/api/reverse_geocode" in PICK_BLOCK
+
+
+def test_pick_requests_are_debounced_and_sequenced():
+    """拖动时 idle 很密：既要防抖，也要让"拖走之后回来的旧响应"作废。"""
+    assert "setTimeout(readPick, 420)" in RM
+    assert "seq !== pick.seq" in PICK_BLOCK
+
+
+def test_pick_commits_a_precise_point():
+    """确认后必须标成 precise，否则 ``syncMe`` 的闸门会把蓝点藏起来。"""
+    commit = RM[RM.index("function commitPick") : RM.index("function saveMine")]
+    assert "me.precise = true" in commit
+    assert "me.manual = true" in commit
+    assert "saveMine(pt, label)" in commit
+
+
+def test_manual_point_beats_auto_locate():
+    """手点的位置优先级最高：比注定超时的浏览器定位、只到城市的 IP 都可信。"""
+    assert 'MINE_KEY = "lx_my_pos"' in RM
+    assert "if (!me.manual) adoptMine();" in RM
+
+
+def test_pick_entry_is_wired_on_the_bottom_bar():
+    assert 'data-act="pick"' in TABS
+    assert "startPick()" in TABS

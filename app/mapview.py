@@ -38,6 +38,7 @@ __all__ = [
     "parse_latlng",
     "route_path",
     "reset_cache",
+    "reverse_point",
     "stats",
     "transit_path",
 ]
@@ -56,6 +57,13 @@ MAX_CITY_CACHE = 128
 #: IP 定位缓存条数。一个 IP 一条，正常只有"本机出口"和若干客户端，64 足够。
 MAX_IP_CACHE = 64
 
+#: 逆地理缓存条数。按约 11 米的格网存，一次拖动选点的手势通常只落几个格子。
+MAX_REV_CACHE = 256
+
+#: 逆地理成功缓存多久（秒）。地址几乎不变，一天足够；换了地方就换了键，
+#: 不靠过期来纠正。
+REV_OK_TTL = 24 * 3600.0
+
 #: IP 定位成功缓存多久（秒）。比城市中心长得多：IP -> 城市几乎不变，
 #: 而它服务的场景（打开地图先落在对的城市）每次进页面都会问一次。
 #: 网络换了 IP 就换了键，自然重新查，不需要靠过期来纠正。
@@ -73,6 +81,7 @@ _lock = threading.Lock()
 _cache: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
 _city_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _ip_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_rev_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 #: 持久层挂钩（由 ``api.create_app`` 注入 ``store.geometry_get/put``）。
 #:
@@ -507,6 +516,141 @@ def _city_lookup(name: str) -> dict[str, Any]:
     return {"ok": True, "name": name, "lat": lat, "lng": lng, "source": _geo.source_name(payload)}
 
 
+def reverse_point(lat: float, lng: float) -> dict[str, Any]:
+    """坐标 -> 一句能读的地址（**逆地理**）。给"在地图上手动选点"用。
+
+    ## 为什么需要这一条
+
+    桌面浏览器拿不到 Wi-Fi 指纹定位（Google / Mozilla 的定位服务在境内
+    整条不通，见 2026-11-27 排查），IP 定位只到城市级。想落到街道或楼下，
+    唯一不依赖境外服务的办法是让用户自己在图上指一下。
+
+    但只给一个坐标，用户没法确认"指对了没有" —— 所以要把它换回
+    「南山区科技中一路」这种能读的文本，让用户自己核。
+
+    ## 为什么按格网缓存
+
+    ``idle`` 在拖动时很密（松手一次可能连着来两三条，缩放动画期间更多）。
+    一个点问一次的话，6000 次/日的 ``geocoder`` 配额会被一次选点消耗掉几百。
+    按 **4 位小数（约 11 米）** 归并：挪十几米以内算同一个地方，地址本来
+    也不会变。
+    """
+    try:
+        lat_f = float(lat)
+        lng_f = float(lng)
+    except (TypeError, ValueError):
+        return {"ok": False, "reason": "bad_point", "error": "坐标格式不对"}
+
+    if not (LAT_MIN <= lat_f <= LAT_MAX and LNG_MIN <= lng_f <= LNG_MAX):
+        return {
+            "ok": False,
+            "reason": "out_of_china",
+            "error": "这个位置不在国内地图的覆盖范围内",
+        }
+
+    key = f"{lat_f:.4f},{lng_f:.4f}"
+
+    with _lock:
+        hit = _rev_cache.get(key)
+    if hit is not None:
+        ttl = REV_OK_TTL if hit["result"].get("ok") else FAIL_TTL
+        if time.time() - float(hit["ts"]) <= ttl:
+            out = dict(hit["result"])
+            out["cached"] = True
+            return out
+
+    result = _reverse_lookup(lat_f, lng_f)
+
+    with _lock:
+        _rev_cache[key] = {"ts": time.time(), "result": result}
+        _rev_cache.move_to_end(key)
+        while len(_rev_cache) > MAX_REV_CACHE:
+            _rev_cache.popitem(last=False)
+
+    out = dict(result)
+    out["cached"] = False
+    return out
+
+
+def _reverse_lookup(lat: float, lng: float) -> dict[str, Any]:
+    """真正去问逆地理的那一步（测试直接换掉它）。"""
+    if not _geo.has_any_key():
+        return {
+            "ok": False,
+            "reason": "no_key",
+            "error": "没有可用的地址解析源（TENCENT_MAP_KEY）。",
+        }
+
+    payload, request_error = _geo.reverse_geocode(lat, lng)
+    if request_error:
+        return {
+            "ok": False,
+            "reason": "network_error",
+            "error": f"地址解析失败（{request_error}）",
+        }
+    if payload is None:
+        return {
+            "ok": False,
+            "reason": "unexpected_response",
+            "error": "地址接口没有返回内容。",
+        }
+
+    try:
+        status = int(payload.get("status") or 0)
+    except (TypeError, ValueError):
+        status = -1
+    if status != 0:
+        message = str(payload.get("message") or f"status={status}")
+        return {"ok": False, "reason": "rejected", "error": f"地址解析失败（{message}）"}
+
+    result = payload.get("result") or {}
+    if not isinstance(result, dict):
+        result = {}
+
+    province = str(result.get("province") or "").strip()
+    city = str(result.get("city") or "").strip()
+    district = str(result.get("district") or "").strip()
+    address = str(result.get("address") or "").strip()
+
+    # 海上、未收录的点腾讯会回 ``province="中国区域"``，市和区都是空 ——
+    # 不是错误码，但也**不是地址**。当成"没查到"下发，前端才会说
+    # 「没查到门牌，确认后只记坐标」，而不是把"中国区域"当门牌显示出来
+    # （实测：深圳湾海面就返回这个）。
+    if not city and not district:
+        return {
+            "ok": False,
+            "reason": "no_address",
+            "error": "这个位置没有更细的地址",
+            "lat": round(lat, 6),
+            "lng": round(lng, 6),
+        }
+
+    return {
+        "ok": True,
+        "lat": round(lat, 6),
+        "lng": round(lng, 6),
+        "province": province,
+        "city": city,
+        "district": district,
+        "address": address,
+        "label": _short_address(address, province, city, district),
+    }
+
+
+def _short_address(address: str, province: str, city: str, district: str) -> str:
+    """把「广东省深圳市南山区科技中一路」削成「南山区科技中一路」。
+
+    完整地址在底栏那条小胶囊里放不下，而且省、市两段对"我现在在哪"没有
+    信息量 —— 用户的视野本来就在这座城市里。
+    """
+    tail = address
+    for prefix in (province, city):
+        if prefix and tail.startswith(prefix):
+            tail = tail[len(prefix) :]
+    tail = tail.strip()
+    return tail or district or city or address
+
+
 def ip_point(client_ip: str = "") -> dict[str, Any]:
     """客户端 IP -> 城市（含城市中心坐标，**GCJ-02**）。
 
@@ -562,6 +706,7 @@ def reset_cache() -> None:
         _cache.clear()
         _city_cache.clear()
         _ip_cache.clear()
+        _rev_cache.clear()
         _saved_keys.clear()
 
 

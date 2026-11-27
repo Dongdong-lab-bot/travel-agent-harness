@@ -106,7 +106,16 @@
     pending: null,
     msgs: []          // 本轮加载的提示流水，见 pickStatus()
   };
-  var me = { bd: null, el: null, circle: null, accuracy: 0, tried: false, precise: false };
+  var me = {
+    bd: null,
+    el: null,
+    circle: null,
+    accuracy: 0,
+    tried: false,
+    precise: false,
+    manual: false,   // 用户在地图上自己指的点（比任何自动定位都优先）
+    label: ""        // 手动点的短地址，只用于状态条
+  };
 
   /* 用户一旦自己拖动/缩放，就不再自动全览 —— 否则每次折线回来视野都跳一次，
      看起来像地图在抽风。 */
@@ -389,7 +398,7 @@
     // 图钉才跟得住；``idle`` 兜住"惯性滑动结束后"的最后一次。
     ["pan", "zoom", "idle", "bounds_changed"].forEach(function (name) {
       try {
-        map.on(name, function () { syncMe(); syncPins(); });
+        map.on(name, function () { syncMe(); syncPins(); schedulePick(); });
       } catch (e) { /* 个别版本没有这些事件 */ }
     });
 
@@ -610,8 +619,214 @@
    *  看起来像定到了错地方。精确坐标才给 15。 */
   function zoomFor() { return me.precise ? 15 : 11; }
 
+  /* ------------------------------------------------------------------ */
+  /* 手动选点                                                            */
+  /* ------------------------------------------------------------------ */
+
+  /* 为什么是"拖动地图 + 中心图钉"，而不是"点一下地图落个点"：
+     手指按下去的地方会被指头盖住，点完想微调只能重来；而图钉钉在正中央，
+     手指可以停在任意空白处，边拖边看，松手就落位。微信「发送位置」用的是
+     同一套交互，用户不用学。
+
+     它也是目前**唯一能把位置落到街道/楼**的路：浏览器精确定位依赖
+     Google / Mozilla 的 Wi-Fi 指纹库，境内整条不通；IP 只到城市。 */
+
+  var MINE_KEY = "lx_my_pos";
+
+  var pick = {
+    on: false,
+    point: null,     // 图钉此刻对应的坐标
+    label: "",       // 逆地理回来的短地址
+    seq: 0,          // 请求序号：拖走之后旧响应必须作废
+    timer: 0,        // 防抖句柄
+    prevSnap: "",    // 进选点前抽屉的吸附状态，退出时要还原
+    layer: null,
+    tip: null,
+    ok: null
+  };
+
+  /* 选点时把底栏收到最矮：它默认占 44%，图钉在容器几何中心，
+     俩刚好撞在一起 —— 实测「就是这里」正好压在图钉上，针尖看不见。
+     收起来之后地图可用区基本完整，也符合"我在看地图"的意图。 */
+  function collapseSheet() {
+    var s = document.getElementById("route-sheet");
+    if (!s) return;
+    pick.prevSnap = s.dataset.snap || "";
+    s.dataset.snap = "peek";
+  }
+
+  function restoreSheet() {
+    if (!pick.prevSnap) return;
+    var s = document.getElementById("route-sheet");
+    if (s) s.dataset.snap = pick.prevSnap;
+    pick.prevSnap = "";
+  }
+
+  function pickLayer() {
+    if (pick.layer && pick.layer.isConnected) return pick.layer;
+    var host = document.getElementById("route-overlay");
+    if (!host) return null;
+    var el = document.createElement("div");
+    el.className = "pick-layer";
+    el.hidden = true;
+    el.innerHTML =
+      '<div class="pick-tip"><span class="pick-tip-main">拖动地图，把图钉对准你的位置</span></div>' +
+      '<div class="pick-pin" aria-hidden="true"></div>' +
+      '<div class="pick-bar">' +
+      '<button type="button" class="pick-cancel">取消</button>' +
+      '<button type="button" class="pick-ok">就是这里</button>' +
+      "</div>";
+    host.appendChild(el);
+    pick.layer = el;
+    pick.tip = el.querySelector(".pick-tip-main");
+    pick.ok = el.querySelector(".pick-ok");
+    el.querySelector(".pick-cancel").addEventListener("click", stopPick);
+    pick.ok.addEventListener("click", commitPick);
+    return el;
+  }
+
+  function setTip(text, busy) {
+    if (!pick.tip) return;
+    pick.tip.textContent = text;
+    pick.tip.classList.toggle("busy", !!busy);
+  }
+
+  function startPick() {
+    var el = pickLayer();
+    if (!el || !map) return;
+    pick.on = true;
+    pick.seq += 1;              // 让还没回来的旧请求失效
+    pick.label = "";
+    if (pick.ok) pick.ok.disabled = true;
+    el.hidden = false;
+    collapseSheet();
+    setTip("拖动地图，把图钉对准你的位置");
+    // 从已有位置起步；没有就从当前视野开始，别把人甩回全国视图
+    if (me.precise && me.bd) centerOn(me.bd, 16);
+    else { try { map.setZoom(16); } catch (e) { /* ignore */ } }
+    readPick();
+  }
+
+  function stopPick() {
+    if (!pick.on) return;
+    pick.on = false;
+    pick.seq += 1;
+    if (pick.timer) { clearTimeout(pick.timer); pick.timer = 0; }
+    if (pick.layer) pick.layer.hidden = true;
+    restoreSheet();
+  }
+
+  /** `idle` 一来就排一次识别，但只认最后一次。
+   *
+   *  拖动时 `idle` 会连着来两三条（松手一条、惯性结束一条、瓦片加载完一条），
+   *  直接每次去问会白白消耗 6000/日 的 geocoder 配额。 */
+  function schedulePick() {
+    if (!pick.on) return;
+    if (pick.timer) clearTimeout(pick.timer);
+    pick.timer = setTimeout(readPick, 420);
+  }
+
+  function readPick() {
+    pick.timer = 0;
+    if (!pick.on || !map) return;
+    var c = null;
+    try { c = map.getCenter(); } catch (e) { return; }
+    if (!c) return;
+
+    var pt = toPoint(c.lat, c.lng);
+    pick.point = pt;
+    var seq = ++pick.seq;
+    if (pick.ok) pick.ok.disabled = true;
+    setTip("正在识别这里的地址…", true);
+
+    var url = "/api/reverse_geocode?lat=" + Number(pt.lat).toFixed(6) +
+      "&lng=" + Number(pt.lng).toFixed(6);
+    fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (data) {
+        if (!pick.on || seq !== pick.seq) return;   // 用户已经拖走了
+        var label = data && data.ok ? String(data.label || data.address || "") : "";
+        pick.label = label;
+        setTip(label || "没查到门牌，确认后只记坐标");
+        if (pick.ok) pick.ok.disabled = false;
+      })
+      .catch(function () {
+        if (!pick.on || seq !== pick.seq) return;
+        pick.label = "";
+        setTip("地址没查出来，确认后只记坐标");
+        if (pick.ok) pick.ok.disabled = false;
+      });
+  }
+
+  function commitPick() {
+    if (!pick.point) return;
+    var pt = pick.point;
+    var label = pick.label;
+
+    me.bd = pt;
+    me.precise = true;
+    me.accuracy = 0;            // 手点的点没有"精度半径"这回事
+    me.tried = true;
+    me.manual = true;
+    me.label = label;
+    if (me.circle) { try { me.circle.setGeometries([]); } catch (e) { /* ignore */ } }
+
+    placeMe();
+    if (!st.segs.length) centerOn(me.bd, 16);
+    stopPick();
+    saveMine(pt, label);
+    emit(
+      "info",
+      label ? "我的位置：已设为「" + label + "」" : "我的位置：已手动设置",
+      "mine"
+    );
+  }
+
+  function saveMine(pt, label) {
+    try {
+      localStorage.setItem(
+        MINE_KEY,
+        JSON.stringify({ lat: pt.lat, lng: pt.lng, label: label || "", ts: Date.now() })
+      );
+    } catch (e) {
+      // 隐私模式 / 存储被禁用：这次照样能用，只是下次要重指一遍。
+      // 绝不能因为存不下就把已经画上去的点撤掉。
+    }
+  }
+
+  function adoptMine() {
+    var raw = null;
+    try { raw = localStorage.getItem(MINE_KEY); } catch (e) { return false; }
+    if (!raw) return false;
+    try {
+      var o = JSON.parse(raw);
+      var lat = Number(o.lat);
+      var lng = Number(o.lng);
+      if (!isFinite(lat) || !isFinite(lng)) return false;
+      me.bd = toPoint(lat, lng);
+      me.label = String(o.label || "");
+      me.precise = true;
+      me.tried = true;
+      me.manual = true;
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function locate(force) {
     if (!map) return Promise.resolve(null);
+
+    // 手动设的点优先级最高 —— 用户自己指的，比"注定超时的浏览器定位"和
+    // "只到城市的 IP"都可信。force 也不覆盖它：想改请点「设位置」。
+    if (!me.manual) adoptMine();
+    if (me.manual && me.bd) {
+      me.tried = true;
+      placeMe();
+      if (!st.segs.length) centerOn(me.bd, 16);
+      return Promise.resolve(me.bd);
+    }
+
     if (!force && me.tried) {
       if (!st.segs.length && me.bd) { centerOn(me.bd, zoomFor()); }
       return Promise.resolve(me.bd);
@@ -1440,6 +1655,10 @@
     var segs = (payload && payload.segments) || [];
     var dataKey = (payload && payload.dataKey) || "";
 
+    // 面板重绘会把 overlay 整块换掉，选点的那层 DOM 也随之消失。
+    // 先收掉状态，免得遗留一个"on=true 但看不见"的选点模式继续吃 idle 事件。
+    stopPick();
+
     if (payload && payload.city) cityName = String(payload.city).trim();
 
     if (!key) key = readKey();
@@ -1526,9 +1745,24 @@
 
     locate: function () {
       return locate(true).then(function (p) {
-        if (p && map) { autoFit = false; centerOn(p, zoomFor()); }
+        if (p && map) { autoFit = false; centerOn(p, me.manual ? 16 : zoomFor()); }
         return p;
       });
+    },
+
+    /** 进入选点模式：图钉钉在正中央，拖地图，松手识别地址。
+     *
+     *  底栏的「设位置」按钮直接调它。**不依赖 geolocation**，所以非 HTTPS
+     *  的局域网地址也能用 —— 这正是手机上调试期唯一能落位的办法。 */
+    startPick: startPick,
+    stopPick: stopPick,
+    isPicking: function () { return !!pick.on; },
+    /** 用户手点的位置（没设过就是 null）。将来若要把"我的位置"当规划起点，
+     *  取这里；目前只用于画蓝点和定初始视野。 */
+    myPos: function () {
+      return me.manual && me.bd
+        ? { lat: me.bd.lat, lng: me.bd.lng, label: me.label || "" }
+        : null;
     },
 
     /** 抽屉高度变化：只改视野留白，不动容器尺寸（resize 会造成抖动） */
@@ -1555,6 +1789,7 @@
     },
 
     clear: function () {
+      stopPick();
       st.dataKey = "";
       st.segs = [];
       st.lines = [];

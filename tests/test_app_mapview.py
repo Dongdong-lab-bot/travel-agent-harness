@@ -477,3 +477,120 @@ def test_ip_point_failure_is_retried(monkeypatch):
     mapview.ip_point()
 
     assert len(calls) == 2
+
+
+# ---- 逆地理：给"地图上手动选点"用 ----
+# 桌面浏览器拿不到 Wi-Fi 指纹定位，IP 只到城市级。用户自己在地图上指一个点，
+# 是唯一能把位置落到街道/楼的路。指完必须换回一句人话，否则用户没法核对。
+
+
+def test_reverse_point_returns_short_label(monkeypatch):
+    monkeypatch.setattr(
+        mapview,
+        "_reverse_lookup",
+        lambda lat, lng: {
+            "ok": True,
+            "lat": lat,
+            "lng": lng,
+            "province": "广东省",
+            "city": "深圳市",
+            "district": "福田区",
+            "address": "广东省深圳市福田区福中三路",
+            "label": "福田区福中三路",
+        },
+    )
+
+    out = mapview.reverse_point(22.5431, 114.0579)
+
+    assert out["ok"] is True
+    assert out["label"] == "福田区福中三路"
+    assert out["cached"] is False
+
+
+def test_reverse_point_is_cached_on_11m_grid(monkeypatch):
+    """拖动时 idle 很密，按 4 位小数归并，十几米以内不要重复问上游。
+
+    不归并的话，一次选点就能把 6000/日的 geocoder 配额吃掉几百。
+    """
+    calls = []
+
+    def fake(lat, lng):
+        calls.append((lat, lng))
+        return {"ok": True, "lat": lat, "lng": lng, "label": "same"}
+
+    monkeypatch.setattr(mapview, "_reverse_lookup", fake)
+
+    mapview.reverse_point(22.54311, 114.05791)
+    second = mapview.reverse_point(22.54312, 114.05792)
+
+    assert len(calls) == 1, "同一个格网不该再问一次"
+    assert second["cached"] is True
+
+
+def test_reverse_point_rejects_point_outside_china():
+    out = mapview.reverse_point(35.68, 139.76)   # 东京
+    assert out["ok"] is False
+    assert out["reason"] == "out_of_china"
+
+
+def test_reverse_point_rejects_bad_coords():
+    assert mapview.reverse_point("x", 1)["reason"] == "bad_point"
+
+
+def test_reverse_lookup_without_map_key(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: False)
+    out = mapview._reverse_lookup(22.5, 114.0)
+    assert out["ok"] is False
+    assert out["reason"] == "no_key"
+
+
+def test_reverse_lookup_surfaces_provider_status(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo,
+        "reverse_geocode",
+        lambda lat, lng: ({"status": 311, "message": "key格式错误"}, None),
+    )
+    out = mapview._reverse_lookup(22.5, 114.0)
+    assert out["ok"] is False
+    assert out["reason"] == "rejected"
+    assert "key格式错误" in out["error"]
+
+
+def test_short_address_drops_administrative_prefix():
+    """完整地址在底栏小胶囊里放不下，省市两段也没有信息量。"""
+    label = mapview._short_address(
+        "广东省深圳市南山区科技中一路", "广东省", "深圳市", "南山区"
+    )
+    assert label == "南山区科技中一路"
+
+
+def test_short_address_falls_back_to_district():
+    label = mapview._short_address("", "广东省", "深圳市", "南山区")
+    assert label == "南山区"
+
+
+def test_reverse_lookup_treats_sea_as_no_address(monkeypatch):
+    """海上/未收录的点返回 ``province="中国区域"``、市区皆空。
+
+    2026-11-27 实测：深圳湾海面就是这个响应。它不是错误码，但也**不是地址** ——
+    当门牌显示给用户，用户会以为"我选的这个地方叫中国区域"。
+    """
+    monkeypatch.setattr(mapview._geo, "has_any_key", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo,
+        "reverse_geocode",
+        lambda lat, lng: (
+            {
+                "status": 0,
+                "result": {"address": "中国区域", "province": "中国区域", "city": "", "district": ""},
+            },
+            None,
+        ),
+    )
+
+    out = mapview._reverse_lookup(22.505, 113.963)
+
+    assert out["ok"] is False
+    assert out["reason"] == "no_address"
+    assert out["lat"] == 22.505
