@@ -811,3 +811,55 @@ def test_accuracy_circle_is_labelled():
     """
     assert "已定位（误差约 " in RM
     assert "me.accuracy" in RM
+
+
+def test_overlay_clips_dom_markers_to_the_map():
+    """覆盖层必须裁剪，否则蓝点会溢到聊天区。
+
+    2026-11-27 实测：拖动地图后，18px 的蓝点（pulse 还会撑到约 58px）
+    出现在左侧对话内容上。原因不是 z-index，是 ``syncMe`` 用
+    ``projectToContainer`` 换算像素，拖走之后 x 变成负数，而覆盖层
+    ``overflow`` 默认可见 —— 点就顺着负坐标爬到面板外面去了。
+    """
+    start = CSS.index("#route-overlay {")
+    block = CSS[start : CSS.index("}", start)]
+    assert "overflow: hidden" in block
+
+
+def test_me_dot_is_hidden_once_out_of_view():
+    """视野外要显式 ``display:none``，不能只靠裁剪。
+
+    裁剪保证"看不见"，但不保证"不存在"：点贴在容器边缘时会露出半截
+    （pulse 半径约 29px），像地图边上长了个疙瘩。判断口径与 ``syncPins``
+    一致，缓冲 40px。
+    """
+    block = RM[RM.index("function syncMe") : RM.index("function placeMe")]
+    assert "px.x < -40" in block
+    assert "px.x > w + 40" in block
+    assert 'el.style.display = "none"' in block
+
+
+def test_overlay_clips_dom_markers_to_the_map():
+    """覆盖层必须裁剪，否则蓝点会溢到聊天区。
+
+    2026-11-27 实测：拖动地图后，18px 的蓝点（pulse 还会撑到约 58px）
+    出现在左侧对话内容上。原因不是 z-index，是 ``syncMe`` 用
+    ``projectToContainer`` 换算像素，拖走之后 x 变成负数，而覆盖层
+    ``overflow`` 默认可见 —— 点就顺着负坐标爬到面板外面去了。
+    """
+    start = CSS.index("#route-overlay {")
+    block = CSS[start : CSS.index("}", start)]
+    assert "overflow: hidden" in block
+
+
+def test_me_dot_is_hidden_once_out_of_view():
+    """视野外要显式 ``display:none``，不能只靠裁剪。
+
+    裁剪保证"看不见"，但不保证"不存在"：点贴在容器边缘时会露出半截
+    （pulse 半径约 29px），像地图边上长了个疙瘩。判断口径与 ``syncPins``
+    一致，缓冲 40px。
+    """
+    block = RM[RM.index("function syncMe") : RM.index("function placeMe")]
+    assert "px.x < -40" in block
+    assert "px.x > w + 40" in block
+    assert 'el.style.display = "none"' in block

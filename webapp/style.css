@@ -571,7 +571,15 @@ body.lb-open { overflow: hidden; }
    而这块覆盖层原来只有 5 —— 于是底栏、全览/定位按钮全被压在下面：
    浏览器实测 `elementFromPoint` 命中地图的 DIV，表现就是"底栏像不存在、
    点不动、滚轮缩放的是地图、地图文字透在卡片上"。1200 是量出来的值。 */
-#route-overlay { position: absolute; inset: 0; z-index: 1200; pointer-events: none; }
+/* overflow: hidden 是给**里面的 DOM 标记**兜底的。
+   蓝点、途经点序号、地名标签都不是地图图层，而是按 `projectToContainer()`
+   算出的像素做 transform。把地图拖走之后坐标会变成负数 —— 没有这层裁剪，
+   蓝点就直接跑到左边的聊天区去了（2026-11-27 实测截图）。
+   腾讯的瓦片/线是 canvas，自己会裁，只有这些 DOM 需要管。 */
+#route-overlay {
+  position: absolute; inset: 0; z-index: 1200; pointer-events: none;
+  overflow: hidden;
+}
 #route-overlay .route-bar {
   position: absolute; top: 10px; left: 10px;
   display: flex; gap: 8px; pointer-events: auto;

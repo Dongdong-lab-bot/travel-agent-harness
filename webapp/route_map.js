@@ -497,6 +497,16 @@
     var px = null;
     try { px = map.projectToContainer(me.bd); } catch (e) { px = null; }
     if (!px) { el.style.display = "none"; return; }
+    // 视野外就摘掉，跟 ``syncPins`` 同一套判断。只靠 CSS 裁剪也看不见，
+    // 但那样点会贴着容器边缘"半截露头"（pulse 会把 18px 的点撑到约 58px），
+    // 看起来像地图边上长了个疙瘩。40px 是 pulse 半径 + 余量。
+    var host = el.parentNode;
+    var w = host ? host.clientWidth : 0;
+    var h = host ? host.clientHeight : 0;
+    if (px.x < -40 || px.y < -40 || (w && px.x > w + 40) || (h && px.y > h + 40)) {
+      el.style.display = "none";
+      return;
+    }
     el.style.display = "";
     el.style.transform = "translate(" + Math.round(px.x) + "px," + Math.round(px.y) + "px)";
   }
