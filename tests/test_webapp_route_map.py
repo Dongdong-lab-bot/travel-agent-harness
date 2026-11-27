@@ -686,3 +686,64 @@ def test_line_info_exposes_what_was_really_drawn():
     block = RM.split("lineInfo: function ()", 1)[1].split("wgs84ToGcj02", 1)[0]
     assert "color: rec.color" in block
     assert "dashed: !!rec.dashed" in block
+
+
+# ----------------------------------------------------------------------
+# 定位兜底（2026-11-27：浏览器定位在国内网络整条不通）
+# ----------------------------------------------------------------------
+
+def test_browser_geolocation_timeout_is_short():
+    """等 9 秒才落回城市，用户看到的是"地图卡在全国视图"。
+
+    实测这台机器上浏览器定位**永远**超时（error code 3），超时值直接决定
+    空地图停在中国全图多久，所以必须短。
+    """
+    assert "timeout: 3500" in RM
+    assert "}, 4000);" in RM
+
+
+def test_ip_fallback_is_asked_before_city_center():
+    """IP 回答"你现在在哪"，城市中心回答"你住哪"—— 前者更该先问。"""
+    assert "/api/ip_location" in RM
+    body = RM[RM.index("function cityFallback") : RM.index("function zoomFor")]
+    assert body.index("ipCity()") < body.index("cityCenter()")
+
+
+def test_empty_route_does_not_shout_about_location():
+    """空面板上弹"定位不可用"会被读成"这功能坏了"。
+
+    只查**提示文案**（带全角冒号那版）；``retract`` 的注释里提到这个词是
+    在讲历史，不是发给用户的话。
+    """
+    assert "定位不可用：" not in RM
+    assert "没能获取你的位置" in RM
+
+
+def test_city_level_fallback_does_not_draw_a_dot():
+    """城市级坐标（IP 质心）误差几十公里，画点等于骗人说"你在这里"。
+
+    只有 ``getCurrentPosition`` 成功那条路才 ``placeMe()``；兜底只挪视野。
+    """
+    body = RM[RM.index("function cityFallback") : RM.index("function zoomFor")]
+    assert "placeMe()" not in body
+    assert "centerOn(me.bd, 11)" in body
+
+
+def test_city_level_fallback_does_not_draw_a_dot():
+    """城市级坐标（IP 质心）误差几十公里，画点等于骗人说"你在这里"。
+
+    只有 ``getCurrentPosition`` 成功那条路才 ``placeMe()``；兜底只挪视野。
+    """
+    body = RM[RM.index("function cityFallback") : RM.index("function zoomFor")]
+    assert "placeMe()" not in body
+    assert "centerOn(me.bd, 11)" in body
+
+
+def test_only_precise_position_draws_the_dot():
+    """``me.bd`` 有值 ≠ 有精确定位：城市级兜底也会写它。
+
+    两个入口都要拦（``placeMe`` 与 ``syncMe``），否则 ``drawAll`` 时圆点又会
+    冒出来 —— 用户看到的是"你在这里"，实际误差几十公里。
+    """
+    assert "if (!map || !me.bd || !me.precise) return;" in RM
+    assert "if (!map || !me.bd || !me.precise) { el.style.display = \"none\"; return; }" in RM

@@ -151,7 +151,9 @@ def test_failed_results_do_not_poison_stats(monkeypatch):
     monkeypatch.setattr(mapview._geo, "path_available", lambda: True)
     monkeypatch.setattr(mapview._geo, "route_path", lambda *a, **k: (_payload(), None))
     mapview.route_path("driving", ORIGIN, DEST)
-    assert mapview.stats() == {"cached": 1, "ok": 1, "cities": 0, "persisted": 0}
+    assert mapview.stats() == {
+        "cached": 1, "ok": 1, "cities": 0, "ips": 0, "persisted": 0
+    }
 
 
 # ----------------------------------------------------------------------
@@ -419,3 +421,59 @@ def test_failed_fetch_is_not_persisted(monkeypatch):
 
     assert out["ok"] is False
     assert saved == []
+
+
+# ----------------------------------------------------------------------
+# IP 兜底（浏览器定位在国内网络整条不通，见 2026-11-27 排查）
+# ----------------------------------------------------------------------
+
+def test_ip_point_is_cached_per_ip(monkeypatch):
+    """同一个 IP 只问一次上游；第二次直接命中缓存。
+
+    它服务的场景是"每次打开地图页都要知道城市"，不缓存等于每次进页面
+    打一发腾讯，白白消耗配额。
+    """
+    calls = []
+
+    def fake(ip=""):
+        calls.append(ip)
+        return {"ok": True, "city": "深圳市", "district": "坪山区",
+                "lat": 22.69084, "lng": 114.34632}
+
+    monkeypatch.setattr(mapview._tencent, "ip_location", fake)
+
+    first = mapview.ip_point()
+    second = mapview.ip_point()
+
+    assert first["cached"] is False
+    assert second["cached"] is True
+    assert calls == [""], "第二次不该再打上游"
+    assert mapview.stats()["ips"] == 1
+
+
+def test_ip_point_passes_public_ip_through(monkeypatch):
+    """有公网 IP 就传给它，定位才准；``127.0.0.1`` 由 api 层拦成空串。"""
+    seen = []
+    monkeypatch.setattr(
+        mapview._tencent, "ip_location",
+        lambda ip="": seen.append(ip) or {"ok": True, "lat": 1.0, "lng": 2.0},
+    )
+
+    mapview.ip_point("8.8.8.8")
+
+    assert seen == ["8.8.8.8"]
+
+
+def test_ip_point_failure_is_retried(monkeypatch):
+    """失败结论只钉 60 秒：定位服务临时抽风后要能自愈，不能被永久钉死。"""
+    calls = []
+    monkeypatch.setattr(mapview, "FAIL_TTL", -1.0)
+    monkeypatch.setattr(
+        mapview._tencent, "ip_location",
+        lambda ip="": calls.append(ip) or {"ok": False, "reason": "network_error", "error": "boom"},
+    )
+
+    mapview.ip_point()
+    mapview.ip_point()
+
+    assert len(calls) == 2

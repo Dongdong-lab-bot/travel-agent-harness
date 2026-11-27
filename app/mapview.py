@@ -34,6 +34,7 @@ __all__ = [
     "city_point",
     "fmt",
     "geometry_key",
+    "ip_point",
     "parse_latlng",
     "route_path",
     "reset_cache",
@@ -52,6 +53,15 @@ MAX_CACHE = 256
 #: 城市中心缓存条数。全国也就三百来个市，128 够用。
 MAX_CITY_CACHE = 128
 
+#: IP 定位缓存条数。一个 IP 一条，正常只有"本机出口"和若干客户端，64 足够。
+MAX_IP_CACHE = 64
+
+#: IP 定位成功缓存多久（秒）。比城市中心长得多：IP -> 城市几乎不变，
+#: 而它服务的场景（打开地图先落在对的城市）每次进页面都会问一次。
+#: 网络换了 IP 就换了键，自然重新查，不需要靠过期来纠正。
+IP_OK_TTL = 6 * 3600.0
+
+
 #: 失败结论的存活时间（秒）。成功永久有效，失败过期可重试。
 FAIL_TTL = 60.0
 
@@ -62,6 +72,7 @@ LNG_MIN, LNG_MAX = 73.0, 136.0
 _lock = threading.Lock()
 _cache: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
 _city_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_ip_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
 #: 持久层挂钩（由 ``api.create_app`` 注入 ``store.geometry_get/put``）。
 #:
@@ -496,6 +507,48 @@ def _city_lookup(name: str) -> dict[str, Any]:
     return {"ok": True, "name": name, "lat": lat, "lng": lng, "source": _geo.source_name(payload)}
 
 
+def ip_point(client_ip: str = "") -> dict[str, Any]:
+    """客户端 IP -> 城市（含城市中心坐标，**GCJ-02**）。
+
+    这是"浏览器拿不到定位"时的**自动**兜底，也是本机开发唯一能自动知道
+    "用户在哪个城市"的办法：浏览器定位要依赖 Google/Mozilla 的定位服务
+    （国内网络不可达，实测 9 秒超时，见 2026-11-27 排查），而这条走的是
+    服务端出口 —— 腾讯看到的 IP 就是用户所在网络的出口地址。
+
+    **精度只到城市**：它回答"你在哪个城市"，不回答"你站在哪条街"。
+    所以前端的优先顺序是「手动设的点 → 浏览器精确定位 → 会话城市 →
+    IP 定位」，IP 只负责"别让地图停在全国视图"。
+
+    ## 为什么 ``client_ip`` 为空也有用
+
+    本机开发时浏览器和服务在同一个进程所在机器，``request.client.host`` 是
+    ``127.0.0.1`` —— 传给腾讯只会得到"未知"。此时**不传 ip**，让腾讯按
+    "请求来源 IP"定位，拿到的正是本机出口地址（实测：183.11.219.56 → 深圳市坪山区）。
+    """
+    key = str(client_ip or "").strip() or "self"
+
+    with _lock:
+        hit = _ip_cache.get(key)
+    if hit is not None:
+        ttl = IP_OK_TTL if hit["result"].get("ok") else FAIL_TTL
+        if time.time() - float(hit["ts"]) <= ttl:
+            out = dict(hit["result"])
+            out["cached"] = True
+            return out
+
+    result = _tencent.ip_location("" if key == "self" else key)
+
+    with _lock:
+        _ip_cache[key] = {"ts": time.time(), "result": result}
+        _ip_cache.move_to_end(key)
+        while len(_ip_cache) > MAX_IP_CACHE:
+            _ip_cache.popitem(last=False)
+
+    out = dict(result)
+    out["cached"] = False
+    return out
+
+
 def _expired(entry: dict[str, Any]) -> bool:
     """成功永久有效，失败只钉 ``FAIL_TTL`` 秒。"""
     if entry["result"].get("ok"):
@@ -508,6 +561,7 @@ def reset_cache() -> None:
     with _lock:
         _cache.clear()
         _city_cache.clear()
+        _ip_cache.clear()
         _saved_keys.clear()
 
 
@@ -517,5 +571,6 @@ def stats() -> dict[str, int]:
         total = len(_cache)
         ok = sum(1 for item in _cache.values() if item["result"].get("ok"))
         cities = len(_city_cache)
+        ips = len(_ip_cache)
         persisted = len(_saved_keys)
-    return {"cached": total, "ok": ok, "cities": cities, "persisted": persisted}
+    return {"cached": total, "ok": ok, "cities": cities, "ips": ips, "persisted": persisted}

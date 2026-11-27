@@ -38,6 +38,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import date
 from typing import Any, Optional
@@ -64,6 +65,7 @@ __all__ = [
     "get_js_key",
     "get_map_key",
     "get_map_keys",
+    "ip_location",
     "is_exhausted",
     "parse_lat_lng",
     "parse_transit_steps",
@@ -520,6 +522,69 @@ def reverse_geocode(
 
 #: 直辖市：``address_component.city`` 可能为空，此时 province 就是城市名。
 _MUNICIPALITIES = frozenset({"北京市", "上海市", "天津市", "重庆市"})
+
+IP_LOCATION_URL = f"{BASE}/location/v1/ip"
+
+
+def _as_float(value: Any) -> float | None:
+    """宽容转 float：腾讯的坐标偶尔是字符串，``isinstance(x, float)`` 会漏判。"""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def ip_location(ip: str = "", session: Any = None) -> dict[str, Any]:
+    """IP -> 城市（含城市中心坐标，GCJ-02）。
+
+    **为什么不传 ``ip`` 也能用**：腾讯按"请求来源 IP"定位，服务端不带 ``ip``
+    参数时它看到的就是本机出口地址。本机开发（浏览器与服务同机）正是靠这一点
+    才能定位到用户所在的城市 —— 传 ``127.0.0.1`` 只会得到"未知"。
+
+    精度只有**城市级**（区县有时也不准）：它回答的是"你在哪个城市"，不是
+    "你站在哪条街"。所以它只当地图落点的兜底，绝不能替代浏览器精确定位。
+
+    返回 ``{"ok": True, "city", "province", "district", "lat", "lng", "adcode"}``
+    或 ``{"ok": False, "reason", "error"}``。**不抛异常**：定位失败不该让页面挂掉。
+    """
+    params: dict[str, Any] = {}
+    ip = str(ip or "").strip()
+    if ip:
+        params["ip"] = ip
+
+    payload, error = _call(IP_LOCATION_URL, params, session)
+    if error is not None:
+        return {"ok": False, "reason": "network_error", "error": error}
+
+    detail, hint = check_status(payload)
+    if detail:
+        return {"ok": False, "reason": "status", "error": detail, "hint": hint}
+
+    result = payload.get("result") or {}
+    if not isinstance(result, dict):
+        return {"ok": False, "reason": "bad_payload", "error": "响应里没有 result"}
+
+    location = result.get("location") or {}
+    ad_info = result.get("ad_info") or {}
+    if not isinstance(location, dict) or not isinstance(ad_info, dict):
+        return {"ok": False, "reason": "bad_payload", "error": "location/ad_info 结构异常"}
+
+    lat = _as_float(location.get("lat"))
+    lng = _as_float(location.get("lng"))
+    if lat is None or lng is None:
+        return {"ok": False, "reason": "no_point", "error": "IP 定位没有返回坐标"}
+
+    return {
+        "ok": True,
+        "ip": str(result.get("ip") or ip or ""),
+        "city": str(ad_info.get("city") or "").strip(),
+        "province": str(ad_info.get("province") or "").strip(),
+        "district": str(ad_info.get("district") or "").strip(),
+        "adcode": str(ad_info.get("adcode") or "").strip(),
+        "lat": lat,
+        "lng": lng,
+    }
 
 
 #: 换乘链最多给几段。超过就截断并打 ``truncated`` —— 一条跨城公交方案能有

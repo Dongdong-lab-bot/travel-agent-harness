@@ -483,3 +483,56 @@ def test_intercity_rejects_bad_coords(client):
         "?from=22.5375,113.9733",                        # 缺 to
     ]:
         assert client.get("/api/intercity" + query).status_code in (400, 422), query
+
+
+# ----------------------------------------------------------------------
+# IP 定位（浏览器定位在国内网络整条不通时的自动兜底）
+# ----------------------------------------------------------------------
+
+def test_ip_location_endpoint_returns_payload(client, monkeypatch):
+    """接口把 ``mapview.ip_point`` 的结果原样给出；本机地址要传空串。"""
+    from app import mapview
+
+    seen = []
+    monkeypatch.setattr(
+        mapview, "ip_point",
+        lambda ip="": seen.append(ip) or {"ok": True, "city": "深圳市", "lat": 22.6, "lng": 114.0},
+    )
+
+    res = client.get("/api/ip_location")
+
+    assert res.status_code == 200
+    assert res.json()["city"] == "深圳市"
+    assert seen == [""], "testclient 的 host 不是 IP，应归为空串（让腾讯按出口 IP 定位）"
+
+
+def test_ip_location_prefers_forwarded_for(client, monkeypatch):
+    """反向代理后面取 XFF 第一段；第二段是内网代理地址，不能用。"""
+    from app import mapview
+
+    seen = []
+    monkeypatch.setattr(
+        mapview, "ip_point", lambda ip="": seen.append(ip) or {"ok": False, "reason": "x"}
+    )
+
+    client.get("/api/ip_location", headers={"X-Forwarded-For": "8.8.8.8, 10.1.1.1"})
+
+    assert seen == ["8.8.8.8"]
+
+
+def test_private_addresses_are_not_sent_upstream():
+    """``127.0.0.1`` / ``10.x`` / ``192.168.x`` 传给腾讯只会得到"未知"。"""
+    from app.api import _client_ip
+
+    class _Client:
+        def __init__(self, host):
+            self.host = host
+
+    class _Req:
+        def __init__(self, host):
+            self.client = _Client(host)
+            self.headers = {}
+
+    for host in ("127.0.0.1", "10.0.0.5", "192.168.1.4", "172.16.0.2", "testclient"):
+        assert _client_ip(_Req(host)) == "", host
+    assert _client_ip(_Req("183.11.219.56")) == "183.11.219.56"

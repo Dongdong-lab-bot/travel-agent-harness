@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import mimetypes
 from contextlib import asynccontextmanager
@@ -95,6 +96,36 @@ class PlanBody(BaseModel):
 # --------------------------------------------------------------------------- #
 # 应用
 # --------------------------------------------------------------------------- #
+
+
+def _client_ip(request: Request) -> str:
+    """取客户端公网 IP；**内网/本机地址返回空串**。
+
+    空串是有意义的信号，不是失败：腾讯的 IP 定位在不带 ``ip`` 参数时按
+    "请求来源 IP"定位。本机开发（浏览器与后端同机）拿到的是 ``127.0.0.1``，
+    传过去只会得到"未知"；空着反而能拿到本机出口地址 —— 校园网、家用 NAT
+    后面的真实公网 IP。
+
+    部署在反向代理后面时，取 ``X-Forwarded-For`` 的第一段（最靠近客户端的那一跳）。
+    只接受能解析成公网地址的值，其余（``unknown``、内网段）一并归为空串。
+    """
+    raw = ""
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    if forwarded:
+        raw = forwarded.split(",")[0].strip()
+    if not raw:
+        raw = (request.client.host if request.client else "") or ""
+
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return ""
+    # 用 ``is_global`` 而不是逐个 ``is_private`` 判：它一次性覆盖回环、内网、
+    # 链路本地、保留段，以及运营商级 NAT（100.64/10）—— 这些地址传给腾讯
+    # 都只会得到"未知"，不如空着让它按出口 IP 定位。
+    if not ip.is_global:
+        return ""
+    return str(ip)
 
 
 def create_app(config: AppConfig | None = None) -> FastAPI:
@@ -375,6 +406,19 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             mode,
             date,
         )
+
+    @app.get("/api/ip_location")
+    async def ip_location(request: Request, _uid: str = Depends(user_id)) -> dict[str, Any]:
+        """IP -> 所在城市（含城市中心坐标）。
+
+        **给"浏览器定位不可用"兜底用的**：网页定位依赖 Google/Mozilla 的定位
+        服务，国内网络常常整条不通（实测两台浏览器都超时，错误码 3），而这条
+        走服务端出口，稳定得多 —— 代价是只有城市级精度。
+
+        失败一律返回 ``ok=False``（含"内网 IP、无法定位"），前端据此保持原视野，
+        **不弹报错**：定位不到是常态，不是故障。
+        """
+        return await asyncio.to_thread(mapview.ip_point, _client_ip(request))
 
     @app.get("/api/city_center")
     async def city_center(

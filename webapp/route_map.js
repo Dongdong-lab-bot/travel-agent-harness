@@ -482,7 +482,9 @@
   function syncMe() {
     var el = ensureMeEl();
     if (!el) return;
-    if (!map || !me.bd) { el.style.display = "none"; return; }
+    // **没有精确定位就不显示点**：``me.bd`` 也可能是城市级兜底（IP 质心 /
+    // 城市中心），那只是"地图该落在哪"，不是"你站在哪"。见 ``placeMe``。
+    if (!map || !me.bd || !me.precise) { el.style.display = "none"; return; }
     var px = null;
     try { px = map.projectToContainer(me.bd); } catch (e) { px = null; }
     if (!px) { el.style.display = "none"; return; }
@@ -493,7 +495,7 @@
   /** 定位精度圈：腾讯用 MultiCircle 图层（百度是 `map.addOverlay(new Circle)`）。
    *  整个地图只要一个圈，所以图层只建一次、之后 setGeometries 更新。 */
   function placeMe() {
-    if (!map || !me.bd) return;
+    if (!map || !me.bd || !me.precise) return;
     syncMe();
 
     if (me.accuracy && me.accuracy > 20) {
@@ -545,16 +547,63 @@
   function cityFallback() {
     if (me.bd) { me.tried = true; return Promise.resolve(me.bd); }
 
-    return cityCenter().then(function (p) {
-      if (!p) { me.tried = true; return null; }
-      me.bd = p;
+    // 两级：服务端 IP 定位 -> 会话城市中心。
+    //
+    // **IP 排在城市中心前面**是有意的：`city` 多数时候是"常住城市"，
+    // 它回答的是"你住哪"，而这里要回答"你现在在哪"。用户在成都出差、
+    // 常住填的深圳时，先问 IP 才落得对。IP 拿不到才退回城市中心。
+    return ipCity().then(function (hit) {
+      if (hit && hit.point) return hit;
+      return cityCenter().then(function (p) {
+        return p ? { point: p, city: cityName, via: "city" } : null;
+      });
+    }).then(function (hit) {
       me.tried = true;
+      if (!hit || !hit.point) return null;
+      me.bd = hit.point;
       me.precise = false;
-      placeMe();
+      // **不画点**：这里的坐标是城市级（IP 质心或城市中心），误差几十公里。
+      // 画个圆点等于说"你就站在这里"，比不画更误导。只有精确定位才落点，
+      // 见下面 getCurrentPosition 的成功分支。
       if (!st.segs.length) { centerOn(me.bd, 11); }
-      emit("info", "未拿到精确定位，已显示「" + cityName + "」", "locate");
+      // 只在**空面板**上说这句话：有路线时视野由 fitAll 决定，定位兜底没有
+      // 改变用户看到的东西，再提示一句就是噪音。
+      if (!st.segs.length) {
+        if (hit.via === "ip") {
+          if (!cityName && hit.city) cityName = hit.city;
+          // 短一点：这是地图上的窄条，长句会挤成两行、还会盖住「全览/定位」。
+          emit("info", "已按网络定位显示「" + (hit.city || "你所在的市") + "」", "locate");
+        } else {
+          emit("info", "未拿到精确定位，已显示「" + cityName + "」", "locate");
+        }
+      }
       return me.bd;
     });
+  }
+
+  /* 服务端 IP 定位：一次页面只问一次（结果缓存 6 小时，失败 60 秒）。
+     它返回的是**城市级**坐标，只用来决定"地图先落在哪"，不能当精确定位。 */
+  var ipPromise = null;
+
+  function ipCity() {
+    if (!ipPromise) {
+      ipPromise = fetch("/api/ip_location", {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" }
+      })
+        .then(function (res) { return res.ok ? res.json() : null; })
+        .catch(function () { return null; })
+        .then(function (data) {
+          if (!data || !data.ok) return null;
+          return {
+            point: toPoint(data.lat, data.lng),
+            city: String(data.city || "").replace(/市$/, ""),
+            district: data.district || "",
+            via: "ip"
+          };
+        });
+    }
+    return ipPromise;
   }
 
   /** 兜底来的点是"城市中心"，用街道级视野只会停在那座城市的某个路口，
@@ -570,13 +619,21 @@
 
     if (!navigator.geolocation) return cityFallback();
 
+    // 先按 IP 把视野落到你所在的城市（**只挪视野，不画点、不提示**），
+    // 免得在全国视图上干等浏览器定位超时。定位成功后会再精确到街道。
+    if (!st.segs.length && !me.bd) {
+      ipCity().then(function (hit) {
+        if (hit && hit.point && !me.bd && !st.segs.length) centerOn(hit.point, 11);
+      });
+    }
+
     return new Promise(function (resolve) {
       var done = false;
       var timer = setTimeout(function () {
         if (done) return;
         done = true;
         resolve(cityFallback());
-      }, 9000);
+      }, 4000);
 
       navigator.geolocation.getCurrentPosition(
         function (pos) {
@@ -600,7 +657,9 @@
           // 拒绝授权、非 HTTPS（内网 IP）、超时都走这里 —— 文案不能写"你拒绝了"
           resolve(cityFallback());
         },
-        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+        // 内层超时（3.5s）比外层（4s）略早，让"超时"走 geolocation 的 error 回调，
+        // 而不是外层定时器直接 resolve —— 两条路都收敛到 cityFallback，顺序更可控。
+        { enableHighAccuracy: false, timeout: 3500, maximumAge: 60000 }
       );
     });
   }
@@ -1418,10 +1477,12 @@
         drawAll();
         if (segs.length) fitAll();
 
-        // 蓝点在后台补，不抢视野；两级别都失败才提示
+        // 蓝点在后台补，不抢视野。
+        // **空路线时定位失败不提示**：面板本来就是空的，一条"定位不可用"只会被
+        // 读成"这功能坏了"。有路线时才提一句 —— 那时的位置缺失才真的影响看图。
         locate(false).then(function (p) {
-          if (!p && !segs.length) {
-            emit("info", "定位不可用：允许浏览器定位后，点左上角「定位」可重试", "locate");
+          if (!p && segs.length) {
+            emit("info", "没能获取你的位置，可点左上角「定位」重试", "locate");
           }
         });
         watchTiles();
