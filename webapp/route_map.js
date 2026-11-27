@@ -863,6 +863,13 @@
           placeMe();
           if (!st.segs.length) { centerOn(me.bd, 15); }
           retract("locate");
+          // 蓝点外面那个圈是**误差半径**（``me.accuracy``，单位米），不是装饰。
+          // 不说明的话，用户看到"点外面套一个大圈"只会觉得地图坏了 ——
+          // 实测就有人这么问。只在用户主动点「定位」时说，自动定位那次不说。
+          if (force) {
+            var acc = Math.round(me.accuracy || 0);
+            emit("info", acc > 20 ? "已定位（误差约 " + acc + " 米）" : "已定位", "locate");
+          }
           resolve(me.bd);
         },
         function () {

@@ -800,3 +800,14 @@ def test_manual_point_beats_auto_locate():
 def test_pick_entry_is_wired_on_the_bottom_bar():
     assert 'data-act="pick"' in TABS
     assert "startPick()" in TABS
+
+
+def test_accuracy_circle_is_labelled():
+    """蓝点外面那个圈是**误差半径**，必须配一句人话。
+
+    实测反馈：用户点「定位」看到"点外面套一个大圈"，第一反应是"这是什么、
+    是不是地图坏了"。圈本身是对的（``me.accuracy`` 就是浏览器报的误差），
+    缺的是说明。
+    """
+    assert "已定位（误差约 " in RM
+    assert "me.accuracy" in RM
