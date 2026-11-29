@@ -29,6 +29,13 @@
   var lastSegs = [];           // 当前这批分段：班次晚到时按索引回填卡片
   var loadSeq = 0;             // 并发 load 守卫：后发的那次为准
 
+  /* 版本：一次提问 = 一版。``routeVersions`` 是这条会话的版本表（按发生顺序，
+     ``no`` 从 1 起），``viewMid`` 是**正在看**的那一版的消息 id。
+     空串 = 最新一版 —— 它必须能被区分出来：用户看完旧版再发一句新的，
+     打开的应该是新的那一版，而不是停在刚才回看的旧版上。 */
+  var routeVersions = [];
+  var viewMid = "";
+
   var MODE_CN = {
     driving: "驾车", walking: "步行", transit: "公交",
     riding: "骑行", rail: "高铁", flight: "航班"
@@ -148,6 +155,9 @@
     lastAssistantId = null;
     routeSeenId = null;
     lastRouteKey = "";
+    // 版本表属于"上一条会话"，不清会让新会话的抽屉短暂显示旧会话的「第 2/3 版」
+    routeVersions = [];
+    viewMid = "";
     loadSeq += 1;
     clearDots();
 
@@ -160,10 +170,24 @@
     setTab("itinerary");
   }
 
-  async function load(convId) {
+  /**
+   * ``seed``：调用方**刚刚取过**的版本表（``chat.js`` 渲染气泡按钮时必取一次）。
+   * 传进来就不再请求一遍 —— 打开一个会话连发两次同样的 GET，Network 面板里
+   * 看着就像功能坏了。接受数组或 Promise：``message_done`` 那条路拿不到结果，
+   * 只能把 Promise 递进来。
+   */
+  async function load(convId, seed) {
     if (!convId) return;
     currentConv = convId;
     var seq = ++loadSeq;
+    // 打开会话 / 新一轮跑完 → 回到最新一版（回看旧版只是临时视图，不是状态）
+    viewMid = "";
+    var versionsP = Promise.resolve(seed === undefined ? loadVersions(convId) : seed)
+      .then(function (items) {
+        items = items || [];
+        if (convId === currentConv) routeVersions = items;
+        return items;
+      });
 
     var list;
     try {
@@ -210,6 +234,8 @@
 
     loaded.routes = await loadRouteBatch(convId, seq);
     if (seq !== loadSeq) return;
+    await versionsP;
+    if (seq !== loadSeq) return;
 
     updateDots(items);
     renderTab();
@@ -225,7 +251,7 @@
    * 为什么单独按 kind 拉：``list_artifacts`` 默认 limit=50 且**所有 kind 共用**，
    * 一次行程十几张图就能把 route 挤出前 50 条。
    */
-  async function loadRouteBatch(convId, seq) {
+  async function loadRouteBatch(convId, seq, wantMid) {
     var list;
     try {
       list = (await api("/conversations/" + convId + "/artifacts?kind=route")).items || [];
@@ -234,7 +260,8 @@
     }
     if (seq !== loadSeq || !list.length) return [];
 
-    var mid = list[0].message_id || "";
+    // 指定了版本就取那一版；否则取最新一批（列表是 created_at DESC）
+    var mid = wantMid || list[0].message_id || "";
     var group = list.filter(function (a) { return (a.message_id || "") === mid; });
     // 列表是 created_at DESC；取最后 N 条（=最早的那几段）再反转成工具调用顺序
     group = group.slice(-MAX_ROUTE_ARTS).reverse();
@@ -246,6 +273,70 @@
     );
     if (seq !== loadSeq) return [];
     return full.filter(Boolean);
+  }
+
+  /**
+   * 这条会话规划过几次（一次提问 = 一版）。
+   *
+   * 只取元数据：一版几十 KB，二十版就是几 MB，而这里只需要"第几版、几段"。
+   * 晚到的响应不能盖住另一个会话的版本表 —— 快速来回切会话时会出现这种竞态。
+   */
+  async function loadVersions(convId) {
+    if (!convId) {
+      routeVersions = [];
+      return [];
+    }
+    try {
+      var data = await api("/conversations/" + convId + "/route_versions");
+      var items = data.items || [];
+      if (convId === currentConv) routeVersions = items;
+      return items;
+    } catch (e) {
+      if (convId === currentConv) routeVersions = [];
+      return [];
+    }
+  }
+
+  /** 某条消息对应第几版。找不到就 ``null``（这条回复没规划过路线）。 */
+  function versionOf(mid) {
+    var want = String(mid || "");
+    for (var i = 0; i < routeVersions.length; i++) {
+      if (String(routeVersions[i].message_id) === want) {
+        return { no: routeVersions[i].no, total: routeVersions.length, index: i };
+      }
+    }
+    return null;
+  }
+
+  /** 正在看的是第几版。``viewMid`` 为空 = 最新一版。 */
+  function currentVersion() {
+    if (viewMid) return versionOf(viewMid);
+    if (!routeVersions.length) return null;
+    var last = routeVersions.length - 1;
+    return { no: routeVersions[last].no, total: routeVersions.length, index: last };
+  }
+
+  /**
+   * 切到某一版路线（聊天气泡下的按钮、抽屉里的上一版/下一版都走这里）。
+   *
+   * 只换 ``loaded.routes`` 再重绘，**不重新加载整条会话**：版本之间差的只有
+   * 这一批产物，别的 tab 一个字都不会变。``lastRouteKey`` 清空是必须的 ——
+   * 两版的 ``artId`` 不同，理论上 dataKey 一定不同，但别让"数据没变"这条
+   * 捷径挡住一次人为的切换。
+   */
+  async function showVersion(mid) {
+    var convId = currentConv;
+    if (!convId) return;
+    if (!routeVersions.length) await loadVersions(convId);
+
+    var seq = ++loadSeq;
+    viewMid = String(mid || "");
+    var routes = await loadRouteBatch(convId, seq, viewMid);
+    if (seq !== loadSeq) return;
+
+    loaded.routes = routes;
+    lastRouteKey = "";
+    setTab("route");     // 内部 renderRouteLayer()，读的就是刚换上去的这一批
   }
 
   function clearDots() {
@@ -388,8 +479,13 @@
 
       var mode = MODE_ALIAS[String(p.mode || "").trim().toLowerCase()] || "driving";
       var key = mode + "|" + q5(f.lat) + "," + q5(f.lng) + "|" + q5(t.lat) + "," + q5(t.lng);
-      if (seen[key]) return;      // 模型重试会产生完全相同的段
-      seen[key] = true;
+      // 「同一段路」≠「同一个结果」。同起终点重新规划（换时间、改偏好）得到的
+      // 里程/耗时不一样，那是**另一块**要画的东西；只按端点去重会把它静默吃掉，
+      // 用户只看到"我说了改成地铁，图上却还是原来那条"。
+      // 真正该合并的只有一种：模型重试，内容逐字相同 —— 用内容指纹判它。
+      var sig = [p.distance_meters, p.duration_minutes, p.transfer_count, p.date].join("/");
+      if (seen[key + "#" + sig]) return;
+      seen[key + "#" + sig] = true;
 
       // 跨城段与市内段是两套里程口径（直线 vs 路网），必须分开：
       // 混在一起既会把 12 km 和 2100 km 加成一个数，也会让两边的串链互相干扰
@@ -554,9 +650,11 @@
   function renderRouteLayer() {
     var segs = routeSegments();
     lastSegs = segs;
-    var dataKey = segs.length
+    // 版本号进 dataKey：切版本时哪怕分段一模一样也得重绘 —— 选中态、班次缓存
+    // 都挂在这一批上，沿用上一批会画出"第 2 版的样子、第 1 版的高亮"。
+    var dataKey = (viewMid || "latest") + "@" + (segs.length
       ? segs.map(function (s) { return s.artId + "@" + s.key; }).join("|")
-      : "empty";
+      : "empty");
 
     if (window.RouteMap) {
       window.RouteMap.onStatus(routeStatus);
@@ -600,8 +698,12 @@
     var status = '<div class="route-status" id="route-status" hidden></div>';
 
     if (!segs.length) {
+      // 这一版清洗后一段都不剩（坐标坏了）：仍给出翻页，否则用户卡在空页上
+      // 回不去。有多版时必须展开抽屉，peek 高度会把版本条裁掉。
+      var emptySnap = routeVersions.length > 1 ? "half" : "peek";
       return bar +
-        '<div id="route-sheet" data-snap="peek" class="is-empty"><div class="grab"></div>' +
+        '<div id="route-sheet" data-snap="' + emptySnap + '" class="is-empty">' +
+        '<div class="grab"></div>' + verBarHtml() +
         '<div class="route-sum"><b>这一段对话还没有路线</b>' +
         '<span>说一句「从酒店到机场怎么走」</span></div></div>' +
         status;
@@ -646,11 +748,34 @@
     }).join("");
 
     return bar +
-      '<div id="route-sheet" data-snap="half"><div class="grab"></div>' +
+      '<div id="route-sheet" data-snap="half"><div class="grab"></div>' + verBarHtml() +
       '<div class="route-sum"><b>' + esc(segs.length + " 段") + "</b>" +
       "<span>" + esc(detail.join(" · ")) + "</span></div>" +
       '<div class="seg-list">' + cards + "</div></div>" +
       status;
+  }
+
+  /**
+   * 抽屉顶部的版本条：只有一版时不出现（那行字没有信息量，只占高度）。
+   *
+   *  编号用 ``no`` 而不是数组下标：两者平时相同，但 ``no`` 是服务端定的
+   *  "这条会话第几次规划"，重启、删消息都不该让它跳号。
+   *
+   *  箭头写成 HTML 实体 ``&#8249;``/``&#8250;``：源文件要能存成 cp936，
+   *  而 U+2039/U+203A 在 GBK 里没有码位（``test_console_encoding`` 拦得住）。
+   */
+  function verBarHtml() {
+    var total = routeVersions.length;
+    if (total < 2) return "";
+    var cur = currentVersion();
+    var no = cur ? cur.no : 1;
+    return '<div class="ver-bar">' +
+      '<button type="button" data-ver="-1" aria-label="上一版"' +
+      (no <= 1 ? " disabled" : "") + ">&#8249;</button>" +
+      "<span>第 " + no + " 版 / 共 " + total + " 版</span>" +
+      '<button type="button" data-ver="1" aria-label="下一版"' +
+      (no >= total ? " disabled" : "") + ">&#8250;</button>" +
+      "</div>";
   }
 
   /** 接驳那一段（`access` / `egress`）：里程与时长都可能缺，缺哪个就少写哪个。
@@ -757,6 +882,16 @@
         if (btn.dataset.act === "all") window.RouteMap.fitAll();
         if (btn.dataset.act === "me") window.RouteMap.locate();
         if (btn.dataset.act === "pick") window.RouteMap.startPick();
+      });
+    });
+    // 版本切换：按**次序**走，不按 no 加减 —— no 只是展示用的编号
+    $$("#route-overlay [data-ver]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var cur = currentVersion();
+        if (!cur) return;
+        var idx = cur.index + Number(btn.dataset.ver);
+        if (idx < 0 || idx >= routeVersions.length) return;
+        showVersion(routeVersions[idx].message_id);
       });
     });
     bindSheetDrag();
@@ -1161,6 +1296,9 @@
     setTab: setTab,
     showSources: showSources,
     renderTab: renderTab,
+    loadVersions: loadVersions,
+    showVersion: showVersion,
+    versionOf: versionOf,
   };
 
   init();

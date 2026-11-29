@@ -150,3 +150,99 @@ def test_route_sheet_placeholder_is_gray_too():
     block = _rule("#route-sheet.is-empty .route-sum b")
     assert "var(--muted)" in block
 
+
+
+# ----------------------------------------------------------------------
+# P4：气泡下的「查看路线」+ 版本切换
+# ----------------------------------------------------------------------
+
+CHAT_SRC = (ROOT / "webapp" / "chat.js").read_text(encoding="utf-8")
+
+
+def _fn(src: str, name: str, stop: str) -> str:
+    return src[src.index("function " + name): src.index(stop)]
+
+
+def test_route_button_comes_from_the_versions_table():
+    """入口挂在**消息**上，不挂在正文里。
+
+    正文是模型写的：它漏写一句、换个说法，「查看路线」就没了。产物已经入库，
+    按钮由版本表渲染，刷新页面也还在。
+    """
+    assert 'data-route="' in CHAT_SRC
+    assert "routeVer[m.id]" in CHAT_SRC
+    assert "路线已生成" in CHAT_SRC and "路线已更新" in CHAT_SRC
+
+
+def test_route_versions_are_loaded_before_rendering_messages():
+    """``message_done`` 不会为历史消息回放，按钮只能静态渲染出来。
+
+    所以打开会话时必须**先**拿到版本表再 ``renderMessages()``；反过来的话，
+    第一次进会话、以及刷新页面之后，两个气泡下面都是空的。
+    """
+    open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
+    assert open_inner.index("loadRouteVer") < open_inner.index("renderMessages()")
+
+
+def test_clicking_route_button_pushes_the_panel_before_switching():
+    """窄屏上面板是抽屉：先切版本、后面板才出来，等于往不可见的容器里渲染。"""
+    bind = _fn(CHAT_SRC, "bindMessageEvents", "  function scrollBottom")
+    assert bind.index("openPanel()") < bind.index("showVersion")
+
+
+def test_switch_version_forces_a_redraw():
+    """两版的分段可能一模一样（只换了顺序或细节），不能靠 dataKey 自然变化。"""
+    show = _fn(TABS, "showVersion", "  function clearDots")
+    assert 'lastRouteKey = ""' in show
+    assert "loaded.routes = routes" in show
+
+
+def test_version_number_enters_the_datakey():
+    """切版本时班次缓存、选中态都挂在 dataKey 上，不区分版本会画出混血图。"""
+    layer = _fn(TABS, "renderRouteLayer", "  function routeOverlayHtml")
+    assert '(viewMid || "latest")' in layer
+
+
+def test_version_bar_only_when_there_are_several_versions():
+    bar = _fn(TABS, "verBarHtml", "  /** 接驳那一段")
+    assert "total < 2" in bar
+    assert 'data-ver="-1"' in bar and 'data-ver="1"' in bar
+    assert "版 / 共 " in bar
+
+
+def test_dedup_uses_a_content_signature_not_endpoints_alone():
+    """同起终点重新规划会得到不同的里程/耗时，那是另一块要画的东西。
+
+    只按 ``mode|from|to`` 去重的话，"我说了改成地铁，图上却还是原来那条" ——
+    重规划被当成重复静默吃掉了。真正该合并的只有内容逐字相同的重试。
+    """
+    segs = _fn(TABS, "routeSegments", "  function interleaveCityCross")
+    assert "p.distance_meters" in segs.split("var sig =")[1].split(";")[0]
+    assert 'seen[key + "#" + sig]' in segs
+    assert "seen[key]" not in segs
+
+
+def test_opening_a_conversation_goes_back_to_the_newest_version():
+    """回看旧版只是临时视图。发一句新的再回来，停在旧版上会让人以为没生效。"""
+    load_fn = _fn(TABS, "load(", "    var list;")
+    assert 'viewMid = ""' in load_fn
+
+
+def test_route_cta_and_version_bar_have_styles():
+    """DOM 有了、样式没跟上 = 点了看不见（2026-11-26 右键菜单的原样翻版）。"""
+    assert "var(--brand)" in _rule(".route-cta button")
+    assert "display: inline-flex" in _rule(".route-cta button")
+    assert "place-items: center" in _rule("#route-sheet .ver-bar button")
+
+
+def test_version_table_is_fetched_only_once_per_open():
+    """打开一个会话只该请求一次 ``/route_versions``。
+
+    ``chat.js`` 为了渲染气泡按钮必须先取一次；Tabs 再取一次的话，Network 里
+    就是两条一模一样的 GET。所以 chat 把结果（或 Promise）交给 ``Tabs.load`` 复用。
+    """
+    open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
+    assert "Tabs.load(id, routeVers)" in open_inner
+
+    load_fn = _fn(TABS, "load(", "    var list;")
+    assert "seed === undefined" in load_fn

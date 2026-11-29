@@ -413,6 +413,21 @@ body.lb-open { overflow: hidden; }
 .img-fail::after { content: "图片暂时打不开"; font-size: 12px; color: var(--muted); }
 
 /* 元信息条 */
+/* 气泡下的「查看路线」。
+   做成描边胶囊而不是实心主按钮：一条回复里真正的重点是正文，这个只是入口，
+   实心蓝会和「发送」抢注意力。 */
+.route-cta { margin-top: 10px; }
+.route-cta button {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 7px 12px; border-radius: 10px;
+  border: 1px solid #bcd6fb; background: var(--brand-soft); color: var(--brand);
+  font: inherit; font-size: 12.5px; font-weight: 600;
+  cursor: pointer; transition: background .15s, border-color .15s;
+}
+.route-cta button:hover { background: #dbe9ff; border-color: var(--brand); }
+.route-cta button:active { transform: scale(.985); }
+.route-cta .arrow { font-style: normal; font-size: 15px; line-height: 1; }
+
 .meta-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
   margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line);
@@ -676,6 +691,23 @@ body.lb-open { overflow: hidden; }
 #route-sheet .grab:hover::before { background: var(--brand); width: 56px; }
 #route-sheet.dragging .grab { cursor: grabbing; }
 #route-sheet.dragging .grab::before { background: var(--brand); width: 56px; }
+/* 版本条：一次提问 = 一版，上一版/下一版在版本之间走。
+   常驻薄薄一行，超过一版才出现 —— 只有一版时这行字没有任何信息量。 */
+#route-sheet .ver-bar {
+  flex: 0 0 auto; display: flex; align-items: center; justify-content: center;
+  gap: 10px; padding: 0 14px 6px; font-size: 12px; color: var(--ink-2);
+  user-select: none;
+}
+#route-sheet .ver-bar button {
+  width: 26px; height: 26px; padding: 0; border-radius: 8px;
+  border: 1px solid var(--line); background: #fff; color: var(--ink-2);
+  font: inherit; font-size: 15px; line-height: 1; cursor: pointer;
+  display: grid; place-items: center;
+}
+#route-sheet .ver-bar button:not(:disabled):hover {
+  border-color: var(--brand); color: var(--brand);
+}
+#route-sheet .ver-bar button:disabled { opacity: .32; cursor: default; }
 /* 摘要那一行也能拖 —— 20px 的把手太窄，实测很难一次抓住 */
 #route-sheet .route-sum {
   flex: 0 0 auto; padding: 0 14px 8px;

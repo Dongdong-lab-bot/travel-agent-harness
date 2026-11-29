@@ -24,6 +24,9 @@
   var stickBottom = true;
   // message_id -> [photo]：模型漏贴 markdown 时的兜底图带（产物里已经有图）。
   var photoByMsg = {};
+  // message_id -> {no, total}：这条回复是第几次规划。有值就在气泡下挂
+  // 「查看路线」按钮 —— 只认**已经入库**的产物，所以它不会在流式过程中闪一下。
+  var routeVer = {};
 
   var TOOL_LABEL = {
     search: "搜索网页",
@@ -111,13 +114,16 @@
     setState(S.running ? "回复中" : "已就绪", !S.running);
     // 先取产物里的图再渲染，避免"先出文字、图带后补"造成的跳动。
     // 取不到就静默 —— 图带是增强，不能连累消息本身。
-    await loadPhotos(id);
+    // 版本表同理：气泡下的「查看路线」按钮是静态渲染的，晚一步就只剩正文。
+    // 取到的表顺手交给 Tabs：它本来也要这份数据，别再请求一遍。
+    var both = await Promise.all([loadPhotos(id), loadRouteVer(id)]);
+    var routeVers = both[1];
     renderMessages();
     window.Tabs.reset(conv.id);
     scrollBottom(true);
 
     connectStream(id, S.running);
-    await window.Tabs.load(id);
+    await window.Tabs.load(id, routeVers);
   }
 
   /** 服务器消息 + 本会话尚未确认的本地气泡；同一 id 只留一条。 */
@@ -171,6 +177,26 @@
         box.push(p);
       });
     });
+  }
+
+  /**
+   * 拉这条会话的"规划过几次"，用来给气泡挂按钮。
+   *
+   * **必须在 ``renderMessages()`` 之前**：按钮是静态渲染出来的，``message_done``
+   * 事件不会为历史消息回放。反过来说，只要产物已入库，刷新页面按钮也还在。
+   *
+   * 返回版本表本身（不只是往 ``routeVer`` 里灌一份拷贝）：调用方紧接着要
+   * ``Tabs.load(convId, 表)``，让它复用这一份，不要为同样的数据再发一次请求。
+   */
+  async function loadRouteVer(convId) {
+    routeVer = {};
+    if (!convId) return [];
+    var list = await window.Tabs.loadVersions(convId);
+    var total = (list || []).length;
+    (list || []).forEach(function (v) {
+      routeVer[v.message_id] = { no: v.no, total: total };
+    });
+    return list || [];
   }
 
   /** 产物里、但**正文没贴**的图，收进图集。贴过的不能再补一遍。 */
@@ -232,7 +258,27 @@
       body = window.Gallery.decorate(body, photoByMsg[m.id] || []);
     }
 
-    return '<div class="bubble-bot"><div class="body">' + body + "</div>" + metaBar(m) + "</div>";
+    return '<div class="bubble-bot"><div class="body">' + body + "</div>" +
+      routeCtaHtml(m) + metaBar(m) + "</div>";
+  }
+
+  /**
+   * 气泡下的「查看路线」。**挂在消息上，不挂在消息体里** —— 正文是模型写的，
+   * 它漏写、改写都不该让入口消失。
+   *
+   * 文案按"第几版"说：第一次是「已生成」，之后都是「已更新」。多版时补
+   * 「第 N/M 版」—— 用户点旧版时得知道自己在看哪一版，否则会以为"点错了"。
+   */
+  function routeCtaHtml(m) {
+    var v = routeVer[m.id];
+    if (!v) return "";
+    var head = v.no > 1 ? "路线已更新" : "路线已生成";
+    var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
+    return '<div class="route-cta"><button type="button" data-route="' + esc(m.id) + '">' +
+      // 箭头用实体：源文件必须能存成 cp936（中文 cmd 里不乱码），
+      // U+203A 这个字符在 GBK 里没有码位，写进去就编不出来
+      head + "，查看路线" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
+      "</button></div>";
   }
 
   function metaBar(m) {
@@ -451,10 +497,14 @@
     refreshTitle();
     setState("已就绪", true);
     renderMessages();
-    // 产物在 message_done 之前已经入库（runs.py 的顺序）：补一次图带再重渲染，
-    // 模型漏贴 markdown 时用户也不至于什么都看不到。
-    loadPhotos(S.currentId).then(renderMessages);
-    window.Tabs.load(S.currentId);
+    // 产物在 message_done 之前已经入库（runs.py 的顺序）：补一次图带、顺手刷新
+    // 版本表再重渲染 —— 这一轮刚规划出来的路线，按钮得挂在它自己的气泡下面。
+    // 版本表用 Promise 递下去：这里等不到结果，硬等会让"回复完"的瞬间慢一拍。
+    var verP = loadRouteVer(S.currentId);
+    Promise.all([loadPhotos(S.currentId), verP]).then(function () {
+      renderMessages();
+    });
+    window.Tabs.load(S.currentId, verP);
     window.App.loadConvs();
     scrollBottom();
   }
@@ -584,6 +634,14 @@
     $$("[data-sources]", root).forEach(function (el) {
       el.addEventListener("click", function () {
         window.Tabs.showSources(el.dataset.sources);
+      });
+    });
+    // 「查看路线」：先把面板推出来再切版本 —— 窄屏上面板是抽屉，
+    // 顺序反了会先渲染进一个不可见的容器。
+    $$("[data-route]", root).forEach(function (el) {
+      el.addEventListener("click", function () {
+        window.App.openPanel();
+        window.Tabs.showVersion(el.dataset.route);
       });
     });
   }
