@@ -739,6 +739,22 @@ body.lb-open { overflow: hidden; }
    必须一眼看出"这趟车按当前接驳时间是赶不上的"。 */
 .seg-card.miss { box-shadow: inset 3px 0 0 var(--danger); }
 .seg-card.miss .seg-meta { color: var(--danger); }
+/* 卡片是 div[role=button]（里面要放方案 chip，按钮不能嵌套按钮）：
+   键盘聚焦时给个和悬停同级的反馈，别让 Tab 键走到这里像没反应 */
+.seg-card:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+/* 方案 chip：一段公交可能带回 2~3 套走法，选中的那套地图上是满色，
+   其余压淡。chip 直接放在卡片里，点它不展开卡片（P6 才做逐步骤） */
+.seg-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.seg-opt {
+  padding: 3px 9px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--line); background: #fff; color: var(--muted);
+  font: inherit; font-size: 11.5px; line-height: 1.6;
+}
+.seg-opt:hover { border-color: #bcd6fb; color: var(--brand); }
+.seg-opt.on {
+  border-color: var(--brand); background: var(--brand-soft);
+  color: var(--brand); font-weight: 600;
+}
 .seg-mode { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
 .seg-mode::before {
   content: ""; width: 14px; flex: none;

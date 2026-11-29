@@ -246,3 +246,63 @@ def test_version_table_is_fetched_only_once_per_open():
 
     load_fn = _fn(TABS, "load(", "    var list;")
     assert "seed === undefined" in load_fn
+
+
+# ----------------------------------------------------------------------
+# P5：方案 chip（卡片里放按钮，所以卡片必须是 div）
+# ----------------------------------------------------------------------
+
+def test_seg_card_is_a_div_so_buttons_can_nest():
+    """``<button>`` 里放 ``<button>`` 是非法嵌套：浏览器会把内层丢出去，
+    chip 点了没反应、或者把整张卡片触发一遍。"""
+    assert '<div class="seg-card" role="button" tabindex="0" data-seg="' in TABS
+    assert '<button type="button" class="seg-card"' not in TABS
+    assert ".seg-card:focus-visible" in CSS, "换成 div 就没有原生键盘聚焦反馈了"
+
+
+def test_option_chips_only_when_there_are_several():
+    assert "opts.length < 2" in TABS
+    assert 'data-opt="' in TABS and "方案" in TABS
+
+
+def test_chip_click_does_not_bubble_into_the_card():
+    """外层卡片的 click 是"选中这一段"。不拦住的话，点 chip 等于点了两下。"""
+    bind = _fn(TABS, "bindRouteOverlay", "  function selectSeg")
+    assert "ev.stopPropagation()" in bind
+    assert "selectOption(i, v)" in bind
+
+
+def test_chip_state_uses_aria_pressed():
+    """选中态不能只靠颜色 —— 深色底、色弱、读屏都要能分辨。"""
+    assert 'aria-pressed="' in TABS
+    assert 'class="seg-opt' in TABS
+
+
+# ----------------------------------------------------------------------
+# P5：方案 chip（卡片里放按钮，所以卡片必须是 div）
+# ----------------------------------------------------------------------
+
+def test_seg_card_is_a_div_so_buttons_can_nest():
+    """``<button>`` 里放 ``<button>`` 是非法嵌套：浏览器会把内层丢出去，
+    chip 点了没反应、或者把整张卡片触发一遍。"""
+    assert '<div class="seg-card" role="button" tabindex="0" data-seg="' in TABS
+    assert '<button type="button" class="seg-card"' not in TABS
+    assert ".seg-card:focus-visible" in CSS, "换成 div 就没有原生键盘聚焦反馈了"
+
+
+def test_option_chips_only_when_there_are_several():
+    assert "opts.length < 2" in TABS
+    assert 'data-opt="' in TABS and "方案" in TABS
+
+
+def test_chip_click_does_not_bubble_into_the_card():
+    """外层卡片的 click 是"选中这一段"。不拦住的话，点 chip 等于点了两下。"""
+    bind = _fn(TABS, "bindRouteOverlay", "  function selectSeg")
+    assert "ev.stopPropagation()" in bind
+    assert "selectOption(i, v)" in bind
+
+
+def test_chip_state_uses_aria_pressed():
+    """选中态不能只靠颜色 —— 深色底、色弱、读屏都要能分辨。"""
+    assert 'aria-pressed="' in TABS
+    assert 'class="seg-opt' in TABS

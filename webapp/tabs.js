@@ -500,6 +500,9 @@
         mode: mode,
         // 公交段带上换乘链：卡片据此画出与地图逐段一致的色条（见 legChain 注释）
         legs: mode === "transit" ? legChain(p.segments) : null,
+        // 同一段可能有好几套走法（腾讯一次返回 2~3 条）。少于两套不给 chip ——
+        // 只有一个选项的"选择"是噪音。
+        opts: mode === "transit" ? optList(p) : null,
         scope: isCross ? "cross" : "city",
         from: { name: p.from.name || "起点", lat: Number(f.lat), lng: Number(f.lng) },
         to: { name: p.to.name || "终点", lat: Number(t.lat), lng: Number(t.lng) },
@@ -519,6 +522,28 @@
     // 段数组顺序就是地图与卡片的渲染顺序（data-seg 索引与 tripOf(i) 保持一致），
     // 所以这里要把"进站前 → 跨城 → 出站后"拼对，不能简单市内在前、跨城在后。
     return interleaveCityCross(city, cross);
+  }
+
+  /** 一段公交的几套走法：第一套取自顶层（主方案），其余来自 `alternatives`。
+   *
+   *  顺序必须与几何的 `options` 一致（都按腾讯返回的 routes 顺序），
+   *  否则会出现"点方案 2、地图画方案 3"。两边都源自同一次 direction 请求。
+   *  只有一套时返回 `null` —— 卡片上不出现 chip。
+   */
+  function optList(p) {
+    function one(a, distance, duration) {
+      return {
+        // 与分段卡的 km 用同一个换算：米 -> 一位小数的公里
+        km: distance ? Math.round(distance / 100) / 10 : null,
+        minutes: duration != null ? duration : null
+      };
+    }
+    var list = [one(p, p.distance_meters, p.duration_minutes)];
+    (p.alternatives || []).forEach(function (a) {
+      if (!a) return;
+      list.push(one(a, a.distance_meters, a.duration_minutes));
+    });
+    return list.length > 1 ? list : null;
   }
 
   /**
@@ -738,13 +763,14 @@
       var legs = s.legs;
       var label = (legs && legLabel(legs)) || MODE_CN[s.mode] || s.mode;
       var tint = legs ? legTint(legs) : "";
-      return '<button type="button" class="seg-card" data-seg="' + i + '">' +
+      return '<div class="seg-card" role="button" tabindex="0" data-seg="' + i + '">' +
         '<span class="seg-mode ' + s.mode + (legs ? " has-legs" : "") + '"' +
         (tint ? ' style="color:' + tint + '"' : "") + ">" +
         legBar(legs) + esc(label) + esc(mins) + "</span>" +
         '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
         '<div class="seg-meta">' + segMetaHtml(s, i) + "</div>" +
-        "</button>";
+        optsHtml(s.opts) +
+        "</div>";
     }).join("");
 
     return bar +
@@ -755,9 +781,26 @@
       status;
   }
 
-  /**
-   * 抽屉顶部的版本条：只有一版时不出现（那行字没有信息量，只占高度）。
+  /** 方案 chip：「方案1 · 8.8 km · 50 分钟」。第一套默认亮（地图上也画成满色）。
    *
+   *  里程必须带上：同一条路上两套方案时长常常一样（实测 50/50/35 分钟），
+   *  只写时长会出现两个一模一样的「方案1 · 50 分钟」，用户没法分辨该点哪个。 */
+  function optsHtml(opts) {
+    if (!opts || opts.length < 2) return "";
+    return '<div class="seg-opts" role="group" aria-label="可选方案">' +
+      opts.map(function (o, v) {
+        var bits = [];
+        if (o.km != null) bits.push(o.km + " km");
+        if (o.minutes != null) bits.push(Math.round(o.minutes) + " 分钟");
+        return '<button type="button" class="seg-opt' + (v === 0 ? " on" : "") +
+          '" data-opt="' + v + '" aria-pressed="' + (v === 0 ? "true" : "false") + '">' +
+          "方案" + (v + 1) + esc(bits.length ? " · " + bits.join(" · ") : "") + "</button>";
+      }).join("") +
+      "</div>";
+  }
+
+  /**
+   * 抽屉顶部的版本条：只有一版时不出现（那行字没有信息量，只占高度）。   *
    *  编号用 ``no`` 而不是数组下标：两者平时相同，但 ``no`` 是服务端定的
    *  "这条会话第几次规划"，重启、删消息都不该让它跳号。
    *
@@ -871,9 +914,39 @@
   }
 
   function bindRouteOverlay() {
-    $$("#route-overlay .seg-card").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        selectSeg(Number(btn.dataset.seg));
+    $$("#route-overlay .seg-card").forEach(function (card) {
+      card.addEventListener("click", function () {
+        selectSeg(Number(card.dataset.seg));
+      });
+      // 卡片从 <button> 换成 div[role=button]（里面要放 chip，按钮不能嵌套），
+      // 键盘行为得自己补回来
+      card.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        ev.preventDefault();
+        selectSeg(Number(card.dataset.seg));
+      });
+    });
+    // 方案 chip：只换这一段的高亮和地图上的线，**不重绘抽屉** ——
+    // 重绘会丢滚动位置，用户手指还停在卡片上，卡片却跳回顶部
+    $$("#route-overlay .seg-opt").forEach(function (btn) {
+      btn.addEventListener("click", function (ev) {
+        // 不停下来，外层卡片的 click 会再触发一次"选中这一段"
+        ev.stopPropagation();
+        var card = btn.closest(".seg-card");
+        if (!card) return;
+        var i = Number(card.dataset.seg);
+        var v = Number(btn.dataset.opt) || 0;
+
+        var sibs = card.querySelectorAll(".seg-opt");
+        for (var k = 0; k < sibs.length; k++) {
+          var on = sibs[k] === btn;
+          sibs[k].classList.toggle("on", on);
+          sibs[k].setAttribute("aria-pressed", on ? "true" : "false");
+        }
+
+        // 先让这张卡进入选中态（其他段压淡），再切方案（把视野跟到这套上）
+        if (!card.classList.contains("on")) selectSeg(i);
+        if (window.RouteMap) window.RouteMap.selectOption(i, v);
       });
     });
     $$("#route-overlay [data-act]").forEach(function (btn) {

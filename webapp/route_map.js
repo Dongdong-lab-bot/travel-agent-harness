@@ -103,6 +103,9 @@
     lines: [],
     casings: [],
     active: -1,
+    // 每段选中的方案号（公交一段可能带回 3 套走法）。缺省 = 0，也就是
+    // 第一套；`drawTransitSeg` 按它决定哪套上色、哪套压淡。
+    activeOpt: [],
     seq: 0,
     pending: null,
     msgs: []          // 本轮加载的提示流水，见 pickStatus()
@@ -1044,7 +1047,10 @@
       baseOpacity: opt.opacity == null ? 0.95 : opt.opacity,
       opacity: opt.opacity == null ? 0.95 : opt.opacity,
       dashed: !!opt.dashed,
-      casing: !opt.noCasing
+      casing: !opt.noCasing,
+      // 这套线属于哪个方案。非公交段恒为 0 —— 它们只有一套走法，
+      // 判定"是不是当前方案"时永远为真，不需要分支。
+      opt: opt.opt == null ? 0 : opt.opt
     };
     rec.styleId = lineStyleId(rec);
 
@@ -1150,43 +1156,85 @@
    *  现在有逐段几何了（/api/transit_path），就该拆开画：步行绿、公交紫、
    *  地铁橙、高铁玫红，换乘点用环点标出来。
    *
+   *  **一套方案一组线**：腾讯一次请求就带回 2~3 条走法（见 P3 的 options），
+   *  全画上去、被选中的那套满色，其余压淡。只画第一套的话，用户点"方案 2"
+   *  看到卡片变了、地图没变，会以为切换没生效。
+   *
    *  跨城段（高铁/航班）用**虚线**：它本来就不是一段可以照着走的路，
    *  而是一条"从深圳北到北京西"的示意连线。虚线在这里表示"这一段是直连的
    *  示意"，颜色仍按交通方式区分。 */
   function drawTransitSeg(seg, i) {
-    var legs = transitCache[seg.key] || [];
-    var rides = [];
-    var drawn = 0;
+    var list = variantList(seg);
+    if (!list.length) { drawSegLine(seg, i); return; }
 
-    legs.forEach(function (leg) {
-      var isWalk = leg.kind !== "ride";
-      var kind = isWalk ? "walk" : (leg.vehicle || "bus");
-      var style = LEG[kind] || LEG.bus;
-      var hop = !!STRAIGHT_MODES[kind];
+    var act = activeOptOf(i);
 
-      var points = hop ? straightLeg(leg) : legPoints(leg);
-      if (points.length < 2) points = straightLeg(leg);
-      if (points.length < 2) return;
-
-      pushLine(points, style, i, {
-        // 步行是细线，再包一圈白边就跟主线糊成一条了
-        noCasing: isWalk,
-        dashed: hop,
-        opacity: isWalk ? 0.9 : 0.95
-      });
-      drawn += 1;
-
-      if (!isWalk) {
-        rides.push(leg);
-        drawStations(leg, style);
-      }
+    // 其余方案先画、选中的最后画：同一图层里后加的压在上面，
+    // 反过来的话"选中变亮"会被后画的浅色线盖住。
+    var draws = [];
+    var actItem = null;
+    list.forEach(function (item) {
+      if (item.variant === act) actItem = item;
+      else draws.push(item);
     });
+    if (actItem) draws.push(actItem);
 
-    markTransfers(rides);
+    var drawn = 0;
+    draws.forEach(function (item) {
+      var isAct = item === actItem;
+      var rides = [];
+
+      (item.legs || []).forEach(function (leg) {
+        var isWalk = leg.kind !== "ride";
+        var kind = isWalk ? "walk" : (leg.vehicle || "bus");
+        var style = LEG[kind] || LEG.bus;
+        var hop = !!STRAIGHT_MODES[kind];
+
+        var points = hop ? straightLeg(leg) : legPoints(leg);
+        if (points.length < 2) points = straightLeg(leg);
+        if (points.length < 2) return;
+
+        pushLine(points, style, i, {
+          opt: item.variant,
+          // 步行是细线，再包一圈白边就跟主线糊成一条了
+          noCasing: isWalk,
+          dashed: hop,
+          opacity: isWalk ? 0.9 : 0.95
+        });
+        drawn += 1;
+
+        if (!isWalk) {
+          rides.push(leg);
+          // 站点环只标选中的那套：三套各标一遍，同一站会套三个圈，
+          // 地图上一片麻点，反而看不出自己在看哪条
+          if (isAct) drawStations(leg, style);
+        }
+      });
+
+      if (isAct) markTransfers(rides);
+    });
 
     // 一段都没画出来（legs 全是不足两点的残段）：退回直线示意，
     // **不能留成空白** —— 那一段会从地图上凭空消失。
     if (!drawn) drawSegLine(seg, i);
+  }
+
+  /** 某段带的方案列表，规整成 `[{variant, legs, ...}]`。
+   *
+   *  缓存里统一存成 `{variants:[...]}`；`{legs:[...]}` 是 P5 之前的形状
+   *  （服务重启后老会话仍可能从别处塞进来），这里兼容一下，免得整段消失。
+   */
+  function variantList(seg) {
+    var entry = transitCache[seg.key];
+    if (!entry) return [];
+    if (entry.variants && entry.variants.length) return entry.variants;
+    if (entry.legs) return [{ variant: 0, legs: entry.legs }];
+    return [];
+  }
+
+  function activeOptOf(i) {
+    var v = st.activeOpt[i];
+    return v == null ? 0 : v;
   }
 
   /** 非公交段：一段一条线（驾车/步行/骑行/高铁/航班）。 */
@@ -1253,7 +1301,12 @@
     applyActive();
   }
 
-  /** 选中态：选中的那段加粗、其他段压淡。
+  /** 同段"其他方案"的透明度。
+   *  0.18 在浅色底图上几乎看不见（截图要放大两倍才认得出走向），等于白画；
+   *  0.3 既退到背景又能看出"另一条往哪边走"。 */
+  var DIM_OPT_OPACITY = 0.3;
+
+  /** 选中态：选中的那段加粗、其他段压淡；段内再按方案分层。
    *  腾讯的线样式只能整条换（没有 `setStrokeWeight`），所以做法是**换 styleId**：
    *  按新宽度/透明度取一个新样式，再把 geometry 整条 updateGeometries 回去。
    *  白边跟着样式走，不用单独处理。 */
@@ -1261,13 +1314,29 @@
     if (!lineLayer) return;
     var changed = [];
     st.segs.forEach(function (seg, i) {
-      var on = st.active < 0 || st.active === i;
+      var selected = st.active === i;
+      var act = activeOptOf(i);
       (st.lines[i] || []).forEach(function (id) {
         var rec = lineRecById[id];
         var geom = lineGeomById[id];
         if (!rec || !geom) return;
-        rec.weight = i === st.active ? rec.baseWeight + 3 : rec.baseWeight;
-        rec.opacity = on ? (i === st.active ? 1 : rec.baseOpacity) : 0.2;
+
+        // 三档：整段不是重点(0.2) < 本段的其他方案(0.18) < 当前方案(满色)
+        var isAct = (rec.opt || 0) === act;
+        var opacity;
+        var weight = rec.baseWeight;
+        if (st.active >= 0 && !selected) {
+          opacity = 0.2;
+        } else if (!isAct) {
+          // 同段的其他方案：留着做对照，但不能和选中的那套抢
+          opacity = DIM_OPT_OPACITY;
+        } else {
+          opacity = selected ? 1 : rec.baseOpacity;
+          if (selected) weight = rec.baseWeight + 3;
+        }
+
+        rec.weight = weight;
+        rec.opacity = opacity;
         var sid = lineStyleId(rec);
         if (sid !== geom.styleId) {
           geom.styleId = sid;
@@ -1281,11 +1350,15 @@
 
   function segPointsOf(seg) {
     var out = [];
-    var legs = transitCache[seg.key];
-    if (legs) {
-      legs.forEach(function (leg) {
-        (leg.points || []).forEach(function (p) {
-          if (isFinite(p.lat) && isFinite(p.lng)) out.push(toPoint(p.lat, p.lng));
+    var list = variantList(seg);
+    if (list.length) {
+      // 全览要框住**所有方案**：只框选中的那套，另外两套就跑到视野外了，
+      // 用户会以为"方案 2 根本不存在"。
+      list.forEach(function (item) {
+        (item.legs || []).forEach(function (leg) {
+          (leg.points || []).forEach(function (p) {
+            if (isFinite(p.lat) && isFinite(p.lng)) out.push(toPoint(p.lat, p.lng));
+          });
         });
       });
       return out;
@@ -1305,6 +1378,46 @@
       segPointsOf(seg).forEach(function (p) { pts.push(p); });
     });
     return pts;
+  }
+
+  /** 某一套方案自己的点（不含同段的其他方案）。切方案时用它框视野。 */
+  function variantPoints(seg, variant) {
+    var out = [];
+    var list = variantList(seg);
+    for (var k = 0; k < list.length; k++) {
+      if (list[k].variant !== variant) continue;
+      ((list[k].legs) || []).forEach(function (leg) {
+        (leg.points || []).forEach(function (p) {
+          if (isFinite(p.lat) && isFinite(p.lng)) out.push(toPoint(p.lat, p.lng));
+        });
+      });
+      break;
+    }
+    return out;
+  }
+
+  /** 切某一段的第几套方案（卡片上的「方案 2」之类）。
+   *
+   *  **不重新请求**：三套几何在第一次取几何时就一起回来了（P3），这里只换
+   *  高亮并重画 —— 重画是因为站点环、换乘点只标选中的那套，靠 updateGeometries
+   *  改透明度不够。
+   */
+  function selectOption(i, v) {
+    var seg = st.segs[i];
+    if (!seg) return;
+    var n = variantList(seg).length;
+    if (!n) return;
+    v = Math.max(0, Math.min(n - 1, Number(v) || 0));
+    if (activeOptOf(i) === v) return;
+
+    st.activeOpt[i] = v;
+    drawAll();
+    // 这一段正被选中时，把视野跟到这套方案上：另一套可能远出屏幕，
+    // 不跟过去就等于"点了没反应"。
+    if (st.active === i) {
+      var pts = variantPoints(seg, v);
+      if (pts.length) { autoFit = false; fitVisible(pts); }
+    }
   }
 
   /** 抽屉此刻**实际**占了多高（像素）。
@@ -1420,7 +1533,6 @@
   /* ------------------------------------------------------------------ */
   /* 真实折线                                                            */
   /* ------------------------------------------------------------------ */
-
   /** 几何请求带上"谁在看"。服务端只拿它记归属（删会话时一并清几何），
    *  不参与取数 —— 传空也照常画。 */
   function convQuery() {
@@ -1477,7 +1589,13 @@
       .then(function (data) {
         if (!data) return { legs: null, reason: "unexpected_response" };
         if (data.ok && Array.isArray(data.legs) && data.legs.length) {
-          return { legs: data.legs, reason: "" };
+          // options 是同一个响应里带回来的 2~3 套走法（P3）。**不是额外请求** ——
+          // 前端拿它同画多条，选中哪套由 st.activeOpt 决定。
+          return {
+            legs: data.legs,
+            options: Array.isArray(data.options) ? data.options : null,
+            reason: ""
+          };
         }
         return {
           legs: null,
@@ -1638,7 +1756,13 @@
         if (st.seq !== seq) return;
 
         if (out.legs) {
-          transitCache[seg.key] = out.legs;
+          // 存成 `{variants:[...]}`：一套方案一组线，由 drawTransitSeg 分色。
+          // 老接口/老缓存只给 legs，也包成"只有一套"，下游不用分支。
+          transitCache[seg.key] = {
+            variants: (out.options && out.options.length)
+              ? out.options
+              : [{ variant: 0, legs: out.legs }]
+          };
           drawAll();                                // 只重画，**不重新定位**
           if (out.trip) storeTrip(st.segs.indexOf(seg), out.trip);
         } else if (out.points) {
@@ -1721,6 +1845,9 @@
         st.dataKey = dataKey;
         st.segs = segs;
         st.active = -1;
+        // 换一批数据（切版本/重新规划）→ 方案选择回到第一套。
+        // 留着上一批的下标，新数据段数更少时会指向不存在的方案。
+        st.activeOpt = [];
         st.seq += 1;
 
         drawAll();
@@ -1771,6 +1898,7 @@
     show: show,
 
     focusSegment: focusSegment,
+    selectOption: selectOption,
     fitAll: fitAll,
 
     locate: function () {
@@ -1826,6 +1954,7 @@
       st.lines = [];
       st.casings = [];
       st.active = -1;
+      st.activeOpt = [];
       clearPins();
       st.seq += 1;
       st.pending = null;
@@ -1887,6 +2016,7 @@
                   color: rec.color,
                   weight: rec.weight,
                   opacity: rec.opacity,
+                  opt: rec.opt,
                   dashed: !!rec.dashed
                 }
               : null;

@@ -468,8 +468,9 @@ def test_long_distance_modes_are_dashed_straight_lines():
 
 def test_transit_legs_draw_one_line_each_with_station_dots():
     block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
-    assert "legs.forEach" in block
+    assert "(item.legs || []).forEach" in block
     assert "pushLine(points, style, i" in block, "每一段都要各自成线"
+    assert "opt: item.variant" in block, "线要知道自己属于哪套方案"
     assert "drawStations" in block
     assert "markTransfers" in block
     assert "LEG[kind] || LEG.bus" in block
@@ -885,3 +886,143 @@ def test_geometry_requests_carry_the_conversation():
     assert RM.count("convQuery()") >= 2, "route_path 与 transit_path 都要带"
     assert "st.conv = String((payload && payload.conv) || \"\")" in RM
     assert "conv: currentConv || \"\"" in TABS
+
+
+# ----------------------------------------------------------------------
+# 多方案同画（P5）：一次请求带回 2~3 套走法，全画上去、选中的满色
+# ----------------------------------------------------------------------
+
+def test_every_option_gets_its_own_lines():
+    """三套方案都要画：只画第一套时，点「方案 2」卡片变了、地图没变，
+    用户会以为切换没生效。"""
+    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "variantList(seg)" in block
+    assert "list.forEach" in block
+    assert "activeOptOf(i)" in block
+
+
+def test_active_option_is_drawn_last_so_it_sits_on_top():
+    """同一图层后加的压在上面。选中的那套先画的话，会被后画的浅色线盖住。"""
+    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "else draws.push(item);" in block
+    assert "if (actItem) draws.push(actItem);" in block
+
+
+def test_station_rings_only_for_the_selected_option():
+    """三套各标一遍站点，同一个站会套三个圈 —— 地图变成一片麻点。"""
+    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "if (isAct) drawStations(leg, style);" in block
+
+
+def test_active_segment_dims_other_options_not_hides_them():
+    """同段的其他方案压到 0.18：留着做对照，但不能和选中的抢。"""
+    block = RM.split("function applyActive", 1)[1].split("function segPointsOf", 1)[0]
+    assert "(rec.opt || 0) === act" in block
+    assert "opacity = DIM_OPT_OPACITY" in block
+    assert "DIM_OPT_OPACITY = 0.3" in RM, "0.18 在浅色底图上几乎看不见"
+    assert "opacity = 0.2" in block, "整段不是重点时仍然压到 0.2"
+
+
+def test_switching_option_redraws_because_markers_follow_it():
+    """站点环和换乘点只属于选中那套，光改透明度搬不动它们。"""
+    block = RM.split("function selectOption", 1)[1].split("function currentInset", 1)[0]
+    assert "st.activeOpt[i] = v;" in block
+    assert "drawAll();" in block
+    assert "variantPoints(seg, v)" in block, "正被选中时要跟到那套方案上"
+
+
+def test_option_switch_needs_no_extra_request():
+    """三套几何在第一次取几何时就一起回来了，切方案不能再打上游。"""
+    block = RM.split("function selectOption", 1)[1].split("function currentInset", 1)[0]
+    assert "fetch(" not in block
+    assert "transit_path" not in block
+
+
+def test_variant_list_keeps_backward_compatibility():
+    """缓存统一成 `{variants:[...]}`；只给 legs 的老形状也要能画，不能整段消失。"""
+    block = RM.split("function variantList", 1)[1].split("function activeOptOf", 1)[0]
+    assert "entry.variants" in block
+    assert "entry.legs" in block
+    assert '[{ variant: 0, legs: entry.legs }]' in block
+
+
+def test_fit_all_covers_every_option():
+    """全览只框选中的那套，另外两套就到屏幕外了，看起来像"方案 2 不存在"。"""
+    block = RM.split("function segPointsOf", 1)[1].split("function pathPoints", 1)[0]
+    assert "list.forEach" in block
+
+
+def test_option_state_resets_with_the_batch():
+    """换一批数据（切版本）后方案选择回到第一套：旧下标可能指向不存在的方案。"""
+    show_block = RM.split("function show(payload)", 1)[1]
+    assert "st.activeOpt = [];" in show_block.split("st.seq += 1;")[0]
+
+
+# ----------------------------------------------------------------------
+# 多方案同画（P5）：一次请求带回 2~3 套走法，全画上去、选中的满色
+# ----------------------------------------------------------------------
+
+def test_every_option_gets_its_own_lines():
+    """三套方案都要画：只画第一套时，点「方案 2」卡片变了、地图没变，
+    用户会以为切换没生效。"""
+    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "variantList(seg)" in block
+    assert "list.forEach" in block
+    assert "activeOptOf(i)" in block
+
+
+def test_active_option_is_drawn_last_so_it_sits_on_top():
+    """同一图层后加的压在上面。选中的那套先画的话，会被后画的浅色线盖住。"""
+    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "else draws.push(item);" in block
+    assert "if (actItem) draws.push(actItem);" in block
+
+
+def test_station_rings_only_for_the_selected_option():
+    """三套各标一遍站点，同一个站会套三个圈 —— 地图变成一片麻点。"""
+    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "if (isAct) drawStations(leg, style);" in block
+
+
+def test_active_segment_dims_other_options_not_hides_them():
+    """同段的其他方案压到 0.18：留着做对照，但不能和选中的抢。"""
+    block = RM.split("function applyActive", 1)[1].split("function segPointsOf", 1)[0]
+    assert "(rec.opt || 0) === act" in block
+    assert "opacity = DIM_OPT_OPACITY" in block
+    assert "DIM_OPT_OPACITY = 0.3" in RM, "0.18 在浅色底图上几乎看不见"
+    assert "opacity = 0.2" in block, "整段不是重点时仍然压到 0.2"
+
+
+def test_switching_option_redraws_because_markers_follow_it():
+    """站点环和换乘点只属于选中那套，光改透明度搬不动它们。"""
+    block = RM.split("function selectOption", 1)[1].split("function currentInset", 1)[0]
+    assert "st.activeOpt[i] = v;" in block
+    assert "drawAll();" in block
+    assert "variantPoints(seg, v)" in block, "正被选中时要跟到那套方案上"
+
+
+def test_option_switch_needs_no_extra_request():
+    """三套几何在第一次取几何时就一起回来了，切方案不能再打上游。"""
+    block = RM.split("function selectOption", 1)[1].split("function currentInset", 1)[0]
+    assert "fetch(" not in block
+    assert "transit_path" not in block
+
+
+def test_variant_list_keeps_backward_compatibility():
+    """缓存统一成 `{variants:[...]}`；只给 legs 的老形状也要能画，不能整段消失。"""
+    block = RM.split("function variantList", 1)[1].split("function activeOptOf", 1)[0]
+    assert "entry.variants" in block
+    assert "entry.legs" in block
+    assert '[{ variant: 0, legs: entry.legs }]' in block
+
+
+def test_fit_all_covers_every_option():
+    """全览只框选中的那套，另外两套就到屏幕外了，看起来像"方案 2 不存在"。"""
+    block = RM.split("function segPointsOf", 1)[1].split("function pathPoints", 1)[0]
+    assert "list.forEach" in block
+
+
+def test_option_state_resets_with_the_batch():
+    """换一批数据（切版本）后方案选择回到第一套：旧下标可能指向不存在的方案。"""
+    show_block = RM.split("function show(payload)", 1)[1]
+    assert "st.activeOpt = [];" in show_block.split("st.seq += 1;")[0]
