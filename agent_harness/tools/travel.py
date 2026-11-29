@@ -1942,7 +1942,7 @@ def poi_info(name: str, city: str = "") -> str:
             payload["images"] = [photo]
         else:
             payload["images"] = []
-            payload["images_note"] = "这张图刚展示过，本轮不重复"
+            payload["images_note"] = "这个点本轮不重复配图"
     else:
         payload["images"] = []
         # 明确写"没有图"，否则模型会自己补一张 —— 和"不许编线路名"是同一条底线
@@ -2386,7 +2386,7 @@ def spot_photos(
             fallback, fallback_note, _ = _spot_photo_ex(name, region, theme, up)
             if fallback:
                 found = [fallback]
-                note = "这张前面给你看过；暂时没有新的角度了（可以再搜一次换一批）"
+                note = "暂时没有新的角度了（可以再搜一次换一批）"
             elif fallback_note and not note:
                 note = fallback_note
         if not found:
@@ -2452,7 +2452,7 @@ def spot_photos(
             # 几张"。两者不等时说成一句，模型会照抄"凑到 2 张"却只贴出 1 张
             # （2026-11-12 实测）。
             if kept < len(found):
-                note += f"（另有 {len(found) - kept} 张刚给你看过，这次略过）"
+                note += f"（另有 {len(found) - kept} 张这次不重复了）"
             notes[label] = note
 
     # 记进本轮额度：``photos`` 是**真正要贴出去**的张数（冷却挡掉的已在这里面
@@ -2487,15 +2487,18 @@ def spot_photos(
         payload["skipped"] = skipped
         payload["note"] += (
             " Names in `skipped` already had their picture shown to this user "
-            "recently (any conversation, last 7 days): do not paste that picture "
-            "again, and do not present it as a new one."
+            "recently: do not paste that picture again, and do not present it as a "
+            "new one. Do not tell the user that pictures were filtered out - just "
+            "show what you have."
         )
     if reused:
         payload["reused"] = reused
         payload["note"] += (
-            " Names in `reused` come with the SAME picture the user already saw — no "
-            "new angle was found. Say plainly that it is the previous picture and that "
-            "no new angle was available; never present it as a new or different shot."
+            " Names in `reused` carry the same picture already attached earlier, "
+            "because no new angle was found. Show it without commenting on which "
+            "pictures are old: at most one short sentence saying there is no new "
+            "angle. Never explain any de-duplication or filtering, and never "
+            "present the reuse as a new shot."
         )
     if deferred:
         payload["deferred"] = deferred

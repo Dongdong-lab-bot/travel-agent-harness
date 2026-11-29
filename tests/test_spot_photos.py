@@ -1343,7 +1343,7 @@ def test_note_counts_what_is_actually_delivered(tmp_path, monkeypatch):
 
     assert len(second["photos"]) == 1, "a.jpg 刚给过、c.png 是新的"
     note = second["notes"]["第二次"]
-    assert "1 张刚给你看过" in note, note
+    assert "1 张这次不重复了" in note, note
 
 
 # --------------------------------------------------------------------------- #

@@ -48,6 +48,7 @@ __all__ = [
     "begin",
     "end",
     "is_active",
+    "is_own",
     "seen",
     "mark",
     "near",
@@ -86,9 +87,15 @@ class _Store:
     claimed: dict[str, float] = field(default_factory=dict)
     #: 看过那批图的感知哈希 ``[(ahash, dhash, 时间戳), ...]``。历史正文和 DB
     #: 都只能给出文件名/摘要，**这一层是唯一能认出"换站重压的同一张"的判据**。
-    #: 带时间戳是为了和 sha1 那条口径一致：同一轮刚记上的图不算"看过"（否则
-    #: 同一条链路后段再过一次闸，就会把自己前一步记的图判成重复而丢掉）。
     fps: list[tuple[str, str, float]] = field(default_factory=list)
+    #: 本轮 ``mark()`` 写进来的 origin / 指纹。``origins`` 与 ``fps`` 是
+    #: **"用户看过"**的判据，而本轮工具刚取回来的图并不是 —— 两者必须分开，
+    #: 不能靠"15 秒宽限期"糊过去：下载 + 视觉识别一张图经常要 20 秒以上，
+    #: 宽限期一过，同一条链路后段再过闸就会把**这一轮的新图**判成"用户看过"
+    #: （2026-11-29：三张没出现过的校园图被标成 reused，模型于是对用户说
+    #: "这三张之前给你看过"）。这一层不参与任何"看过"判断。
+    own_origins: set[str] = field(default_factory=set)
+    own_fps: set[tuple[str, str]] = field(default_factory=set)
 
 
 _STATE: Any = None
@@ -226,8 +233,13 @@ def mark(key: str, origin: str = "", file: str = "", fp: Any = None) -> None:
             store.claimed[token] = now
         if origin:
             store.origins[origin] = now
-        if pair and not _has_fp(store.fps, pair):
-            store.fps.append((pair[0], pair[1], now))
+            # 同时记进 own_*：``origins`` 是"看过"的判据，这一条是"本轮取回"。
+            # 判定侧会跳过 own_*，宽限期再也不会把新图变成"旧图"。
+            store.own_origins.add(origin)
+        if pair:
+            if not _has_fp(store.fps, pair):
+                store.fps.append((pair[0], pair[1], now))
+            store.own_fps.add(pair)
         _prune(store.claimed, now)
         _prune(store.origins, now)
         return
@@ -301,6 +313,27 @@ def origin_seen(origin: str, ttl: float = TTL_S, min_age: float = 0.0) -> bool:
     if stamp is None or now - stamp > ttl:
         return False
     return now - stamp >= min_age
+
+
+def is_own(origin: str = "", fp: Any = None) -> bool:
+    """这次"命中"是本轮工具自己取回来的，还是用户真的看过？
+
+    **只在 ``check()`` 已经算出非空 reason 之后调用**：reason 非空说明命中了
+    ``origins`` / ``fps`` / ``sha1`` / ``file``，但命中的那条可能是本轮
+    ``mark()`` 刚写进去的 —— 那只是"这条链路刚把它下载回来"，用户没见过。
+
+    为什么不能靠 ``grace`` 了事：下载 + 视觉识别一张图经常要 20 秒以上，
+    宽限期一过，同一条链路后段再过闸就会把**这一轮的新图**判成"用户看过"。
+    2026-11-29 的三张校园图就是这么被标成 reused 的，模型于是对用户说
+    "前面三张是之前给你看过的"，而用户一次都没见过。
+    """
+    if not is_active():
+        return False
+    store = _STATE.get()  # type: ignore[assignment]
+    if origin and origin in store.own_origins:
+        return True
+    pair = _fp_pair(fp)
+    return bool(pair and pair in store.own_fps)
 
 
 def origins(ttl: float = TTL_S) -> set[str]:

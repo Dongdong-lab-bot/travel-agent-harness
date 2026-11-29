@@ -138,15 +138,84 @@ def test_new_angle_is_not_blocked(assets):
 
 
 def test_allow_reuse_keeps_it_but_says_it_is_old(assets):
-    """用户明确"再看一次"时不能丢，但要说清"还是这张"。"""
-    _draw(assets / "a.jpg")
-    photo_shown.begin([])
-    photo_gate.check(_photo("a.jpg", "https://x/a.jpg"), grace=0)
+    """用户明确"再看一次"时不能丢，但要说清"还是这张"。
+
+    这里的"看过"必须来自 **DB 种入**（真跨轮），不能用同一轮的 ``mark`` 冒充 ——
+    同一轮工具刚取回来的图不算看过，见 ``test_same_turn_mark_is_not_seen``。
+    """
+    path = _draw(assets / "a.jpg")
+    fp = _images.fingerprint(path)
+    photo_shown.begin(
+        [],
+        extra=[
+            {
+                "file": "a.jpg",
+                "origin": "https://x/a.jpg",
+                "sha1": fp["sha1"],
+                "ahash": fp["ahash"],
+                "dhash": fp["dhash"],
+            }
+        ],
+    )
 
     keep, why = photo_gate.check(
         _photo("a.jpg", "https://x/a.jpg"), allow_reuse=True, grace=0
     )
     assert keep is True and why
+
+
+def test_same_turn_mark_is_not_seen_even_after_the_grace(assets):
+    """**本轮自己取回来**的图，过了宽限期也不算"用户看过"。
+
+    2026-11-29 实测：用户要"更多校园风景"，链路下载 + 视觉识别三张一共超过
+    15 秒，外层再过闸时被内层 ``mark`` 写下的 origin 判成"看过"，标了 reused，
+    模型于是对用户说"前面三张是之前给你看过的" —— 那三张用户一次都没见过。
+
+    去重照旧（同轮不重复取同一张），但理由必须是空：``reused`` 只能用来描述
+    "用户看过的那张"，不能用来描述"这条链路刚取回来的那张"。
+    """
+    _draw(assets / "a.jpg")
+    photo_shown.begin([])
+    assert photo_gate.check(_photo("a.jpg", "https://x/a.jpg"), grace=15.0) == (
+        True,
+        "",
+    )
+
+    # 把本轮记下的时间戳往前拨 20 秒（模拟下载 + 视觉识别超过宽限）
+    store = photo_shown._STATE.get()
+    for key in list(store.origins):
+        store.origins[key] -= 20
+    store.fps = [(a, d, t - 20) for a, d, t in store.fps]
+    for key in list(store.claimed):
+        store.claimed[key] -= 20
+
+    keep, why = photo_gate.check(
+        _photo("a.jpg", "https://x/a.jpg"), allow_reuse=True, grace=15.0
+    )
+    assert keep is True
+    assert why == "", "本轮取回来的不是旧图，不能给调用方一个 reused 理由"
+
+
+def test_real_history_survives_the_same_grace(assets):
+    """对照组：**跨轮**看过的图，过了宽限期照样判得出（不是把闸门整体关掉）。"""
+    path = _draw(assets / "a.jpg")
+    fp = _images.fingerprint(path)
+    photo_shown.begin(
+        [],
+        extra=[
+            {
+                "file": "a.jpg",
+                "origin": "https://x/a.jpg",
+                "sha1": fp["sha1"],
+                "ahash": fp["ahash"],
+                "dhash": fp["dhash"],
+            }
+        ],
+    )
+    keep, why = photo_gate.check(
+        _photo("a.jpg", "https://x/a.jpg"), allow_reuse=True, grace=15.0
+    )
+    assert keep is True and why == "origin"
 
 
 def test_db_seed_blocks_even_without_history(assets):

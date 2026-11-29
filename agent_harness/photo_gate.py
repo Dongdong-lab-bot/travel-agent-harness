@@ -98,7 +98,14 @@ def check(
         if close:
             reason = f"phash:{distance}"
 
+    # is_own 必须在 mark 之前算：mark 会把这张写进 own_*，先写再判就恒为真了。
+    own = bool(reason) and photo_shown.is_own(origin, fp)
+
     photo_shown.mark(key, origin, name, fp or None)
     if reason and not allow_reuse:
         return False, reason
+    if own:
+        # 命中的是本轮自己刚取回来的那张：去重照旧（不重复下载），但它**不是**
+        # 用户看过的东西，不能给调用方一个"旧图"的理由。
+        return True, ""
     return True, reason
