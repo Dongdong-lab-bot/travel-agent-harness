@@ -643,6 +643,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="not_found")
         return {"items": store.list_artifacts(uid, conversation_id, kind=kind)}
 
+    @app.get("/api/conversations/{conversation_id}/route_versions")
+    async def route_versions(
+        conversation_id: str, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        """这条会话的路线版本：一次规划 = 一版，按发生顺序从 1 编号。
+
+        只给元数据（``message_id`` / ``no`` / ``seg_count`` / ``at``）。
+        具体那一版的路线仍然走 ``/artifacts?kind=route``，前端按 ``message_id``
+        筛 —— 版本内容本来就是 append-only 的产物，这里不需要再存一份。
+        """
+        if not store.get_conversation(uid, conversation_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        items = store.list_route_versions(uid, conversation_id)
+        return {"items": items, "total": len(items)}
+
     @app.get("/api/artifacts/{artifact_id}")
     async def get_artifact(artifact_id: str, uid: str = Depends(user_id)) -> dict[str, Any]:
         item = store.get_artifact(uid, artifact_id)

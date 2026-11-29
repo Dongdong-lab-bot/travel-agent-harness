@@ -565,3 +565,88 @@ def test_stations_without_coordinates_are_skipped_not_invented():
     assert nameless["from_stop"] is None
     assert nameless["to_stop"] is None
     assert nameless["points"] == []       # 没折线也没坐标：这一段画不出来，前端会跳过
+
+
+# ----------------------------------------------------------------------
+# 多方案：一次请求里腾讯就把几条都给了
+# ----------------------------------------------------------------------
+
+def _walk_step(delta: int) -> dict:
+    return {
+        "mode": "WALKING",
+        "distance": 143,
+        "duration": 2,
+        "polyline": [30.657454, 104.065753, delta, -8],
+    }
+
+
+def test_transit_path_returns_every_option_from_one_request(monkeypatch):
+    """``routes`` 有几条就给几条：**同一发请求**，不多烧一次配额。
+
+    这是"多条方案"能做得起的前提 —— 如果每条方案各发一次请求，三个方案
+    就是三倍 ``direction`` 消耗，用户点开一次路线页就吃掉一天配额的零头。
+    """
+    routes = [
+        {"distance": 1000, "duration": 10, "steps": [_walk_step(100)]},
+        {"distance": 2000, "duration": 20, "steps": [_walk_step(200)]},
+        {"distance": 3000, "duration": 30, "steps": [_walk_step(300)]},
+    ]
+    session = _patch(
+        monkeypatch,
+        [("direction/v1/transit", {"status": 0, "result": {"routes": routes}})],
+    )
+
+    payload, _ = _tencent.transit_path("30.6573,104.0655", "30.6438,104.0483")
+
+    result = payload["result"]
+    assert [o["variant"] for o in result["options"]] == [0, 1, 2]
+    assert [o["distance"] for o in result["options"]] == [1000, 2000, 3000]
+    # 顶层三项 = 第一套方案：P3 之前的前端只读这一层
+    assert result["legs"] == result["options"][0]["legs"]
+    assert result["distance"] == 1000
+    assert result["duration"] == 10
+    assert len(session.calls) == 1
+
+
+def test_transit_path_keeps_at_most_three_options(monkeypatch):
+    """第四条开始是"多绕十站"的变体，画上去只是把三条线糊成一片。"""
+    routes = [
+        {"distance": i, "duration": i, "steps": [_walk_step(i)]} for i in range(1, 6)
+    ]
+    _patch(monkeypatch, [("direction/v1/transit", {"status": 0, "result": {"routes": routes}})])
+
+    payload, _ = _tencent.transit_path("30.6573,104.0655", "30.6438,104.0483")
+
+    assert len(payload["result"]["options"]) == _tencent.MAX_TRANSIT_OPTIONS
+    assert payload["result"]["distance"] == 1
+
+
+def test_step_index_is_the_original_step_position():
+    """两个投影（给模型 / 给地图）必须给同一个编号。
+
+    中间有一步画不出来（没有 ``polyline``）时，**后面的步不能往前挪号** ——
+    否则"底栏第 2 步"和"图上第 2 条腿"指的就不是同一件事。
+    """
+    route = {
+        "steps": [
+            {"mode": "WALKING"},  # 没有折线：两个投影都会跳过它
+            {"mode": "WALKING", "distance": 100, "duration": 2,
+             "polyline": [30.657454, 104.065753, 882, -8], "direction": "东北"},
+            {
+                "mode": "TRANSIT",
+                "lines": [{
+                    "title": "地铁1号线",
+                    "duration": 8,
+                    "geton": {"title": "天府广场", "location": {"lat": 30.65745, "lng": 104.065747}},
+                    "getoff": {"title": "省体育馆", "location": {"lat": 30.6334, "lng": 104.0665}},
+                    "polyline": [30.65745, 104.065747, 0, 0],
+                }],
+            },
+        ]
+    }
+
+    legs = _tencent._transit_legs(route)
+    plan = _tencent.parse_transit_steps(route["steps"])
+
+    assert [leg["step"] for leg in legs] == [1, 2]
+    assert [seg["step"] for seg in plan["segments"]] == [1, 2]

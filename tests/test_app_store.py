@@ -763,3 +763,50 @@ def test_init_db_adds_conversation_id_to_an_old_table(tmp_path):
     db.reset_connections()
 
     assert "conversation_id" in cols
+
+
+# --------------------------------------------------------------------------- #
+# 路线版本列表（P3）：一次规划 = 一版
+# --------------------------------------------------------------------------- #
+
+
+def _route_artifact(conv_id, message_id, mode="driving"):
+    return store.add_artifact(
+        conv_id, message_id, "route",
+        {"segments": [{"mode": mode,
+                       "from": {"lat": 30.6, "lng": 104.0},
+                       "to": {"lat": 30.7, "lng": 104.1}}]},
+    )
+
+
+def test_route_versions_number_plans_in_order(appdb):
+    """版本粒度是**消息**：同一句话拆成两段（驾车 + 公交）仍然只是第 1 版。"""
+    conv = store.create_conversation("u_demo")
+    first = store.append_message(conv["id"], "user", "从酒店到机场")
+    second = store.append_message(conv["id"], "user", "改成坐地铁")
+    _route_artifact(conv["id"], first["id"])
+    _route_artifact(conv["id"], first["id"])
+    _route_artifact(conv["id"], second["id"])
+
+    versions = store.list_route_versions("u_demo", conv["id"])
+
+    assert [v["no"] for v in versions] == [1, 2]
+    assert [v["seg_count"] for v in versions] == [2, 1]
+    assert versions[0]["message_id"] == first["id"]
+    assert versions[1]["message_id"] == second["id"]
+
+
+def test_route_versions_are_scoped_to_the_owner(appdb, other_user):
+    conv = store.create_conversation("u_demo")
+    msg = store.append_message(conv["id"], "user", "规划")
+    _route_artifact(conv["id"], msg["id"])
+
+    assert store.list_route_versions(other_user, conv["id"]) == []
+
+
+def test_route_versions_skip_artifacts_without_a_message(appdb):
+    """挂不到气泡上的产物没法"点按钮看那一版"，不参与编号。"""
+    conv = store.create_conversation("u_demo")
+    _route_artifact(conv["id"], None)
+
+    assert store.list_route_versions("u_demo", conv["id"]) == []

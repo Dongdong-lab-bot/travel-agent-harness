@@ -58,6 +58,7 @@ __all__ = [
     "ROUTE_MODES",
     "TENCENT_STATUS_HINTS",
     "MAX_TRANSIT_LEGS",
+    "MAX_TRANSIT_OPTIONS",
     "check_status",
     "decode_polyline",
     "format_lat_lng",
@@ -664,7 +665,7 @@ def parse_transit_steps(steps: Any) -> dict[str, Any]:
     if not isinstance(steps, list):
         return {"segments": segments, "transfer_count": 0}
 
-    for step in steps:
+    for step_idx, step in enumerate(steps):
         if not isinstance(step, dict):
             continue
 
@@ -680,6 +681,10 @@ def parse_transit_steps(steps: Any) -> dict[str, Any]:
             title = _line_name(line)
             ride: dict[str, Any] = {
                 "kind": "ride",
+                # 稳定序号：同一份响应有两个投影（这个给模型、``_transit_legs``
+                # 给地图），前端要按它把"第几步"对到"图上哪条腿"。用数组下标
+                # 会在任一侧跳过坏 step 时错位，所以记的是**原始 steps 的位置**。
+                "step": step_idx,
                 "line": title,
                 "from_stop": _stop_title(line.get("geton")),
                 "to_stop": _stop_title(line.get("getoff")),
@@ -714,7 +719,7 @@ def parse_transit_steps(steps: Any) -> dict[str, Any]:
             text = ""
         if distance is None and minutes is None and not text:
             continue
-        walk: dict[str, Any] = {"kind": "walk"}
+        walk: dict[str, Any] = {"kind": "walk", "step": step_idx}
         if minutes is not None:
             walk["duration_minutes"] = minutes
         if distance is not None:
@@ -740,6 +745,11 @@ def parse_transit_steps(steps: Any) -> dict[str, Any]:
 #: 一条公交方案最多画多少段（步行 + 乘车）。跨城方案常有十几段，
 #: 再多就是"换乘十几次"的怪方案 —— 画出来没人看得懂，还撑爆响应体。
 MAX_TRANSIT_LEGS = 24
+
+#: 一次公交请求最多留几套方案。腾讯的 ``routes`` 一般给 3 条（推荐 / 少换乘 /
+#: 时间短），再往后多是"多绕几站"的变体。**它们都在同一个响应里**，多留几条
+#: 不多烧一次配额 —— 这也正是"多条方案"能做得起的原因。
+MAX_TRANSIT_OPTIONS = 3
 
 #: 每条线路最多带多少个途经站。跨省高铁能有三十几站，全画出来地图就糊了；
 #: 前端本来就只给中间站画小圆点，只需要"这条线经过哪些站"的轮廓。
@@ -889,7 +899,7 @@ def _walk_leg(step: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _transit_legs(route: Any) -> list[dict[str, Any]]:
-    """``routes[0].steps`` -> 逐段几何（步行段 + 乘车段，保持原有顺序）。
+    """``routes[].steps`` -> 逐段几何（步行段 + 乘车段，保持原有顺序）。
 
     与 ``parse_transit_steps`` 是**同一份响应的两种投影**，谁也不替代谁：
 
@@ -902,7 +912,7 @@ def _transit_legs(route: Any) -> list[dict[str, Any]]:
     if not isinstance(route, dict):
         return legs
 
-    for step in route.get("steps") or []:
+    for step_idx, step in enumerate(route.get("steps") or []):
         if not isinstance(step, dict):
             continue
 
@@ -916,6 +926,9 @@ def _transit_legs(route: Any) -> list[dict[str, Any]]:
 
         leg = _ride_leg(line) if line is not None else _walk_leg(step)
         if leg is not None:
+            # 与 ``parse_transit_steps`` 用的是同一个编号（原始 steps 下标）：
+            # 前端"底栏第 3 步"和"图上第 3 条腿"必须指的是同一件事。
+            leg["step"] = step_idx
             legs.append(leg)
         if len(legs) >= MAX_TRANSIT_LEGS:
             break
@@ -1063,12 +1076,34 @@ def transit_path(
         return payload, None
 
     routes = (payload.get("result") or {}).get("routes") or []
-    route = routes[0] if isinstance(routes, list) and routes else {}
+    if not isinstance(routes, list):
+        routes = []
+
+    # 一次请求里腾讯就把几条方案都给了，所以"多方案"是白捡的 —— 但只留前
+    # ``MAX_TRANSIT_OPTIONS`` 条：第六条开始是"多绕十站"的变体，画在地图上
+    # 只是把三条线糊成一片。
+    options: list[dict[str, Any]] = []
+    for idx, route in enumerate(routes[:MAX_TRANSIT_OPTIONS]):
+        if not isinstance(route, dict):
+            continue
+        options.append(
+            {
+                "variant": idx,
+                "legs": _transit_legs(route),
+                "distance": route.get("distance"),
+                "duration": route.get("duration"),
+            }
+        )
+
+    first = options[0] if options else {}
     normalized = dict(payload)
     normalized["result"] = {
-        "legs": _transit_legs(route),
-        "distance": route.get("distance") if isinstance(route, dict) else None,
-        "duration": route.get("duration") if isinstance(route, dict) else None,
+        # 顶层三个字段 = **第一套方案**：老调用（前端 P3 之前、跨城模块）只认
+        # 这一层，保留它们就等于零改动兼容。
+        "legs": first.get("legs") or [],
+        "distance": first.get("distance"),
+        "duration": first.get("duration"),
+        "options": options,
     }
     return normalized, None
 

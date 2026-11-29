@@ -35,6 +35,7 @@ __all__ = [
     "add_artifact",
     "list_artifacts",
     "get_artifact",
+    "list_route_versions",
     "geometry_get",
     "geometry_put",
     "geometry_stats",
@@ -431,6 +432,41 @@ def get_artifact(user_id: str, artifact_id: str) -> dict[str, Any] | None:
         "payload": payload,
         "created_at": row["created_at"],
     }
+
+
+def list_route_versions(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
+    """这条会话里"规划过几次路线"，按发生顺序从 1 编号。
+
+    版本粒度是**消息**，不是产物：一次规划会在同一个 ``message_id`` 下落几行
+    ``kind='route'``（一段一行），它们属于同一版。所以这里按 ``message_id``
+    分组，段数用 ``COUNT(*)`` 带出来。
+
+    只返回元数据，不带 payload —— 一版几十 KB，二十版就是几 MB，而列表只需要
+    "第几版、几段、什么时候"。具体那版路线仍走 ``list_artifacts(kind='route')``。
+    """
+    rows = db.get_conn().execute(
+        "SELECT a.message_id AS message_id, COUNT(*) AS seg_count,"
+        "       MIN(m.seq) AS seq, MIN(a.created_at) AS at"
+        " FROM artifacts a"
+        " JOIN conversations c ON c.id = a.conversation_id"
+        " LEFT JOIN messages m ON m.id = a.message_id"
+        " WHERE a.conversation_id = ? AND c.user_id = ? AND a.kind = 'route'"
+        # 没有消息归属的产物挂不到气泡上，也就没法"点按钮看那一版"。
+        # 消息被删时外键会把它置 NULL，所以这条过滤不是多余的。
+        "   AND a.message_id IS NOT NULL"
+        " GROUP BY a.message_id"
+        " ORDER BY seq ASC, at ASC",
+        (conversation_id, user_id),
+    ).fetchall()
+    return [
+        {
+            "message_id": row["message_id"],
+            "no": no,
+            "seg_count": int(row["seg_count"]),
+            "at": row["at"],
+        }
+        for no, row in enumerate(rows, start=1)
+    ]
 
 
 # ------------------------------------------------ 路线几何的持久缓存

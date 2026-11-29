@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -50,6 +51,11 @@ MODES: tuple[str, ...] = tuple(_tencent.PATH_MODES)
 
 #: 缓存条数。一条行程十几段，256 足够覆盖十几个会话；再多就是内存换不到命中率。
 MAX_CACHE = 256
+
+#: 单条几何落库的体积闸。三套公交方案一般 20~120 KB；到 256 KB 说明上游
+#: 回了异常数据（整日轨迹之类），存进库既拖慢回读又没人看得完。
+#: 注意：**超了只是不缓存，不影响这一轮画图** —— 缓存是优化，不是前置条件。
+MAX_GEOMETRY_BYTES = 256 * 1024
 
 #: 城市中心缓存条数。全国也就三百来个市，128 够用。
 MAX_CITY_CACHE = 128
@@ -216,6 +222,10 @@ def _cached(key: tuple[str, ...], build: Any, *, conv: str = "") -> dict[str, An
         return result
 
     stored = _load_geometry(gkey, conv=conv)
+    if stored is not None and _legacy_geometry(stored):
+        # 老结构（P3 之前落的库）：没有 options、腿没有 step。当成没命中重取，
+        # 取到之后 upsert 覆盖同一行 —— 库里不会留两代结构，也不用换键。
+        stored = None
     if stored is not None:
         with _lock:
             _cache[key] = {"ts": time.time(), "result": stored}
@@ -240,6 +250,23 @@ def _cached(key: tuple[str, ...], build: Any, *, conv: str = "") -> dict[str, An
     out = dict(result)
     out["cached"] = False
     return out
+
+
+def _legacy_geometry(payload: dict[str, Any]) -> bool:
+    """是不是 P3 之前落库的公交几何（结构不够用，该重取）。
+
+    判据是**结构**，不是时间或版本号：``transit`` 的缓存必须带 ``options``，
+    每条腿必须带 ``step``。缺了就是老结构 —— 多方案画不出来、底栏步号也对不上。
+
+    重取之后会 upsert 覆盖同一行，所以库里不会同时存在两代结构，
+    也就不用给几何键加版本前缀（那会让旧行永远留在库里没人清）。
+    """
+    if payload.get("mode") != "transit":
+        return False
+    if not payload.get("options"):
+        return True
+    legs = payload.get("legs") or []
+    return any("step" not in leg for leg in legs if isinstance(leg, dict))
 
 
 def _load_geometry(gkey: str, *, conv: str = "") -> dict[str, Any] | None:
@@ -277,6 +304,16 @@ def _save_geometry(
     body = {k: v for k, v in result.items() if k not in ("cached", "persisted")}
     if not body.get("ok"):
         return  # 失败不落库（内存命中的 result 也是成功态，这里兜一道）
+    try:
+        size = len(
+            json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+    except (TypeError, ValueError):
+        return
+    if size > MAX_GEOMETRY_BYTES:
+        # 超大几何不缓存：这一轮照样画（返回值里已经有它），下次重新取。
+        # 存进去的代价是每次回读都解析几百 KB，换不到任何好处。
+        return
     try:
         _geom_save(
             gkey,
@@ -382,32 +419,75 @@ def _fetch_transit(origin: str, destination: str) -> dict[str, Any]:
             out["hint"] = hint
         return out
 
-    raw_legs = (payload.get("result") or {}).get("legs") or []
-    legs: list[dict[str, Any]] = []
-    for raw in raw_legs:
-        leg = _clean_leg(raw)
-        if leg is not None:
-            legs.append(leg)
-    if not legs:
+    raw_result = payload.get("result") or {}
+    raw_options = raw_result.get("options")
+    if not isinstance(raw_options, list) or not raw_options:
+        # 只给顶层 ``legs`` 的响应（老上游 / 测试桩）当成"只有一套方案"。
+        # 这条兼容分支是 P3 的兜底：上游哪天只回一条，前端也不会突然空白。
+        raw_options = [
+            {
+                "variant": 0,
+                "legs": raw_result.get("legs"),
+                "distance": raw_result.get("distance"),
+                "duration": raw_result.get("duration"),
+            }
+        ]
+
+    options: list[dict[str, Any]] = []
+    for idx, raw in enumerate(raw_options[:_tencent.MAX_TRANSIT_OPTIONS]):
+        if not isinstance(raw, dict):
+            continue
+        legs = sanitize_geometry(raw.get("legs"))
+        if not legs:
+            continue  # 空方案不占位：否则前端会出现"方案 2 · 什么都没有"的死 chip
+        option: dict[str, Any] = {
+            # variant 用原始下标：方案 1 被清洗掉之后，方案 2 仍叫 2，
+            # 不会因为"前一条空了"而集体改号（前端选中的是编号，不是数组位）。
+            "variant": int(raw.get("variant", idx)),
+            "legs": legs,
+        }
+        distance = raw.get("distance")
+        if isinstance(distance, int) and distance > 0:
+            option["distance_meters"] = distance
+        duration = raw.get("duration")
+        if isinstance(duration, int) and duration > 0:
+            option["duration_minutes"] = duration
+        options.append(option)
+
+    if not options:
         return {
             "ok": False,
             "reason": "no_geometry",
             "error": "这次没有取到公交方案的逐段路径（接口只给了距离与耗时）。",
         }
 
+    first = options[0]
     result: dict[str, Any] = {
         "ok": True,
         "mode": "transit",
         "source": _geo.source_name(payload),
-        "legs": legs,
+        # 顶层 = 第一套方案：P3 之前的前端、跨城模块都只读这三项
+        "legs": first["legs"],
+        "options": options,
     }
-    distance = (payload.get("result") or {}).get("distance")
-    if isinstance(distance, int) and distance > 0:
-        result["distance_meters"] = distance
-    duration = (payload.get("result") or {}).get("duration")
-    if isinstance(duration, int) and duration > 0:
-        result["duration_minutes"] = duration
+    for field in ("distance_meters", "duration_minutes"):
+        if field in first:
+            result[field] = first[field]
     return result
+
+
+def sanitize_geometry(legs: Any) -> list[dict[str, Any]]:
+    """一组腿逐条过清洗（坏点逐点剔除、不足两点的腿丢掉）。
+
+    抽出来是因为"一套方案"和"多套方案"要过同一道关：写两份清洗逻辑，
+    迟早出现"方案 1 的点被剔了、方案 2 的没剔"这种只在地图上看得见的差别。
+    """
+    out: list[dict[str, Any]] = []
+    for raw in legs or []:
+        leg = _clean_leg(raw)
+        if leg is not None:
+            out.append(leg)
+    return out
 
 
 def _ok_point(raw: Any) -> bool:
@@ -444,6 +524,12 @@ def _clean_leg(raw: Any) -> dict[str, Any] | None:
                   "distance_meters", "duration_minutes", "station_count"):
         if raw.get(field) not in (None, "", []):
             leg[field] = raw[field]
+
+    # ``step`` 是 P3 加的稳定步号（原始 steps 下标）。单独校验：它是整数，
+    # 走上面那条"非空就抄"的规则会把 "3"/True 之类也放进去，前端按下标对不上。
+    step = raw.get("step")
+    if isinstance(step, int) and not isinstance(step, bool) and step >= 0:
+        leg["step"] = step
 
     stops = []
     for stop in raw.get("stops") or []:

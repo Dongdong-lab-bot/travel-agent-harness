@@ -696,3 +696,229 @@ def test_memory_hit_still_moves_the_owner(monkeypatch):
 
     assert again["cached"] is True
     assert saves == ["c_1", "c_2"]
+
+
+# ---- 多方案：一次公交请求里带回来的几条线（P3） ----
+
+def _transit_options_payload(options=None):
+    legs = _transit_payload()["result"]["legs"]
+    return {
+        "status": 0,
+        "_provider": "tencent",
+        "result": {
+            "legs": legs,
+            "distance": 6337,
+            "duration": 35,
+            "options": options if options is not None else [
+                {"variant": 0, "legs": legs, "distance": 6337, "duration": 35},
+                {"variant": 1, "legs": [legs[0]], "distance": 5100, "duration": 42},
+                {"variant": 2, "legs": [], "distance": 6000, "duration": 50},
+            ],
+        },
+    }
+
+
+def test_transit_returns_every_option_and_skips_empty(monkeypatch):
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo, "transit_path", lambda *a, **k: (_transit_options_payload(), None)
+    )
+
+    out = mapview.transit_path(ORIGIN, DEST)
+
+    assert [o["variant"] for o in out["options"]] == [0, 1], "空方案不该占位"
+    assert out["options"][1]["distance_meters"] == 5100
+    # 老字段 = 第一套方案：P3 之前的前端一行不改也能画
+    assert out["legs"] == out["options"][0]["legs"]
+    assert out["distance_meters"] == 6337
+
+
+def test_transit_option_numbering_survives_a_dropped_option(monkeypatch):
+    """第一条方案清洗后空了，第二条仍叫 2 —— 编号是稳定标识，不是数组下标。"""
+    bogus = [{"kind": "walk", "points": [{"lat": 999, "lng": 104}, {"lat": 30, "lng": 104}]}]
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo,
+        "transit_path",
+        lambda *a, **k: (
+            _transit_options_payload([
+                {"variant": 0, "legs": bogus, "distance": 1, "duration": 1},
+                {"variant": 1, "legs": _transit_payload()["result"]["legs"]},
+            ]),
+            None,
+        ),
+    )
+
+    out = mapview.transit_path(ORIGIN, DEST)
+
+    assert [o["variant"] for o in out["options"]] == [1]
+    assert out["legs"] == out["options"][0]["legs"]
+    assert "distance_meters" not in out, "第一套被丢了，不能把它的距离留下"
+
+
+def test_oversized_geometry_is_drawn_but_not_persisted(monkeypatch):
+    """体积闸只管缓存：这一轮照样能画，只是不写库、下次重取。
+
+    把闸调成 10 字节来模拟"异常大"的响应，断言两件事同时成立：
+    ``ok=True``（图能画）且没有任何一次落库（库不撑大）。
+    """
+    saved = []
+    mapview.bind_geometry(
+        lambda key, conv="": None,
+        lambda key, **kw: saved.append(kw) or True,
+    )
+    monkeypatch.setattr(mapview, "MAX_GEOMETRY_BYTES", 10)
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+    monkeypatch.setattr(
+        mapview._geo, "transit_path", lambda *a, **k: (_transit_payload(), None)
+    )
+
+    out = mapview.transit_path(ORIGIN, DEST)
+
+    assert out["ok"] is True
+    assert out["legs"], "画图用的腿还在"
+    assert saved == []
+
+
+def test_legacy_transit_geometry_is_refetched(monkeypatch):
+    """P3 之前落库的公交几何没有 ``options``：当 miss 重取，不能拿旧结构糊过去。
+
+    缓存是**永久**的（成功不设过期），不主动判结构的话，用户永远看不到多方案
+    —— 除非手动清库。判结构而不是判时间，是因为"哪一代结构"是确定的。
+    """
+    calls = []
+    legacy = {
+        "ok": True, "mode": "transit",
+        "legs": [{"kind": "walk",
+                  "points": [{"lat": 30.6598, "lng": 104.0633},
+                             {"lat": 30.6574, "lng": 104.0657}]}],
+    }
+    mapview.bind_geometry(lambda key, conv="": legacy, lambda key, **kw: True)
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+
+    def fake(*a, **k):
+        calls.append(1)
+        return _transit_options_payload(), None
+
+    monkeypatch.setattr(mapview._geo, "transit_path", fake)
+
+    out = mapview.transit_path(ORIGIN, DEST)
+
+    assert len(calls) == 1, "老结构必须重取"
+    assert out["options"], "重取之后要带回多方案"
+    assert out.get("persisted") is not True, "这一轮是新取的，不是库里的"
+
+
+def test_geometry_with_options_but_no_step_is_refetched(monkeypatch):
+    """``step`` 是 P3 加的：腿没有它，底栏步号与图上对不上，同样算老结构。"""
+    old = {
+        "ok": True, "mode": "transit",
+        "legs": [{"kind": "walk",
+                  "points": [{"lat": 30.6598, "lng": 104.0633},
+                             {"lat": 30.6574, "lng": 104.0657}]}],
+        "options": [{"variant": 0, "legs": [{"kind": "walk",
+                                             "points": [{"lat": 30.6598, "lng": 104.0633},
+                                                        {"lat": 30.6574, "lng": 104.0657}]}]}],
+    }
+    assert mapview._legacy_geometry(old) is True
+
+    fresh = {"ok": True, "mode": "transit",
+             "legs": [{"kind": "walk", "step": 0,
+                       "points": [{"lat": 30.6598, "lng": 104.0633},
+                                  {"lat": 30.6574, "lng": 104.0657}]}],
+             "options": [{"variant": 0, "legs": [{"kind": "walk", "step": 0,
+                                                  "points": [{"lat": 30.6, "lng": 104.0},
+                                                             {"lat": 30.7, "lng": 104.1}]}]}]}
+    assert mapview._legacy_geometry(fresh) is False
+
+
+def test_legacy_transit_geometry_is_refetched(monkeypatch):
+    """P3 之前落库的公交几何没有 ``options``：当 miss 重取，不能拿旧结构糊过去。
+
+    缓存是**永久**的（成功不设过期），不主动判结构的话，用户永远看不到多方案
+    —— 除非手动清库。判结构而不是判时间，是因为"哪一代结构"是确定的。
+    """
+    calls = []
+    legacy = {
+        "ok": True, "mode": "transit",
+        "legs": [{"kind": "walk",
+                  "points": [{"lat": 30.6598, "lng": 104.0633},
+                             {"lat": 30.6574, "lng": 104.0657}]}],
+    }
+    mapview.bind_geometry(lambda key, conv="": legacy, lambda key, **kw: True)
+    monkeypatch.setattr(mapview._geo, "transit_path_available", lambda: True)
+
+    def fake(*a, **k):
+        calls.append(1)
+        return _transit_options_payload(), None
+
+    monkeypatch.setattr(mapview._geo, "transit_path", fake)
+
+    out = mapview.transit_path(ORIGIN, DEST)
+
+    assert len(calls) == 1, "老结构必须重取"
+    assert out["options"], "重取之后要带回多方案"
+    assert out.get("persisted") is not True, "这一轮是新取的，不是库里的"
+
+
+def test_geometry_with_options_but_no_step_is_refetched(monkeypatch):
+    """``step`` 是 P3 加的：腿没有它，底栏步号与图上对不上，同样算老结构。"""
+    old = {
+        "ok": True, "mode": "transit",
+        "legs": [{"kind": "walk",
+                  "points": [{"lat": 30.6598, "lng": 104.0633},
+                             {"lat": 30.6574, "lng": 104.0657}]}],
+        "options": [{"variant": 0, "legs": [{"kind": "walk",
+                                             "points": [{"lat": 30.6598, "lng": 104.0633},
+                                                        {"lat": 30.6574, "lng": 104.0657}]}]}],
+    }
+    assert mapview._legacy_geometry(old) is True
+
+    fresh = {"ok": True, "mode": "transit",
+             "legs": [{"kind": "walk", "step": 0,
+                       "points": [{"lat": 30.6598, "lng": 104.0633},
+                                  {"lat": 30.6574, "lng": 104.0657}]}],
+             "options": [{"variant": 0, "legs": [{"kind": "walk", "step": 0,
+                                                  "points": [{"lat": 30.6, "lng": 104.0},
+                                                             {"lat": 30.7, "lng": 104.1}]}]}]}
+    assert mapview._legacy_geometry(fresh) is False
+
+
+def test_clean_leg_keeps_the_stable_step_number():
+    """清洗层是白名单复制字段：漏一个 ``step``，前端"第几步"就永远对不上。
+
+    2026-11-29 实测踩过：``_transit_legs`` 加了 step，``_clean_leg`` 没抄过去，
+    接口返回的每条腿 ``step`` 都是 ``None`` —— 前端只能退回按数组下标猜。
+    """
+    leg = mapview._clean_leg({
+        "kind": "walk", "step": 3,
+        "points": [{"lat": 30.6, "lng": 104.0}, {"lat": 30.7, "lng": 104.1}],
+    })
+    assert leg["step"] == 3
+
+    # 非整数一律不收：宁可没有，也不要 "3" 这种让 indexOf 失配的值
+    bad = mapview._clean_leg({
+        "kind": "walk", "step": "3",
+        "points": [{"lat": 30.6, "lng": 104.0}, {"lat": 30.7, "lng": 104.1}],
+    })
+    assert "step" not in bad
+
+
+def test_clean_leg_keeps_the_stable_step_number():
+    """清洗层是白名单复制字段：漏一个 ``step``，前端"第几步"就永远对不上。
+
+    2026-11-29 实测踩过：``_transit_legs`` 加了 step，``_clean_leg`` 没抄过去，
+    接口返回的每条腿 ``step`` 都是 ``None`` —— 前端只能退回按数组下标猜。
+    """
+    leg = mapview._clean_leg({
+        "kind": "walk", "step": 3,
+        "points": [{"lat": 30.6, "lng": 104.0}, {"lat": 30.7, "lng": 104.1}],
+    })
+    assert leg["step"] == 3
+
+    # 非整数一律不收：宁可没有，也不要 "3" 这种让 indexOf 失配的值
+    bad = mapview._clean_leg({
+        "kind": "walk", "step": "3",
+        "points": [{"lat": 30.6, "lng": 104.0}, {"lat": 30.7, "lng": 104.1}],
+    })
+    assert "step" not in bad

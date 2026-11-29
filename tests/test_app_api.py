@@ -646,3 +646,23 @@ def test_conv_longer_than_a_conversation_id_is_rejected(client):
         "/api/route_path?mode=driving&from=30.65,104.06&to=30.64,104.08&conv=" + "x" * 65
     )
     assert res.status_code == 422
+
+
+def test_route_versions_endpoint_numbers_plans(client):
+    from app import store
+
+    conv = store.create_conversation("u_demo")
+    msg = store.append_message(conv["id"], "user", "规划")
+    store.add_artifact(conv["id"], msg["id"], "route", {"segments": [{"mode": "driving"}]})
+
+    res = client.get(f"/api/conversations/{conv['id']}/route_versions")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] == 1
+    assert body["items"][0]["no"] == 1
+    assert body["items"][0]["message_id"] == msg["id"]
+
+
+def test_route_versions_404_for_unknown_conversation(client):
+    assert client.get("/api/conversations/c_nope/route_versions").status_code == 404
