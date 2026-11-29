@@ -44,6 +44,31 @@ def _configure(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA synchronous = NORMAL")
 
 
+#: 建表之后补的列：``(表, 列, 类型与默认值)``。
+#:
+#: ``CREATE TABLE IF NOT EXISTS`` 对**已存在**的表什么都不做，所以老库不会
+#: 自动长出后来新增的列 —— 紧接着那条 ``CREATE INDEX ...(新列)`` 会直接报
+#: "no such column"。``app/schema.sql`` 第 3 行要求"新增字段必须配迁移"，
+#: 这张清单就是迁移：**先补列，再跑 schema**。
+_COLUMNS = (
+    ("route_geometry", "conversation_id", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """把 ``_COLUMNS`` 里缺的列加到已有表上（幂等，新库直接跳过）。"""
+    tables = {
+        row["name"]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    for table, column, ddl in _COLUMNS:
+        if table not in tables:
+            continue  # 新库：交给 schema.sql 的 CREATE TABLE
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db(config: AppConfig) -> Path:
     """建库 + 播种，幂等。返回库路径。"""
     global _db_path
@@ -56,6 +81,8 @@ def init_db(config: AppConfig) -> Path:
         conn = sqlite3.connect(path)
         try:
             _configure(conn)
+            # 补列必须在 executescript 之前：schema 里的 CREATE INDEX 引用了新列
+            _migrate(conn)
             conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
             _seed_demo(conn, config)
             conn.commit()

@@ -863,3 +863,25 @@ def test_me_dot_is_hidden_once_out_of_view():
     assert "px.x < -40" in block
     assert "px.x > w + 40" in block
     assert 'el.style.display = "none"' in block
+
+
+def test_geometry_requests_carry_the_conversation():
+    """取几何时要带上会话 id：服务端靠它记归属，删会话才能一起清。
+
+    纯记账 —— 传空、传错都不影响画图，所以拼在 URL 末尾、有就带没有就不带。
+    """
+    assert "function convQuery" in RM
+    assert RM.count("convQuery()") >= 2, "route_path 与 transit_path 都要带"
+    assert "st.conv = String((payload && payload.conv) || \"\")" in RM
+    assert "conv: currentConv || \"\"" in TABS
+
+
+def test_geometry_requests_carry_the_conversation():
+    """取几何时要带上会话 id：服务端靠它记归属，删会话才能一起清。
+
+    纯记账 —— 传空、传错都不影响画图，所以拼在 URL 末尾、有就带没有就不带。
+    """
+    assert "function convQuery" in RM
+    assert RM.count("convQuery()") >= 2, "route_path 与 transit_path 都要带"
+    assert "st.conv = String((payload && payload.conv) || \"\")" in RM
+    assert "conv: currentConv || \"\"" in TABS

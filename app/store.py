@@ -144,12 +144,20 @@ def delete_conversation(user_id: str, conversation_id: str, *, hard: bool = Fals
 
     磁盘上的图片文件**不删**：文件名是 ``sha1(原图URL)[:16]``，同一张图被多个
     会话/用户共用，删文件会让别的会话裂图。
+
+    ``route_geometry`` 也要一起清：它记了 ``conversation_id``（最后使用它的
+    会话）。不清的话，删完会话库里还留着几 MB 的折线，而且再没人能认领它们。
     """
     with db.tx() as conn:
         if hard:
             conn.execute(
                 "DELETE FROM shown_photos WHERE conversation_id = ? AND user_id = ?",
                 (conversation_id, user_id),
+            )
+            # 几何没有 user_id：一段路全站只有一行，谁删到谁清（见 schema.sql）
+            conn.execute(
+                "DELETE FROM route_geometry WHERE conversation_id = ?",
+                (conversation_id,),
             )
             cur = conn.execute(
                 "DELETE FROM conversations WHERE id = ? AND user_id = ?",
@@ -433,11 +441,14 @@ def get_artifact(user_id: str, artifact_id: str) -> dict[str, Any] | None:
 GEOMETRY_MAX_BYTES = 1024 * 1024
 
 
-def geometry_get(key: str) -> dict[str, Any] | None:
+def geometry_get(key: str, *, conv: str = "") -> dict[str, Any] | None:
     """按几何键取回一份**成功**的折线；没有就 ``None``。
 
     刻意不给它加 ``user_id``：几何跟"谁在看"无关，同一段路全站共用一份。
     这也正是它能省配额的原因 —— 不是"我的缓存"，是"这条路长什么样"。
+
+    ``conv`` 是**归属**（哪个会话在用），命中时顺手改成它。归谁不影响取数，
+    只决定"删这个会话时要不要把它一起清掉"；口径是最后使用者，见 schema.sql。
     """
     row = db.get_conn().execute(
         "SELECT payload_json FROM route_geometry WHERE key = ?", (str(key),)
@@ -454,12 +465,15 @@ def geometry_get(key: str) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or not payload.get("ok"):
         return None
 
-    # 命中计数只做体检用，失败不影响取数
+    # 命中计数只做体检用，失败不影响取数。
+    # ``NULLIF(conv,'')`` 让空归属保持原值：后台/旧调用不该把归属抹掉。
     try:
         with db.tx() as conn:
             conn.execute(
-                "UPDATE route_geometry SET hits = hits + 1, used_at = ? WHERE key = ?",
-                (_now(), str(key)),
+                "UPDATE route_geometry SET hits = hits + 1, used_at = ?,"
+                " conversation_id = COALESCE(NULLIF(?, ''), conversation_id)"
+                " WHERE key = ?",
+                (_now(), str(conv or ""), str(key)),
             )
     except Exception:  # noqa: BLE001 —— 统计写失败绝不能拖累画图
         pass
@@ -474,6 +488,7 @@ def geometry_put(
     origin: str,
     destination: str,
     payload: Any,
+    conversation_id: str = "",
 ) -> bool:
     """落一份几何。已存在就覆盖（同一段路重新取到更新的数据时以新为准）。
 
@@ -490,13 +505,18 @@ def geometry_put(
         conn.execute(
             "INSERT INTO route_geometry"
             " (key, kind, mode, origin, destination, payload_json, bytes,"
-            "  hits, created_at, used_at)"
-            " VALUES (?,?,?,?,?,?,?,0,?,?)"
+            "  hits, conversation_id, created_at, used_at)"
+            " VALUES (?,?,?,?,?,?,?,0,?,?,?)"
             " ON CONFLICT(key) DO UPDATE SET"
             "   payload_json = excluded.payload_json,"
             "   bytes = excluded.bytes,"
+            "   conversation_id = COALESCE(NULLIF(excluded.conversation_id, ''),"
+            "                              route_geometry.conversation_id),"
             "   used_at = excluded.used_at",
-            (str(key), kind, mode, origin, destination, body, size, now, now),
+            (
+                str(key), kind, mode, origin, destination, body, size,
+                str(conversation_id or ""), now, now,
+            ),
         )
     return True
 

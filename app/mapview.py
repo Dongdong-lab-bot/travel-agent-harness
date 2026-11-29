@@ -95,6 +95,11 @@ _geom_save: Any = None
 #: 内存缓存已经在前面挡掉了绝大多数重复，这里再挡一层，省掉每轮一次 UPDATE。
 _saved_keys: set[str] = set()
 
+#: 几何键 -> 上次落库时记的归属会话。
+#: 同一条路换一个会话看，要把归属挪过去 —— 否则删那个会话时清不掉它
+#: （hits 还在涨，``conversation_id`` 却指着上一个会话）。
+_saved_owner: dict[str, str] = {}
+
 
 def bind_geometry(load: Any, save: Any) -> None:
     """把持久层接上（幂等）。传 ``None`` 就是断开。"""
@@ -102,6 +107,7 @@ def bind_geometry(load: Any, save: Any) -> None:
     _geom_load, _geom_save = load, save
     with _lock:
         _saved_keys.clear()
+        _saved_owner.clear()
 
 
 def geometry_key(kind: str, mode: str, origin: str, destination: str) -> str:
@@ -157,19 +163,23 @@ def parse_latlng(text: str) -> tuple[float, float] | None:
     return lat, lng
 
 
-def route_path(mode: str, origin: str, destination: str) -> dict[str, Any]:
+def route_path(
+    mode: str, origin: str, destination: str, *, conv: str = ""
+) -> dict[str, Any]:
     """一段路线的折线几何（同步实现，由 API 层丢线程池调用）。
 
     ``origin`` / ``destination`` 必须是 ``fmt()`` 之后的 ``"纬度,经度"``。
     失败一律返回 ``ok=False`` + 机器可读的 ``reason``，让前端能分支；前端对任何
     失败都只是"这一段退回直线示意"，**不整块报错**。
+
+    ``conv`` 只是归属（哪个会话在看），不进几何键 —— 一段路全站一份。
     """
     mode = str(mode or "driving")
     return _cached((mode, str(origin), str(destination)),
-                   lambda: _fetch(mode, str(origin), str(destination)))
+                   lambda: _fetch(mode, str(origin), str(destination)), conv=conv)
 
 
-def transit_path(origin: str, destination: str) -> dict[str, Any]:
+def transit_path(origin: str, destination: str, *, conv: str = "") -> dict[str, Any]:
     """一段公交方案的**逐段几何**（步行接驳 + 每趟车 + 途经站）。
 
     与 ``route_path`` 的区别只在返回形状：公交一段里有"走 2 公里 → 坐 5 站 →
@@ -177,10 +187,10 @@ def transit_path(origin: str, destination: str) -> dict[str, Any]:
     前端拿到 ``legs`` 就一段一条线地画；拿不到就退回原来的直线示意。
     """
     return _cached(("transit", str(origin), str(destination)),
-                   lambda: _fetch_transit(str(origin), str(destination)))
+                   lambda: _fetch_transit(str(origin), str(destination)), conv=conv)
 
 
-def _cached(key: tuple[str, ...], build: Any) -> dict[str, Any]:
+def _cached(key: tuple[str, ...], build: Any, *, conv: str = "") -> dict[str, Any]:
     """三级取数：内存 → 库 → 上游。成功落库，失败只在内存里钉 ``FAIL_TTL`` 秒。
 
     折线与公交几何共用这一个入口 —— 两条通路如果各自抄一遍淘汰逻辑，
@@ -190,17 +200,22 @@ def _cached(key: tuple[str, ...], build: Any) -> dict[str, Any]:
     2026-11-26 之前几何只活在进程内存里，服务一重启、或者换个会话看同一段路，
     就得重新问腾讯 —— 用户说的"历史路线能不能存起来"就是这件事。
     """
+    conv = str(conv or "")
+    gkey = geometry_key(
+        "transit" if key[0] == "transit" else "path", key[0], key[1], key[2]
+    )
+
     with _lock:
         hit = _cache.get(key)
     if hit is not None and not _expired(hit):
         result = dict(hit["result"])
         result["cached"] = True
+        # 内存命中不经过库，归属得在这里补：不然同一条路在新会话里看了半天，
+        # 删这个会话时库里那行还挂着旧归属，清不掉。
+        _save_geometry(gkey, key, result, conv=conv)
         return result
 
-    gkey = geometry_key(
-        "transit" if key[0] == "transit" else "path", key[0], key[1], key[2]
-    )
-    stored = _load_geometry(gkey)
+    stored = _load_geometry(gkey, conv=conv)
     if stored is not None:
         with _lock:
             _cache[key] = {"ts": time.time(), "result": stored}
@@ -220,19 +235,19 @@ def _cached(key: tuple[str, ...], build: Any) -> dict[str, Any]:
             _cache.popitem(last=False)
 
     if result.get("ok"):
-        _save_geometry(gkey, key, result)
+        _save_geometry(gkey, key, result, conv=conv)
 
     out = dict(result)
     out["cached"] = False
     return out
 
 
-def _load_geometry(gkey: str) -> dict[str, Any] | None:
+def _load_geometry(gkey: str, *, conv: str = "") -> dict[str, Any] | None:
     """库里的几何。任何异常都当成"没有" —— 存不了/读不了绝不能挡住画图。"""
     if _geom_load is None:
         return None
     try:
-        payload = _geom_load(gkey)
+        payload = _geom_load(gkey, conv=conv)
     except Exception:  # noqa: BLE001 —— 见 docstring
         return None
     if not isinstance(payload, dict) or not payload.get("ok"):
@@ -240,15 +255,28 @@ def _load_geometry(gkey: str) -> dict[str, Any] | None:
     return payload
 
 
-def _save_geometry(gkey: str, key: tuple[str, ...], result: dict[str, Any]) -> None:
+def _save_geometry(
+    gkey: str, key: tuple[str, ...], result: dict[str, Any], *, conv: str = ""
+) -> None:
     """把成功的几何写库（每进程每条只写一次，覆盖由 SQL 的 upsert 保证）。
 
     注意 ``cached`` 这个字段是 ``_cached`` 自己加的，不能写进库 ——
     否则下次读出来会永远显示"命中缓存"，虽然无害，但语义就脏了。
+
+    唯一会被重复写的情况是**归属会话变了**：每换一个会话看同一段路，写一次
+    ``conversation_id``（payload 原样覆盖）。一次会话一次，忽略不计。
     """
-    if _geom_save is None or gkey in _saved_keys:
+    if _geom_save is None:
+        return
+    conv = str(conv or "")
+    with _lock:
+        wrote = gkey in _saved_keys
+        owner = _saved_owner.get(gkey, "")
+    if wrote and owner == conv:
         return
     body = {k: v for k, v in result.items() if k not in ("cached", "persisted")}
+    if not body.get("ok"):
+        return  # 失败不落库（内存命中的 result 也是成功态，这里兜一道）
     try:
         _geom_save(
             gkey,
@@ -257,11 +285,13 @@ def _save_geometry(gkey: str, key: tuple[str, ...], result: dict[str, Any]) -> N
             origin=key[1],
             destination=key[2],
             payload=body,
+            conversation_id=conv,
         )
     except Exception:  # noqa: BLE001
         return
     with _lock:
         _saved_keys.add(gkey)
+        _saved_owner[gkey] = conv
 
 
 def _fetch(mode: str, origin: str, destination: str) -> dict[str, Any]:
@@ -708,6 +738,7 @@ def reset_cache() -> None:
         _ip_cache.clear()
         _rev_cache.clear()
         _saved_keys.clear()
+        _saved_owner.clear()
 
 
 def stats() -> dict[str, int]:

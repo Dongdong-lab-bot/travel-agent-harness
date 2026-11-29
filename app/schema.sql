@@ -115,6 +115,11 @@ CREATE INDEX IF NOT EXISTS idx_art_conv
 -- **只存成功**（``ok=True``）。失败结论不落库：配额恢复、网络恢复、Key 换了
 -- 之后必须能重试，落库就等于把一次临时故障永久钉死。内存缓存给失败 60 秒，
 -- 这里一天都不给。
+--
+-- ``conversation_id`` 是**归属**，不是主键的一部分：几何仍然全站共用一份，
+-- 只是记住"最近是谁在用"。硬删会话时按它清掉，保证删完库里不留残渣。
+-- 口径是**最后使用者** —— 会话 A、B 都看过同一段路，这时删 A 会把这条几何
+-- 一起清掉，B 下次重新取一次并重新归属（自愈：不裂图、不报错，只是多一次请求）。
 CREATE TABLE IF NOT EXISTS route_geometry (
   key           TEXT PRIMARY KEY,
   kind          TEXT NOT NULL DEFAULT '',   -- path | transit
@@ -124,10 +129,12 @@ CREATE TABLE IF NOT EXISTS route_geometry (
   payload_json  TEXT NOT NULL,
   bytes         INTEGER NOT NULL DEFAULT 0, -- 落库字节数，用于容量体检
   hits          INTEGER NOT NULL DEFAULT 0, -- 被复用过几次（省了多少次请求）
+  conversation_id TEXT NOT NULL DEFAULT '', -- 最后使用它的会话（删会话时按它清）
   created_at    REAL NOT NULL,
   used_at       REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_geom_used ON route_geometry(used_at DESC);
+CREATE INDEX IF NOT EXISTS idx_geom_conv ON route_geometry(conversation_id);
 
 CREATE TABLE IF NOT EXISTS citations (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,

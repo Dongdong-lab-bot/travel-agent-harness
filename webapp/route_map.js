@@ -98,6 +98,7 @@
 
   var st = {
     dataKey: "",
+    conv: "",         // 当前会话 id：只用于几何归属（删会话时清库），不影响画图
     segs: [],
     lines: [],
     casings: [],
@@ -1420,6 +1421,12 @@
   /* 真实折线                                                            */
   /* ------------------------------------------------------------------ */
 
+  /** 几何请求带上"谁在看"。服务端只拿它记归属（删会话时一并清几何），
+   *  不参与取数 —— 传空也照常画。 */
+  function convQuery() {
+    return st.conv ? "&conv=" + encodeURIComponent(st.conv) : "";
+  }
+
   /** 取一段折线。返回 `{points, reason}`。
    *  失败也把 `reason` 带出来 —— 外层既要知道"重试有没有用"，也要能把真实
    *  原因报给用户；只返回 `null` 的话这两件事都做不到。 */
@@ -1427,7 +1434,8 @@
     var url =
       "/api/route_path?mode=" + encodeURIComponent(seg.mode) +
       "&from=" + encodeURIComponent(fix(seg.from.lat) + "," + fix(seg.from.lng)) +
-      "&to=" + encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng));
+      "&to=" + encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng)) +
+      convQuery();
 
     return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (res) {
@@ -1458,7 +1466,8 @@
       "/api/transit_path?from=" +
       encodeURIComponent(fix(seg.from.lat) + "," + fix(seg.from.lng)) +
       "&to=" +
-      encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng));
+      encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng)) +
+      convQuery();
 
     return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (res) {
@@ -1672,6 +1681,10 @@
     var segs = (payload && payload.segments) || [];
     var dataKey = (payload && payload.dataKey) || "";
 
+    // 归属跟着会话走。同一批数据重绘（切 tab/改宽度）也要更新，所以放在
+    // "同 dataKey 直接复用"之前 —— 两个会话理论上 dataKey 不同，但别赌。
+    st.conv = String((payload && payload.conv) || "");
+
     // 面板重绘会把 overlay 整块换掉，选点的那层 DOM 也随之消失。
     // 先收掉状态，免得遗留一个"on=true 但看不见"的选点模式继续吃 idle 事件。
     stopPick();
@@ -1808,6 +1821,7 @@
     clear: function () {
       stopPick();
       st.dataKey = "";
+      st.conv = "";
       st.segs = [];
       st.lines = [];
       st.casings = [];

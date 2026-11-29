@@ -333,7 +333,7 @@ def test_route_path_returns_geometry(client, monkeypatch):
     monkeypatch.setattr(
         mapview,
         "route_path",
-        lambda mode, origin, destination: {
+        lambda mode, origin, destination, conv="": {
             "ok": True,
             "mode": mode,
             "source": "baidu_lbs",
@@ -412,7 +412,7 @@ def test_transit_path_returns_legs(client, monkeypatch):
     monkeypatch.setattr(
         mapview,
         "transit_path",
-        lambda origin, destination: {
+        lambda origin, destination, conv="": {
             "ok": True,
             "mode": "transit",
             "source": "tencent_lbs",
@@ -559,4 +559,90 @@ def test_reverse_geocode_endpoint_passes_coords(client, monkeypatch):
 def test_reverse_geocode_rejects_impossible_latitude(client):
     """纬度超出 ±90 直接 422，不把脏参数带到上游配额里。"""
     res = client.get("/api/reverse_geocode?lat=999&lng=114")
+    assert res.status_code == 422
+
+
+def test_route_path_passes_conv_through(client, monkeypatch):
+    """""哪个会话在看"只是归属，不影响取数；不传也照常返回几何。"""
+    from app import mapview
+
+    seen = {}
+    monkeypatch.setattr(
+        mapview, "route_path",
+        lambda mode, origin, destination, conv="": seen.update(conv=conv) or {
+            "ok": True, "points": [{"lat": 30.65, "lng": 104.06}],
+        },
+    )
+
+    res = client.get(
+        "/api/route_path?mode=driving&from=30.65,104.06&to=30.64,104.08&conv=c_9"
+    )
+
+    assert res.status_code == 200
+    assert seen["conv"] == "c_9"
+
+
+def test_transit_path_passes_conv_through(client, monkeypatch):
+    from app import mapview
+
+    seen = {}
+    monkeypatch.setattr(
+        mapview, "transit_path",
+        lambda origin, destination, conv="": seen.update(conv=conv) or {
+            "ok": True, "legs": [],
+        },
+    )
+
+    client.get("/api/transit_path?from=30.65,104.06&to=30.64,104.08&conv=c_9")
+
+    assert seen["conv"] == "c_9"
+
+
+def test_conv_longer_than_a_conversation_id_is_rejected(client):
+    res = client.get(
+        "/api/route_path?mode=driving&from=30.65,104.06&to=30.64,104.08&conv=" + "x" * 65
+    )
+    assert res.status_code == 422
+
+
+def test_route_path_passes_conv_through(client, monkeypatch):
+    """""哪个会话在看"只是归属，不影响取数；不传也照常返回几何。"""
+    from app import mapview
+
+    seen = {}
+    monkeypatch.setattr(
+        mapview, "route_path",
+        lambda mode, origin, destination, conv="": seen.update(conv=conv) or {
+            "ok": True, "points": [{"lat": 30.65, "lng": 104.06}],
+        },
+    )
+
+    res = client.get(
+        "/api/route_path?mode=driving&from=30.65,104.06&to=30.64,104.08&conv=c_9"
+    )
+
+    assert res.status_code == 200
+    assert seen["conv"] == "c_9"
+
+
+def test_transit_path_passes_conv_through(client, monkeypatch):
+    from app import mapview
+
+    seen = {}
+    monkeypatch.setattr(
+        mapview, "transit_path",
+        lambda origin, destination, conv="": seen.update(conv=conv) or {
+            "ok": True, "legs": [],
+        },
+    )
+
+    client.get("/api/transit_path?from=30.65,104.06&to=30.64,104.08&conv=c_9")
+
+    assert seen["conv"] == "c_9"
+
+
+def test_conv_longer_than_a_conversation_id_is_rejected(client):
+    res = client.get(
+        "/api/route_path?mode=driving&from=30.65,104.06&to=30.64,104.08&conv=" + "x" * 65
+    )
     assert res.status_code == 422

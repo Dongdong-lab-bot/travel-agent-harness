@@ -331,6 +331,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         mode: str = Query("driving", max_length=16),
         origin: str = Query(..., alias="from", max_length=64),
         destination: str = Query(..., alias="to", max_length=64),
+        conv: str = Query("", max_length=64),
         _uid: str = Depends(user_id),
     ) -> dict[str, Any]:
         """一段路线的折线几何（地图画线用，**不进模型上下文**）。
@@ -342,6 +343,9 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         为什么不用 ``async def`` 直接调：``_geo.route_path`` 是同步 HTTP，
         放到事件循环里会卡住整站的 SSE。``to_thread`` 是最小改动。
+
+        ``conv`` 只用于记归属（删会话时一并清几何），不影响取数：几何仍然是
+        全站共享的一份。前端不传也完全正常工作。
         """
         start = mapview.parse_latlng(origin)
         end = mapview.parse_latlng(destination)
@@ -349,13 +353,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="bad_coords")
 
         return await asyncio.to_thread(
-            mapview.route_path, mode, mapview.fmt(*start), mapview.fmt(*end)
+            mapview.route_path, mode, mapview.fmt(*start), mapview.fmt(*end), conv=conv
         )
 
     @app.get("/api/transit_path")
     async def transit_path(
         origin: str = Query(..., alias="from", max_length=64),
         destination: str = Query(..., alias="to", max_length=64),
+        conv: str = Query("", max_length=64),
         _uid: str = Depends(user_id),
     ) -> dict[str, Any]:
         """公交方案的**逐段几何**（步行 / 公交 / 地铁 / 高铁各一段一条线）。
@@ -373,7 +378,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="bad_coords")
 
         return await asyncio.to_thread(
-            mapview.transit_path, mapview.fmt(*start), mapview.fmt(*end)
+            mapview.transit_path, mapview.fmt(*start), mapview.fmt(*end), conv=conv
         )
 
     @app.get("/api/intercity")

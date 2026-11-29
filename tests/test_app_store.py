@@ -539,3 +539,227 @@ def test_ensure_init_is_a_noop_once_initialised(tmp_path):
     assert not (tmp_path / "b.db").exists()
 
     db.reset_connections()
+
+
+# --------------------------------------------------------------------------- #
+# 路线几何的归属与清理（P2）
+# --------------------------------------------------------------------------- #
+
+GEOM = {"ok": True, "mode": "driving",
+        "points": [{"lat": 30.6, "lng": 104.0}, {"lat": 30.7, "lng": 104.1}]}
+GKEY = "path|driving|30.600000,104.000000|30.700000,104.100000"
+
+
+def _put_geom(conv=""):
+    return store.geometry_put(
+        GKEY, kind="path", mode="driving",
+        origin="30.600000,104.000000", destination="30.700000,104.100000",
+        payload=GEOM, conversation_id=conv,
+    )
+
+
+def _owner():
+    row = db.get_conn().execute(
+        "SELECT conversation_id FROM route_geometry WHERE key = ?", (GKEY,)
+    ).fetchone()
+    return None if row is None else row["conversation_id"]
+
+
+def test_geometry_remembers_which_conversation_used_it(appdb):
+    conv = store.create_conversation("u_demo")
+    assert _put_geom(conv["id"]) is True
+    assert _owner() == conv["id"]
+
+
+def test_geometry_owner_moves_to_the_last_reader(appdb):
+    """归属 = **最后使用者**。A 看过、B 又看，之后删 B 才该把它清掉。
+
+    几何本身仍然只有一行 —— 归属是"谁最近在用"，不是"谁的副本"。
+    """
+    a = store.create_conversation("u_demo", title="A")
+    b = store.create_conversation("u_demo", title="B")
+    _put_geom(a["id"])
+
+    assert store.geometry_get(GKEY, conv=b["id"]) is not None
+
+    assert _owner() == b["id"]
+    rows = db.get_conn().execute("SELECT COUNT(*) AS n FROM route_geometry").fetchone()
+    assert rows["n"] == 1, "两个会话看同一段路，库里仍然只有一行"
+
+
+def test_geometry_get_without_conv_keeps_the_owner(appdb):
+    """后台 / 老调用不带 conv，不能把归属抹空 —— 抹空那行就永远清不掉了。"""
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+    store.geometry_get(GKEY)
+    assert _owner() == conv["id"]
+
+
+def test_geometry_put_without_conv_keeps_the_owner(appdb):
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+    _put_geom("")  # 覆盖一次 payload，归属得留着
+    assert _owner() == conv["id"]
+
+
+def test_hard_delete_clears_the_geometry_it_used(appdb):
+    """彻底删聊天 → 库里不留残渣（折线是几 KB 到几十 KB 的 TEXT）。"""
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+
+    assert store.delete_conversation("u_demo", conv["id"], hard=True) is True
+
+    assert _owner() is None
+
+
+def test_soft_delete_keeps_the_geometry(appdb):
+    """软删（归档）是可恢复的：折线留着，恢复会话回看历史路线仍然零请求。"""
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+
+    store.delete_conversation("u_demo", conv["id"])
+
+    assert _owner() == conv["id"]
+
+
+def test_init_db_adds_conversation_id_to_an_old_table(tmp_path):
+    """老库升级：``CREATE TABLE IF NOT EXISTS`` 不会给已有表加列。
+
+    不补这一步，schema.sql 里那条 ``CREATE INDEX ...(conversation_id)``
+    会在**启动时**直接报 "no such column"，服务起不来。
+    """
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE route_geometry ("
+        " key TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '',"
+        " mode TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '',"
+        " destination TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL,"
+        " bytes INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0,"
+        " created_at REAL NOT NULL, used_at REAL NOT NULL DEFAULT 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db(replace(AppConfig(), db_path=path))
+    cols = {
+        row["name"]
+        for row in db.get_conn().execute("PRAGMA table_info(route_geometry)")
+    }
+    db.reset_connections()
+
+    assert "conversation_id" in cols
+
+
+# --------------------------------------------------------------------------- #
+# 路线几何的归属与清理（P2）
+# --------------------------------------------------------------------------- #
+
+GEOM = {"ok": True, "mode": "driving",
+        "points": [{"lat": 30.6, "lng": 104.0}, {"lat": 30.7, "lng": 104.1}]}
+GKEY = "path|driving|30.600000,104.000000|30.700000,104.100000"
+
+
+def _put_geom(conv=""):
+    return store.geometry_put(
+        GKEY, kind="path", mode="driving",
+        origin="30.600000,104.000000", destination="30.700000,104.100000",
+        payload=GEOM, conversation_id=conv,
+    )
+
+
+def _owner():
+    row = db.get_conn().execute(
+        "SELECT conversation_id FROM route_geometry WHERE key = ?", (GKEY,)
+    ).fetchone()
+    return None if row is None else row["conversation_id"]
+
+
+def test_geometry_remembers_which_conversation_used_it(appdb):
+    conv = store.create_conversation("u_demo")
+    assert _put_geom(conv["id"]) is True
+    assert _owner() == conv["id"]
+
+
+def test_geometry_owner_moves_to_the_last_reader(appdb):
+    """归属 = **最后使用者**。A 看过、B 又看，之后删 B 才该把它清掉。
+
+    几何本身仍然只有一行 —— 归属是"谁最近在用"，不是"谁的副本"。
+    """
+    a = store.create_conversation("u_demo", title="A")
+    b = store.create_conversation("u_demo", title="B")
+    _put_geom(a["id"])
+
+    assert store.geometry_get(GKEY, conv=b["id"]) is not None
+
+    assert _owner() == b["id"]
+    rows = db.get_conn().execute("SELECT COUNT(*) AS n FROM route_geometry").fetchone()
+    assert rows["n"] == 1, "两个会话看同一段路，库里仍然只有一行"
+
+
+def test_geometry_get_without_conv_keeps_the_owner(appdb):
+    """后台 / 老调用不带 conv，不能把归属抹空 —— 抹空那行就永远清不掉了。"""
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+    store.geometry_get(GKEY)
+    assert _owner() == conv["id"]
+
+
+def test_geometry_put_without_conv_keeps_the_owner(appdb):
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+    _put_geom("")  # 覆盖一次 payload，归属得留着
+    assert _owner() == conv["id"]
+
+
+def test_hard_delete_clears_the_geometry_it_used(appdb):
+    """彻底删聊天 → 库里不留残渣（折线是几 KB 到几十 KB 的 TEXT）。"""
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+
+    assert store.delete_conversation("u_demo", conv["id"], hard=True) is True
+
+    assert _owner() is None
+
+
+def test_soft_delete_keeps_the_geometry(appdb):
+    """软删（归档）是可恢复的：折线留着，恢复会话回看历史路线仍然零请求。"""
+    conv = store.create_conversation("u_demo")
+    _put_geom(conv["id"])
+
+    store.delete_conversation("u_demo", conv["id"])
+
+    assert _owner() == conv["id"]
+
+
+def test_init_db_adds_conversation_id_to_an_old_table(tmp_path):
+    """老库升级：``CREATE TABLE IF NOT EXISTS`` 不会给已有表加列。
+
+    不补这一步，schema.sql 里那条 ``CREATE INDEX ...(conversation_id)``
+    会在**启动时**直接报 "no such column"，服务起不来。
+    """
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE route_geometry ("
+        " key TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '',"
+        " mode TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '',"
+        " destination TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL,"
+        " bytes INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0,"
+        " created_at REAL NOT NULL, used_at REAL NOT NULL DEFAULT 0)"
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db(replace(AppConfig(), db_path=path))
+    cols = {
+        row["name"]
+        for row in db.get_conn().execute("PRAGMA table_info(route_geometry)")
+    }
+    db.reset_connections()
+
+    assert "conversation_id" in cols

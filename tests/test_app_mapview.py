@@ -383,7 +383,7 @@ def test_persisted_geometry_short_circuits_upstream(monkeypatch):
         calls.append(a)
         raise AssertionError("命中库之后不该再打上游")
 
-    load = lambda key: {"ok": True, "mode": "driving", "points": [
+    load = lambda key, conv="": {"ok": True, "mode": "driving", "points": [
         {"lat": 30.6598, "lng": 104.0633}, {"lat": 30.6421, "lng": 104.0831}]}
     mapview.bind_geometry(load, lambda *a, **k: True)
     monkeypatch.setattr(mapview, "_fetch", boom)
@@ -594,3 +594,105 @@ def test_reverse_lookup_treats_sea_as_no_address(monkeypatch):
     assert out["ok"] is False
     assert out["reason"] == "no_address"
     assert out["lat"] == 22.505
+
+
+# ---- 归属：几何记住"哪个会话在用"（P2） ----
+# 几何是全站共享的一份（所以省配额），但必须记住最后谁在用，否则
+# 删会话时清不掉它 —— 库里会一直挂着几 MB 没人认领的折线。
+
+
+def test_conv_is_passed_to_load_and_save(monkeypatch):
+    seen = []
+    mapview.bind_geometry(
+        lambda key, conv="": seen.append(("load", conv)) or None,
+        lambda key, **kw: seen.append(("save", kw.get("conversation_id"))) or True,
+    )
+    monkeypatch.setattr(
+        mapview, "_fetch",
+        lambda *a: {"ok": True, "mode": "driving",
+                    "points": [{"lat": 30.65, "lng": 104.06}, {"lat": 30.64, "lng": 104.08}]},
+    )
+
+    mapview.route_path("driving", ORIGIN, DEST, conv="c_42")
+
+    assert seen == [("load", "c_42"), ("save", "c_42")]
+
+
+def test_conv_does_not_enter_the_geometry_key():
+    """归属不进键：同一段路在两个会话里必须命中同一行，否则等于没省配额。"""
+    assert mapview.geometry_key("path", "driving", "a", "b") == "path|driving|a|b"
+
+
+def test_memory_hit_still_moves_the_owner(monkeypatch):
+    """第二次取同一段路走的是**内存**，不经过库 —— 归属在这里也要跟着挪。
+
+    漏了这一步的现象很隐蔽：B 会话里明明一直能画出这条线，删 B 却清不掉
+    库里那行（``conversation_id`` 还指着 A），要等服务重启才"自愈"。
+    """
+    saves = []
+    mapview.bind_geometry(
+        lambda key, conv="": None,
+        lambda key, **kw: saves.append(kw.get("conversation_id")) or True,
+    )
+    monkeypatch.setattr(
+        mapview, "_fetch",
+        lambda *a: {"ok": True, "mode": "driving",
+                    "points": [{"lat": 30.65, "lng": 104.06}, {"lat": 30.64, "lng": 104.08}]},
+    )
+
+    mapview.route_path("driving", ORIGIN, DEST, conv="c_1")
+    again = mapview.route_path("driving", ORIGIN, DEST, conv="c_2")
+
+    assert again["cached"] is True
+    assert saves == ["c_1", "c_2"]
+
+
+# ---- 归属：几何记住"哪个会话在用"（P2） ----
+# 几何是全站共享的一份（所以省配额），但必须记住最后谁在用，否则
+# 删会话时清不掉它 —— 库里会一直挂着几 MB 没人认领的折线。
+
+
+def test_conv_is_passed_to_load_and_save(monkeypatch):
+    seen = []
+    mapview.bind_geometry(
+        lambda key, conv="": seen.append(("load", conv)) or None,
+        lambda key, **kw: seen.append(("save", kw.get("conversation_id"))) or True,
+    )
+    monkeypatch.setattr(
+        mapview, "_fetch",
+        lambda *a: {"ok": True, "mode": "driving",
+                    "points": [{"lat": 30.65, "lng": 104.06}, {"lat": 30.64, "lng": 104.08}]},
+    )
+
+    mapview.route_path("driving", ORIGIN, DEST, conv="c_42")
+
+    assert seen == [("load", "c_42"), ("save", "c_42")]
+
+
+def test_conv_does_not_enter_the_geometry_key():
+    """归属不进键：同一段路在两个会话里必须命中同一行，否则等于没省配额。"""
+    assert mapview.geometry_key("path", "driving", "a", "b") == "path|driving|a|b"
+
+
+def test_memory_hit_still_moves_the_owner(monkeypatch):
+    """第二次取同一段路走的是**内存**，不经过库 —— 归属在这里也要跟着挪。
+
+    漏了这一步的现象很隐蔽：B 会话里明明一直能画出这条线，删 B 却清不掉
+    库里那行（``conversation_id`` 还指着 A），要等服务重启才"自愈"。
+    """
+    saves = []
+    mapview.bind_geometry(
+        lambda key, conv="": None,
+        lambda key, **kw: saves.append(kw.get("conversation_id")) or True,
+    )
+    monkeypatch.setattr(
+        mapview, "_fetch",
+        lambda *a: {"ok": True, "mode": "driving",
+                    "points": [{"lat": 30.65, "lng": 104.06}, {"lat": 30.64, "lng": 104.08}]},
+    )
+
+    mapview.route_path("driving", ORIGIN, DEST, conv="c_1")
+    again = mapview.route_path("driving", ORIGIN, DEST, conv="c_2")
+
+    assert again["cached"] is True
+    assert saves == ["c_1", "c_2"]

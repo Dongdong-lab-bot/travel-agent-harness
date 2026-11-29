@@ -581,7 +581,13 @@
     var sheet = $("#route-sheet");
     if (window.RouteMap) {
       window.RouteMap.setBottomInset(sheet ? sheet.offsetHeight : 260);
-      window.RouteMap.show({ segments: segs, dataKey: dataKey, city: routeCity() });
+      // conv 只用于几何归属：服务端据此在删会话时把对应的折线一起清掉
+      window.RouteMap.show({
+        segments: segs,
+        dataKey: dataKey,
+        city: routeCity(),
+        conv: currentConv || ""
+      });
     }
   }
 
