@@ -768,6 +768,9 @@ body.lb-open { overflow: hidden; }
   padding: 5px 2px; font-size: 12px; line-height: 1.45; color: var(--ink);
 }
 .seg-step + .seg-step { border-top: 1px solid #f1f3f6; }
+/* 老产物的 alternatives 只带回里程/时长，没有逐段：说清"这套没明细"，
+   不留一块空白（看着像界面坏了） */
+.seg-step-empty { padding: 5px 2px; font-size: 12px; line-height: 1.45; color: var(--muted); }
 /* 色块取自地图同一份调色板（内联 background 由 tabs.js 写） */
 .swatch { flex: none; width: 4px; height: 13px; border-radius: 2px; align-self: center; }
 /* 方案 chip：一段公交可能带回 2~3 套走法，选中的那套地图上是满色，

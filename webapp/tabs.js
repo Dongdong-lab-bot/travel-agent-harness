@@ -29,6 +29,13 @@
   var lastSegs = [];           // 当前这批分段：班次晚到时按索引回填卡片
   var loadSeq = 0;             // 并发 load 守卫：后发的那次为准
 
+  /* 每段当前选中的方案号（`{段下标: 方案下标}`）。卡片上的里程、换乘、逐步骤
+     都跟着它走；地图走 ``RouteMap.selectOption``。
+     为什么要单独存：``applyTrip`` 在班次到货时会重写卡片的 meta，重绘时若不知道
+     当前是哪一套，就会把用户选好的方案 3 又写成方案 1 的里程。整层重绘（换版本、
+     换会话）时清空 —— 旧下标可能指向不存在的方案。 */
+  var optBySeg = {};
+
   /* 版本：一次提问 = 一版。``routeVersions`` 是这条会话的版本表（按发生顺序，
      ``no`` 从 1 起），``viewMid`` 是**正在看**的那一版的消息 id。
      空串 = 最新一版 —— 它必须能被区分出来：用户看完旧版再发一句新的，
@@ -228,6 +235,8 @@
     // 版本表属于"上一条会话"，不清会让新会话的抽屉短暂显示旧会话的「第 2/3 版」
     routeVersions = [];
     viewMid = "";
+    // 方案选择跟着这一批数据走：换会话后旧下标可能指向不存在的方案
+    optBySeg = {};
     loadSeq += 1;
     clearDots();
 
@@ -602,19 +611,26 @@
    *  顺序必须与几何的 `options` 一致（都按腾讯返回的 routes 顺序），
    *  否则会出现"点方案 2、地图画方案 3"。两边都源自同一次 direction 请求。
    *  只有一套时返回 `null` —— 卡片上不出现 chip。
+   *
+   *  每套都带上**自己的**里程/耗时/换乘/逐步骤：方案之间不只是"同一条路的另一种
+   *  画法"，换乘站、线路、步数都不一样（实测方案 3 是观光巴士，只有 3 步）。
+   *  只切地图不切明细，就是"点了方案 2、下面还是方案 1 的走法"。
    */
   function optList(p) {
-    function one(a, distance, duration) {
+    function one(distance, duration, transfer, segments) {
       return {
         // 与分段卡的 km 用同一个换算：米 -> 一位小数的公里
         km: distance ? Math.round(distance / 100) / 10 : null,
-        minutes: duration != null ? duration : null
+        minutes: duration != null ? Math.round(duration) : null,
+        transfer: transfer || 0,
+        steps: stepList(segments),
+        legs: legChain(segments)
       };
     }
-    var list = [one(p, p.distance_meters, p.duration_minutes)];
+    var list = [one(p.distance_meters, p.duration_minutes, p.transfer_count, p.segments)];
     (p.alternatives || []).forEach(function (a) {
       if (!a) return;
-      list.push(one(a, a.distance_meters, a.duration_minutes));
+      list.push(one(a.distance_meters, a.duration_minutes, a.transfer_count, a.segments));
     });
     return list.length > 1 ? list : null;
   }
@@ -765,6 +781,8 @@
     var overlay = $("#route-overlay");
     if (overlay && dataKey !== lastRouteKey) {
       lastRouteKey = dataKey;
+      // 重绘 = 换了一批分段（换版本 / 重新规划）：旧方案下标可能越界
+      optBySeg = {};
       var prevSnap = (($("#route-sheet") || {}).dataset || {}).snap || "half";
       overlay.innerHTML = routeOverlayHtml(segs);
       var fresh = $("#route-sheet");
@@ -807,13 +825,31 @@
         status;
     }
 
+    var detail = sumText(segs);
+
+    var cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
+
+    return bar +
+      '<div id="route-sheet" data-snap="half"><div class="grab"></div>' + verBarHtml() +
+      '<div class="route-sum"><b>' + esc(segs.length + " 段") + "</b>" +
+      "<span>" + esc(detail) + "</span></div>" +
+      '<div class="seg-list">' + cards + "</div></div>" +
+      status;
+  }
+
+  /** 抽屉摘要那行「市内约 8.8 km · 点分段放大」。
+   *
+   *  公里数按**每段当前选中的方案**求和：切到方案 3（6.4 km）时摘要不能还写
+   *  8.8 —— 卡片写 6.4、摘要写 8.8，两处打架比不写更让人犯迷糊。
+   */
+  function sumText(segs) {
     // 只把市内段相加。跨城段是直线距离，和路网公里不是一个口径，
     // 加在一起会得到「约 2118.0 km」这种没有意义的数。
     var cityKm = 0;
     var crossCount = 0;
-    segs.forEach(function (s) {
+    segs.forEach(function (s, i) {
       if (s.scope === "cross") crossCount += 1;
-      else cityKm += s.km || 0;
+      else cityKm += segView(s, i).km || 0;
     });
     var detail = [];
     if (cityKm) detail.push("市内约 " + cityKm.toFixed(1) + " km");
@@ -823,15 +859,7 @@
       detail.push(crossCount < segs.length ? "跨城 " + crossCount + " 段" : "跨城 · 直线示意");
     }
     detail.push("点分段放大");
-
-    var cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
-
-    return bar +
-      '<div id="route-sheet" data-snap="half"><div class="grab"></div>' + verBarHtml() +
-      '<div class="route-sum"><b>' + esc(segs.length + " 段") + "</b>" +
-      "<span>" + esc(detail.join(" · ")) + "</span></div>" +
-      '<div class="seg-list">' + cards + "</div></div>" +
-      status;
+    return detail.join(" · ");
   }
 
   /** 一张分段卡：**段头常显，明细默认折叠**。
@@ -843,41 +871,107 @@
    *  不画箭头 —— 画了就是告诉用户"点我有点东西"，点开却什么都没有。
    */
   function segCardHtml(s, i) {
-    // 跨城段的 duration_minutes 是**门到门**（接驳 + 车上 + 接驳），
-    // 写「高铁 · 649 分钟」会被读成车上坐 649 分钟 —— 实测 649 = 72 + 512 + 65。
-    // 标成「全程」才对得上下面那三行。
-    var mins = s.minutes != null
-      ? " · " + (s.scope === "cross" ? "全程 " : "") + s.minutes + " 分钟"
-      : "";
-    // 公交段：徽章文字按换乘链说（地铁/公交/地铁+公交），颜色取"最占时间那段的
-    // 颜色"，并在前面画一条与地图同色的色条 —— 卡片与线从此是同一套语言。
-    var legs = s.legs;
-    var label = (legs && legLabel(legs)) || MODE_CN[s.mode] || s.mode;
-    var tint = legs ? legTint(legs) : "";
-    var steps = s.steps;
-    var expandable = !!(steps || s.opts);
+    // 这一段此刻正在看的那一套方案：里程、耗时、换乘、逐步骤都取自它。
+    // 少了这一步就会出现"点了方案 2、地图换了、下面还是方案 1 的走法"。
+    var v = segView(s, i);
+    var mins = segMinsText(v);
+    var opts = s.opts;
+    var steps = opts ? null : v.steps;
+    var expandable = !!(steps || opts);
 
     return '<div class="seg-card" role="button" tabindex="0" data-seg="' + i +
       '" aria-expanded="false">' +
-      '<div class="seg-head">' +
-      '<span class="seg-mode ' + s.mode + (legs ? " has-legs" : "") + '"' +
-      (tint ? ' style="color:' + tint + '"' : "") + ">" +
-      legBar(legs) + esc(label) + esc(mins) + "</span>" +
+      '<div class="seg-head">' + segModeHtml(v, mins) +
       (expandable ? '<i class="seg-chev" aria-hidden="true"></i>' : "") +
       "</div>" +
       '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
-      '<div class="seg-meta">' + segMetaHtml(s, i) + "</div>" +
+      '<div class="seg-meta">' + segMetaHtml(v, i) + "</div>" +
       (expandable
-        ? '<div class="seg-detail" hidden>' + optsHtml(s.opts) + stepsHtml(steps) + "</div>"
+        ? '<div class="seg-detail" hidden>' + optsHtml(opts) + optsStepsHtml(opts, v.steps) + "</div>"
         : "") +
       "</div>";
   }
 
-  /** 逐步骤明细。色块颜色与地图**同源**（TravelPalette.LEG），不另抄 hex。 */
-  function stepsHtml(steps) {
-    if (!steps || !steps.length) return "";
+  /** 某一段**此刻**选中的方案号。越界一律归 0 —— 切版本后旧下标可能指向
+   *  不存在的方案，让它去索引别的方案比归零更糟。 */
+  function optOf(i) {
+    var v = Number(optBySeg[i]);
+    var n = ((lastSegs[i] || {}).opts || []).length;
+    if (!isFinite(v) || v < 0) return 0;
+    if (n && v >= n) return 0;
+    return Math.floor(v) || 0;
+  }
+
+  /** 把分段与"选中方案"合成一份视图：``km/minutes/transfer/legs/steps`` 换成
+   *  那一套的值，起终点、跨城标记、日期这些与方案无关的照旧。
+   *
+   *  单套方案（无 chip）原样返回 —— 不能让没有 alternatives 的段也走一遍改写，
+   *  老产物里 ``segments`` 可能缺失，改写反而把它弄成空。
+   */
+  function segView(s, i) {
+    var list = s.opts;
+    if (!list || !list.length) return s;
+    var o = list[optOf(i)];
+    if (!o) return s;
+    return {
+      key: s.key, artId: s.artId,
+      mode: s.mode, scope: s.scope, from: s.from, to: s.to, date: s.date,
+      km: o.km, minutes: o.minutes, transfer: o.transfer,
+      // 这一套没给换乘链/步骤时退回主方案的：宁可展示粗略的一套，
+      // 也别让卡片突然空一块（老产物的 alternatives 只有里程和时长）
+      legs: o.legs || s.legs,
+      steps: o.steps || s.steps,
+      opts: s.opts
+    };
+  }
+
+  /** 「 · 50 分钟」。跨城段标「全程」：它的 duration_minutes 是**门到门**
+   *  （接驳 + 车上 + 接驳），写「高铁 · 649 分钟」会被读成车上坐 649 分钟
+   *  —— 实测 649 = 72 + 512 + 65。 */
+  function segMinsText(s) {
+    if (s.minutes == null) return "";
+    return " · " + (s.scope === "cross" ? "全程 " : "") + s.minutes + " 分钟";
+  }
+
+  /** 段头徽章：色条 + 「地铁 · 50 分钟」。抽出来是因为切方案时要整块重建
+   *  （方案 3 是观光巴士，文字和颜色都得跟着变）。 */
+  function segModeHtml(s, mins) {
+    var legs = s.legs;
+    var label = (legs && legLabel(legs)) || MODE_CN[s.mode] || s.mode;
+    var tint = legs ? legTint(legs) : "";
+    return '<span class="seg-mode ' + s.mode + (legs ? " has-legs" : "") + '"' +
+      (tint ? ' style="color:' + tint + '"' : "") + ">" +
+      legBar(legs) + esc(label) + esc(mins) + "</span>";
+  }
+
+  /** 逐方案一栏明细：每套方案一个 ``.seg-steps``，只有选中的那栏可见。
+   *
+   *  不能只换一份：切换时用户要能对照"这套多换一次乘、多走 300 米"，
+   *  而且高度会跳（方案 3 只有 3 步），留一份会让抽屉忽高忽低。
+   */
+  function optsStepsHtml(opts, fallback) {
+    if (!opts || opts.length < 2) return stepsHtml(fallback);
+    return opts.map(function (o, v) {
+      return stepsHtml(o.steps, v);
+    }).join("");
+  }
+
+  /** 逐步骤明细。色块颜色与地图**同源**（TravelPalette.LEG），不另抄 hex。
+   *
+   *  ``opt`` 非空 = 这是「第 opt 套方案」那一栏：打上 ``data-opt``，只有第 0 栏
+   *  默认可见，其余 ``hidden``（切换时只翻可见性，不重绘 —— 重绘会丢滚动位置）。 */
+  function stepsHtml(steps, opt) {
+    var attr = opt == null ? "" : ' data-opt="' + opt + '"';
+    var hide = opt == null || opt === 0 ? "" : " hidden";
+    if (!steps || !steps.length) {
+      // 老产物的 alternatives 可能只有里程和时长：说清"这套没明细"，
+      // 而不是留一块空白让人以为界面坏了
+      return opt == null ? "" :
+        '<ol class="seg-steps is-empty"' + attr + hide + ">" +
+        '<li class="seg-step-empty">这套方案没有逐步骤明细</li></ol>';
+    }
     var pal = legPalette();
-    return '<ol class="seg-steps">' + steps.map(function (st, k) {
+    return "<ol class=\"seg-steps\"" + attr + hide + ">" + steps.map(function (st, k) {
       var color = (pal[st.kind] || {}).color || "currentColor";
       return '<li class="seg-step" data-step="' + k + '">' +
         '<i class="swatch" style="background:' + color + '"></i>' +
@@ -1006,12 +1100,16 @@
     }).join("");
   }
 
-  /** 班次到货：只改这一张卡片的文字，不重绘抽屉（重绘会丢滚动位置与选中态）。 */
+  /** 班次到货：只改这一张卡片的文字，不重绘抽屉（重绘会丢滚动位置与选中态）。
+   *
+   *  meta 必须按**当前选中的方案**重算：否则用户选了方案 3（6.4 km），班次一到
+   *  meta 就被写回方案 1 的 8.8 km —— 卡片内部自相矛盾。
+   */
   function applyTrip(i, trip) {
     var card = document.querySelector('#route-overlay .seg-card[data-seg="' + i + '"]');
     if (!card) return;
     var metaEl = card.querySelector(".seg-meta");
-    if (metaEl) metaEl.innerHTML = segMetaHtml(lastSegs[i] || {}, i);
+    if (metaEl) metaEl.innerHTML = segMetaHtml(segView(lastSegs[i] || {}, i), i);
     // 赶不上的段标红：状态条只有一行，用户翻卡片时也必须看得出来
     if (trip && trip.timing && trip.timing.feasible === false) {
       card.classList.add("miss");
@@ -1102,7 +1200,11 @@
     if (detail) detail.hidden = !open;
   }
 
-  /** 选方案 chip：只换高亮，不重绘抽屉（重绘会丢滚动位置）。 */
+  /** 选方案 chip：换高亮 + 把卡片的里程/换乘/逐步骤一并换到那一套。
+   *
+   *  只换高亮不换明细，就是用户看到的那个问题：地图上的线变了、下面还是方案 1
+   *  的走法（换乘站在科苑，图上却绕去深大）。不重绘抽屉 —— 重绘会丢滚动位置。
+   */
   function pickOption(card, chip) {
     var i = Number(card.dataset.seg);
     var v = Number(chip.dataset.opt) || 0;
@@ -1114,7 +1216,41 @@
     }
     // 先让这张卡进入选中态（其他段压淡），再切方案（把视野跟到这套上）
     if (!card.classList.contains("on")) selectSeg(i);
+    syncOption(card, i, v);
     if (window.RouteMap) window.RouteMap.selectOption(i, v);
+  }
+
+  /** 把一张卡切到第 ``v`` 套方案：段头、里程/换乘、明细栏各换各的。
+   *
+   *  ``optBySeg`` 先记下，于是 ``segView`` 取到的就是新那套；``applyTrip``
+   *  随后重写 meta 时也会用同一套数字，不会把用户选好的方案覆盖回方案 1。
+   */
+  function syncOption(card, i, v) {
+    optBySeg[i] = v;
+    var seg = lastSegs[i];
+    if (!seg) return;
+    var view = segView(seg, i);
+
+    var head = card.querySelector(".seg-head");
+    if (head) {
+      // 箭头要保留：它是 DOM，不是文字
+      head.innerHTML = segModeHtml(view, segMinsText(view)) +
+        (head.querySelector(".seg-chev") ? '<i class="seg-chev" aria-hidden="true"></i>' : "");
+    }
+    var meta = card.querySelector(".seg-meta");
+    if (meta) meta.innerHTML = segMetaHtml(view, i);
+
+    // 抽屉摘要的公里数是各段之和，换一套方案就得重算（否则卡片 6.4、
+    // 摘要 8.8 两处打架）
+    var sum = document.querySelector("#route-overlay .route-sum span");
+    if (sum && lastSegs.length) sum.textContent = sumText(lastSegs);
+
+    // 明细栏：只翻可见性。没有任何一栏匹配（老产物没 data-opt）时不动，
+    // 免得把所有栏都隐藏掉、卡片变成空白
+    var cols = card.querySelectorAll(".seg-detail .seg-steps[data-opt]");
+    for (var k = 0; k < cols.length; k++) {
+      cols[k].hidden = Number(cols[k].dataset.opt) !== v;
+    }
   }
 
   function selectSeg(i) {

@@ -323,7 +323,7 @@ def test_card_detail_is_folded_by_default():
 def test_only_expandable_cards_get_a_chevron():
     """没有步骤、也没有方案 chip 的段（驾车）不画箭头 —— 画了就是骗点。"""
     card = _fn(TABS, "segCardHtml", "  /** 逐步骤明细")
-    assert "var expandable = !!(steps || s.opts);" in card
+    assert "var expandable = !!(steps || opts);" in card
     assert "seg-chev" in card and 'aria-hidden="true"' in card
 
 
@@ -382,3 +382,137 @@ def test_expanding_scrolls_the_card_into_view():
     """
     tog = _fn(TABS, "toggleSeg", "  function setOpen")
     assert 'scrollIntoView({ block: "nearest" })' in tog
+
+
+# ----------------------------------------------------------------------
+# 切方案要把明细一起换掉（用户 2026-12-02 反馈）
+#
+# 在这之前 chip 只改地图高亮：线换到方案 2 了，下面还是方案 1 的换乘站
+# （方案 2 在深大换 1 号线，明细却写着科苑换 2 号线）。三套方案的里程、
+# 换乘次数、步数都不同，必须各占一栏。
+# ----------------------------------------------------------------------
+
+def test_each_option_carries_its_own_steps_and_legs():
+    """``alternatives`` 里本来就有各自的 ``segments``，前端以前只取了里程和时长。
+
+    方案 3 是观光巴士（3 步、0 次换乘），跟方案 1 的地铁完全不是一条线；
+    不带上 steps，界面上就只能一直显示方案 1 的走法。
+    """
+    block = TABS.split("function optList(", 1)[1].split("function interleaveCityCross", 1)[0]
+    assert "steps: stepList(segments)" in block
+    assert "legs: legChain(segments)" in block
+    assert "transfer: transfer || 0" in block
+
+
+def test_one_step_column_per_option():
+    """每套方案一栏：切换时只翻可见性，不用重算 DOM（也不会丢滚动位置）。"""
+    block = TABS.split("function optsStepsHtml(", 1)[1].split("function stepsHtml(", 1)[0]
+    assert "opts.map" in block
+    assert "stepsHtml(o.steps, v)" in block
+    assert "opts.length < 2" in block, "只有一套时别包一层无意义的 data-opt"
+
+
+def test_other_columns_start_hidden():
+    """除第一栏外全部 hidden —— 三套明细同时铺开会把抽屉顶满。"""
+    block = TABS.split("function stepsHtml(", 1)[1].split("/** 方案 chip", 1)[0]
+    assert 'opt === 0 ? "" : " hidden"' in block
+    assert "data-opt=" in block
+
+
+def test_switching_option_swaps_head_meta_and_steps():
+    """段头（地铁/观光巴士）、里程换乘、明细，三处都得跟着换。
+
+    只换其中一处就是自相矛盾：卡片写「8.8 km」、图上却是 6.4 km 那条。
+    """
+    block = TABS.split("function syncOption(", 1)[1].split("function selectSeg(", 1)[0]
+    assert "optBySeg[i] = v;" in block
+    assert "segModeHtml(view" in block
+    assert "segMetaHtml(view" in block
+    assert "cols[k].hidden" in block
+
+
+def test_option_choice_is_not_overwritten_by_trip_arrival():
+    """班次到货会重写 ``.seg-meta``。若按主方案重算，用户选好的方案 3 会
+
+    在几秒后被写回方案 1 的里程 —— 卡片内部自相矛盾，且看不出是谁改的。
+    """
+    block = _fn(TABS, "applyTrip", "  function bindRouteOverlay")
+    assert "segView(lastSegs[i] || {}, i)" in block
+
+
+def test_option_choice_resets_with_the_batch():
+    """换版本 / 换会话后旧下标可能越界，指向另一套方案。"""
+    assert "optBySeg = {};" in TABS
+    reset = _fn(TABS, "reset(convId)", "    loadSeq += 1;")
+    assert "optBySeg = {};" in reset
+
+
+# ----------------------------------------------------------------------
+# 切方案要把明细一起换掉（用户 2026-12-02 反馈）
+#
+# 在这之前 chip 只改地图高亮：线换到方案 2 了，下面还是方案 1 的换乘站
+# （方案 2 在深大换 1 号线，明细却写着科苑换 2 号线）。三套方案的里程、
+# 换乘次数、步数都不同，必须各占一栏。
+# ----------------------------------------------------------------------
+
+def test_each_option_carries_its_own_steps_and_legs():
+    """``alternatives`` 里本来就有各自的 ``segments``，前端以前只取了里程和时长。
+
+    方案 3 是观光巴士（3 步、0 次换乘），跟方案 1 的地铁完全不是一条线；
+    不带上 steps，界面上就只能一直显示方案 1 的走法。
+    """
+    block = TABS.split("function optList(", 1)[1].split("function interleaveCityCross", 1)[0]
+    assert "steps: stepList(segments)" in block
+    assert "legs: legChain(segments)" in block
+    assert "transfer: transfer || 0" in block
+
+
+def test_one_step_column_per_option():
+    """每套方案一栏：切换时只翻可见性，不用重算 DOM（也不会丢滚动位置）。"""
+    block = TABS.split("function optsStepsHtml(", 1)[1].split("function stepsHtml(", 1)[0]
+    assert "opts.map" in block
+    assert "stepsHtml(o.steps, v)" in block
+    assert "opts.length < 2" in block, "只有一套时别包一层无意义的 data-opt"
+
+
+def test_other_columns_start_hidden():
+    """除第一栏外全部 hidden —— 三套明细同时铺开会把抽屉顶满。"""
+    block = TABS.split("function stepsHtml(", 1)[1].split("/** 方案 chip", 1)[0]
+    assert 'opt === 0 ? "" : " hidden"' in block
+    assert "data-opt=" in block
+
+
+def test_switching_option_swaps_head_meta_and_steps():
+    """段头（地铁/观光巴士）、里程换乘、明细，三处都得跟着换。
+
+    只换其中一处就是自相矛盾：卡片写「8.8 km」、图上却是 6.4 km 那条。
+    """
+    block = TABS.split("function syncOption(", 1)[1].split("function selectSeg(", 1)[0]
+    assert "optBySeg[i] = v;" in block
+    assert "segModeHtml(view" in block
+    assert "segMetaHtml(view" in block
+    assert "cols[k].hidden" in block
+
+
+def test_option_choice_is_not_overwritten_by_trip_arrival():
+    """班次到货会重写 ``.seg-meta``。若按主方案重算，用户选好的方案 3 会
+
+    在几秒后被写回方案 1 的里程 —— 卡片内部自相矛盾，且看不出是谁改的。
+    """
+    block = _fn(TABS, "applyTrip", "  function bindRouteOverlay")
+    assert "segView(lastSegs[i] || {}, i)" in block
+
+
+def test_option_choice_resets_with_the_batch():
+    """换版本 / 换会话后旧下标可能越界，指向另一套方案。"""
+    assert "optBySeg = {};" in TABS
+    reset = _fn(TABS, "reset(convId)", "    loadSeq += 1;")
+    assert "optBySeg = {};" in reset
+
+
+def test_summary_follows_the_selected_option():
+    """抽屉摘要的「市内约 N km」也是各段之和，不重算就是卡片 6.4、摘要 8.8。"""
+    block = TABS.split("function sumText(", 1)[1].split("function segCardHtml", 1)[0]
+    assert "segView(s, i).km" in block
+    sync = TABS.split("function syncOption(", 1)[1].split("function selectSeg(", 1)[0]
+    assert "sumText(lastSegs)" in sync
