@@ -687,16 +687,6 @@ def test_city_level_fallback_does_not_draw_a_dot():
     assert "centerOn(me.bd, 11)" in body
 
 
-def test_city_level_fallback_does_not_draw_a_dot():
-    """城市级坐标（IP 质心）误差几十公里，画点等于骗人说"你在这里"。
-
-    只有 ``getCurrentPosition`` 成功那条路才 ``placeMe()``；兜底只挪视野。
-    """
-    body = RM[RM.index("function cityFallback") : RM.index("function zoomFor")]
-    assert "placeMe()" not in body
-    assert "centerOn(me.bd, 11)" in body
-
-
 def test_only_precise_position_draws_the_dot():
     """``me.bd`` 有值 ≠ 有精确定位：城市级兜底也会写它。
 
@@ -797,32 +787,6 @@ def test_me_dot_is_hidden_once_out_of_view():
     assert 'el.style.display = "none"' in block
 
 
-def test_overlay_clips_dom_markers_to_the_map():
-    """覆盖层必须裁剪，否则蓝点会溢到聊天区。
-
-    2026-11-27 实测：拖动地图后，18px 的蓝点（pulse 还会撑到约 58px）
-    出现在左侧对话内容上。原因不是 z-index，是 ``syncMe`` 用
-    ``projectToContainer`` 换算像素，拖走之后 x 变成负数，而覆盖层
-    ``overflow`` 默认可见 —— 点就顺着负坐标爬到面板外面去了。
-    """
-    start = CSS.index("#route-overlay {")
-    block = CSS[start : CSS.index("}", start)]
-    assert "overflow: hidden" in block
-
-
-def test_me_dot_is_hidden_once_out_of_view():
-    """视野外要显式 ``display:none``，不能只靠裁剪。
-
-    裁剪保证"看不见"，但不保证"不存在"：点贴在容器边缘时会露出半截
-    （pulse 半径约 29px），像地图边上长了个疙瘩。判断口径与 ``syncPins``
-    一致，缓冲 40px。
-    """
-    block = RM[RM.index("function syncMe") : RM.index("function placeMe")]
-    assert "px.x < -40" in block
-    assert "px.x > w + 40" in block
-    assert 'el.style.display = "none"' in block
-
-
 def test_geometry_requests_carry_the_conversation():
     """取几何时要带上会话 id：服务端靠它记归属，删会话才能一起清。
 
@@ -833,19 +797,12 @@ def test_geometry_requests_carry_the_conversation():
     assert "st.conv = String((payload && payload.conv) || \"\")" in RM
     assert "conv: currentConv || \"\"" in TABS
 
-
-def test_geometry_requests_carry_the_conversation():
-    """取几何时要带上会话 id：服务端靠它记归属，删会话才能一起清。
-
-    纯记账 —— 传空、传错都不影响画图，所以拼在 URL 末尾、有就带没有就不带。
-    """
-    assert "function convQuery" in RM
-    assert RM.count("convQuery()") >= 2, "route_path 与 transit_path 都要带"
-    assert "st.conv = String((payload && payload.conv) || \"\")" in RM
-    assert "conv: currentConv || \"\"" in TABS
 
 
 # ----------------------------------------------------------------------
+# 多方案同画（P5）：一次请求带回 2~3 套走法，全画上去、选中的满色
+# ----------------------------------------------------------------------
+
 # 多方案同画（P5）：一次请求带回 2~3 套走法，全画上去、选中的满色
 # ----------------------------------------------------------------------
 
@@ -877,77 +834,8 @@ def test_active_segment_dims_other_options_not_hides_them():
     assert "(rec.opt || 0) === act" in block
     assert "opacity = DIM_OPT_OPACITY" in block
     assert "DIM_OPT_OPACITY = 0.3" in RM, "0.18 在浅色底图上几乎看不见"
-    assert "opacity = 0.2" in block, "整段不是重点时仍然压到 0.2"
-
-
-def test_switching_option_redraws_because_markers_follow_it():
-    """站点环和换乘点只属于选中那套，光改透明度搬不动它们。"""
-    block = RM.split("function selectOption", 1)[1].split("function currentInset", 1)[0]
-    assert "st.activeOpt[i] = v;" in block
-    assert "drawAll();" in block
-    assert "variantPoints(seg, v)" in block, "正被选中时要跟到那套方案上"
-
-
-def test_option_switch_needs_no_extra_request():
-    """三套几何在第一次取几何时就一起回来了，切方案不能再打上游。"""
-    block = RM.split("function selectOption", 1)[1].split("function currentInset", 1)[0]
-    assert "fetch(" not in block
-    assert "transit_path" not in block
-
-
-def test_variant_list_keeps_backward_compatibility():
-    """缓存统一成 `{variants:[...]}`；只给 legs 的老形状也要能画，不能整段消失。"""
-    block = RM.split("function variantList", 1)[1].split("function activeOptOf", 1)[0]
-    assert "entry.variants" in block
-    assert "entry.legs" in block
-    assert '[{ variant: 0, legs: entry.legs }]' in block
-
-
-def test_fit_all_covers_every_option():
-    """全览只框选中的那套，另外两套就到屏幕外了，看起来像"方案 2 不存在"。"""
-    block = RM.split("function segPointsOf", 1)[1].split("function pathPoints", 1)[0]
-    assert "list.forEach" in block
-
-
-def test_option_state_resets_with_the_batch():
-    """换一批数据（切版本）后方案选择回到第一套：旧下标可能指向不存在的方案。"""
-    show_block = RM.split("function show(payload)", 1)[1]
-    assert "st.activeOpt = [];" in show_block.split("st.seq += 1;")[0]
-
-
-# ----------------------------------------------------------------------
-# 多方案同画（P5）：一次请求带回 2~3 套走法，全画上去、选中的满色
-# ----------------------------------------------------------------------
-
-def test_every_option_gets_its_own_lines():
-    """三套方案都要画：只画第一套时，点「方案 2」卡片变了、地图没变，
-    用户会以为切换没生效。"""
-    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
-    assert "variantList(seg)" in block
-    assert "list.forEach" in block
-    assert "activeOptOf(i)" in block
-
-
-def test_active_option_is_drawn_last_so_it_sits_on_top():
-    """同一图层后加的压在上面。选中的那套先画的话，会被后画的浅色线盖住。"""
-    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
-    assert "else draws.push(item);" in block
-    assert "if (actItem) draws.push(actItem);" in block
-
-
-def test_station_rings_only_for_the_selected_option():
-    """三套各标一遍站点，同一个站会套三个圈 —— 地图变成一片麻点。"""
-    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
-    assert "if (isAct) drawStations(leg, style);" in block
-
-
-def test_active_segment_dims_other_options_not_hides_them():
-    """同段的其他方案压到 0.18：留着做对照，但不能和选中的抢。"""
-    block = RM.split("function applyActive", 1)[1].split("function segPointsOf", 1)[0]
-    assert "(rec.opt || 0) === act" in block
-    assert "opacity = DIM_OPT_OPACITY" in block
-    assert "DIM_OPT_OPACITY = 0.3" in RM, "0.18 在浅色底图上几乎看不见"
-    assert "opacity = 0.2" in block, "整段不是重点时仍然压到 0.2"
+    assert "opacity = DIM_SEG_OPACITY" in block, "整段不是重点时也要压淡"
+    assert "DIM_SEG_OPACITY = 0.45" in RM, "0.2 时用户原话是\"几乎看不出路线\""
 
 
 def test_switching_option_redraws_because_markers_follow_it():

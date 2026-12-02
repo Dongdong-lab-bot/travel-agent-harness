@@ -1306,6 +1306,13 @@
    *  0.3 既退到背景又能看出"另一条往哪边走"。 */
   var DIM_OPT_OPACITY = 0.3;
 
+  /** 选中某一段后，**其他段**的透明度。
+   *
+   *  0.2 时用户的原话是"几乎看不出路线" —— 选中第二段之后，第一段整条消失，
+   *  只剩下选中那段孤零零挂在图上，"这条路线一共两段、另一段从哪到哪"就没法看了。
+   *  压淡的目的是**退到背景**，不是抹掉：0.45 还认得出走向，也不和选中段抢。 */
+  var DIM_SEG_OPACITY = 0.45;
+
   /** 选中态：选中的那段加粗、其他段压淡；段内再按方案分层。
    *  腾讯的线样式只能整条换（没有 `setStrokeWeight`），所以做法是**换 styleId**：
    *  按新宽度/透明度取一个新样式，再把 geometry 整条 updateGeometries 回去。
@@ -1321,12 +1328,12 @@
         var geom = lineGeomById[id];
         if (!rec || !geom) return;
 
-        // 三档：整段不是重点(0.2) < 本段的其他方案(0.18) < 当前方案(满色)
+        // 三档：整段不是重点 < 本段的其他方案 < 当前方案（满色 + 加粗）
         var isAct = (rec.opt || 0) === act;
         var opacity;
         var weight = rec.baseWeight;
         if (st.active >= 0 && !selected) {
-          opacity = 0.2;
+          opacity = DIM_SEG_OPACITY;
         } else if (!isAct) {
           // 同段的其他方案：留着做对照，但不能和选中的那套抢
           opacity = DIM_OPT_OPACITY;
