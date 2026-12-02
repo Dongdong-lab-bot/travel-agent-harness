@@ -611,61 +611,18 @@ def test_transit_card_mirrors_the_legs_on_the_map():
 
 
 def test_leg_chain_accepts_both_shapes():
-    """两种形状都要认：产物里的 ``subway: true`` 与几何接口的 ``vehicle: SUBWAY``。"""
-    block = TABS.split("function legChain", 1)[1].split("function legLabel", 1)[0]
-    assert 'x.kind === "walk"' in block
-    assert "x.subway" in block
-    assert 'vehicle === "SUBWAY"' in block
-    # 相邻同色必须合并，否则"步行-步行"会画成两截，色条与地图段数对不上
-    assert "last.kind === kind" in block
+    """两种形状都要认：产物里的 ``subway: true`` 与几何接口的 ``vehicle: SUBWAY``。
 
-
-def test_no_leg_chain_falls_back_to_one_colour():
-    """没有换乘链就退回单色徽章 —— 与地图退回 ``MODE[transit]`` 紫线同一口径。"""
-    assert "if (!Array.isArray(raw) || !raw.length) return null;" in TABS
-    assert "var legs = s.legs;" in TABS
-    assert "(legs && legLabel(legs)) || MODE_CN[s.mode] || s.mode" in TABS
-
-
-# ----------------------------------------------------------------------
-# 卡片与地图必须是同一套颜色（2026-11-26：用户反馈"颜色对不上"）
-#
-# 成因不是换底图引起的坐标问题，而是**换源之后地图的表达能力升级了、卡片没跟**：
-# 腾讯的公交几何按 legs 逐段给（步行 / 公交 / 地铁），地图于是按每一小段上色
-# （地铁 = 橙），而卡片那边 CSS 还写着 `.seg-mode.transit` 一片紫、文案一律「公交」。
-# 同一条线在两处两个颜色，用户一眼就看出来。
-# ----------------------------------------------------------------------
-
-
-def test_palette_has_exactly_one_copy():
-    """调色板只能有一份：route_map.js 挂到 window，tabs.js 读它。
-
-    各写一份就一定会漂移 —— 这次漂移的正是"地铁橙"与"公交紫"。
+    P6 把这套判断抽成了 ``legKind``（色条、逐步骤明细、地图上色共用一份），
+    断言的落点跟着挪 —— 但"两种形状都认"这条约束不变。
     """
-    assert "window.TravelPalette = { MODE: MODE, LEG: LEG }" in RM
-    assert "window.TravelPalette" in TABS
-    region = TABS.split("function legPalette", 1)[1].split("var SLOT_LABEL", 1)[0]
-    assert not re.search(r"#[0-9a-fA-F]{6}", region), "卡片侧又抄了一份调色板"
+    kind = TABS.split("function legKind", 1)[1].split("function legChain", 1)[0]
+    assert 'x.kind === "walk"' in kind
+    assert "x.subway" in kind
+    assert 'vehicle === "SUBWAY"' in kind
 
-
-def test_transit_card_mirrors_the_legs_on_the_map():
-    """公交段卡片：色条与地图逐段同色，文字按链子说（地铁不再叫公交）。"""
-    assert 'legs: mode === "transit" ? legChain(p.segments) : null' in TABS
-    assert 'legs ? " has-legs" : ""' in TABS
-    assert "legBar(legs)" in TABS
-    assert 'l.kind === "subway" ? "地铁"' in TABS
-    # 有色条就不能再挂着那根 currentColor 的虚短线
-    assert ".seg-mode.has-legs::before { display: none; }" in CSS
-    bar = CSS.split(".seg-bar {", 1)[1].split("}", 1)[0]
-    assert "display: inline-flex" in bar
-
-
-def test_leg_chain_accepts_both_shapes():
-    """两种形状都要认：产物里的 ``subway: true`` 与几何接口的 ``vehicle: SUBWAY``。"""
     block = TABS.split("function legChain", 1)[1].split("function legLabel", 1)[0]
-    assert 'x.kind === "walk"' in block
-    assert "x.subway" in block
-    assert 'vehicle === "SUBWAY"' in block
+    assert "var kind = legKind(x);" in block, "色条必须复用同一份判据，不能自己再写一遍"
     # 相邻同色必须合并，否则"步行-步行"会画成两截，色条与地图段数对不上
     assert "last.kind === kind" in block
 

@@ -41,6 +41,13 @@
     riding: "骑行", rail: "高铁", flight: "航班"
   };
 
+  /* 一小段交通的中文名。只用于**没有线路名**的兜底（产物没给 ``line``）：
+     有线路名就写线路名，没给就写"地铁/公交"，绝不自己编一条线路。 */
+  var LEG_CN = {
+    walk: "步行", bus: "公交", subway: "地铁",
+    rail: "高铁", flight: "航班"
+  };
+
   /* 产物里的 ``mode`` 认这几种写法。``plan_route`` 只暴露 driving/walking/transit，
      但跨城行程里"高铁/航班"是真实存在的交通方式，模型会写成 rail/flight；
      这里统一归一，认不出的一律按驾车 —— 颜色可能不准，但**绝不能因为不在枚举里
@@ -62,6 +69,21 @@
     return (pal && pal.LEG) || {};
   }
 
+  /** 一小段交通的方式：色条、逐步骤明细、地图上色共用**同一个判据**。
+   *
+   *  以前这段判断只写在 ``legChain`` 里。P6 的明细要按同一套取值上色，抄一遍
+   *  就会出现"色条是橙的、明细里那一步是紫的"—— 和 2026-11-26 的颜色事故是
+   *  同一个成因，只是换了个地方。
+   */
+  function legKind(x) {
+    if (!x) return "walk";
+    if (x.kind === "walk") return "walk";
+    var vehicle = String(x.vehicle || "").toUpperCase();
+    if (x.subway || vehicle === "SUBWAY") return "subway";
+    if (vehicle === "RAIL" || vehicle === "TRAIN") return "rail";
+    return "bus";
+  }
+
   /**
    * 把 ``plan_route`` 的换乘链压成"色段"（相邻同色合并、带耗时）。
    *
@@ -71,17 +93,16 @@
    *
    * 返回 ``null`` 表示"没有换乘链"（老产物 / 接口只给到汇总）：此时卡片退回
    * 单色徽章，与地图退回 ``MODE[transit]`` 那条兜底紫线**恰好是同一套口径**。
+   *
+   * **这里合并相邻同类是对的，但不能拿它渲染明细** —— 明细要能说清在哪换乘，
+   * 合并掉就只剩"步行 + 地铁 + 步行"，见 ``stepList``。
    */
   function legChain(raw) {
     if (!Array.isArray(raw) || !raw.length) return null;
     var out = [];
     raw.forEach(function (x) {
       if (!x) return;
-      var vehicle = String(x.vehicle || "").toUpperCase();
-      var kind = x.kind === "walk"
-        ? "walk"
-        : ((x.subway || vehicle === "SUBWAY") ? "subway"
-          : (vehicle === "RAIL" || vehicle === "TRAIN" ? "rail" : "bus"));
+      var kind = legKind(x);
       var mins = Number(x.duration_minutes);
       if (!isFinite(mins) || mins < 0) mins = 0;
       var last = out[out.length - 1];
@@ -89,6 +110,55 @@
       out.push({ kind: kind, minutes: mins });
     });
     return out.length ? out : null;
+  }
+
+  /** 一段公交的**逐步骤**：不合并相邻同类，一步就是用户要照着走的一步。
+   *
+   *  ``legChain`` 会合并相邻的步行（色条只需要"走了多长"），但明细里
+   *  "步行 540 米 / 地铁 9 号线 / 步行 260 米"必须分开 —— 合并掉就说不清
+   *  在哪换乘了。
+   *
+   *  只取产物里真有的字段。缺 ``line`` 时留空，由 ``stepText`` 退回
+   *  "地铁/公交"，**不编线路名**（和"不许编线路号"是同一条底线）。
+   */
+  function stepList(raw) {
+    if (!Array.isArray(raw) || !raw.length) return null;
+    var out = [];
+    raw.forEach(function (x) {
+      if (!x) return;
+      var mins = Number(x.duration_minutes);
+      var meters = Number(x.distance_meters);
+      var stops = Number(x.stop_count);
+      out.push({
+        kind: legKind(x),
+        line: String(x.line || x.name || "").trim(),
+        from: String(x.from_stop || "").trim(),
+        to: String(x.to_stop || "").trim(),
+        stops: isFinite(stops) && stops > 0 ? Math.round(stops) : null,
+        minutes: isFinite(mins) && mins >= 0 ? Math.round(mins) : null,
+        meters: isFinite(meters) && meters > 0 ? Math.round(meters) : null
+      });
+    });
+    return out.length ? out : null;
+  }
+
+  /** 一步怎么读：步行「步行 540 米 · 8 分钟」；
+   *  乘车「地铁9号线 深圳湾公园 → 红树湾南 · 1 站 · 3 分钟」。
+   *
+   *  站数只在 >0 时写：产物缺 ``stop_count`` 时写"0 站"比不写更误导
+   *  （用户会以为就在原地）。 */
+  function stepText(st) {
+    var bits = [];
+    if (st.kind === "walk") {
+      bits.push(st.meters != null ? "步行 " + st.meters + " 米" : "步行");
+    } else {
+      var name = st.line || LEG_CN[st.kind] || "乘车";
+      if (st.from && st.to) name += " " + st.from + " → " + st.to;
+      bits.push(name);
+      if (st.stops) bits.push(st.stops + " 站");
+    }
+    if (st.minutes != null) bits.push(st.minutes + " 分钟");
+    return bits.join(" · ");
   }
 
   /** 公交段的文字按链子说清：地铁就是地铁，不再一律写"公交"。 */
@@ -500,6 +570,9 @@
         mode: mode,
         // 公交段带上换乘链：卡片据此画出与地图逐段一致的色条（见 legChain 注释）
         legs: mode === "transit" ? legChain(p.segments) : null,
+        // 逐步骤明细（P6）：**不能从 legs 反推** —— legChain 已经合并了相邻同类，
+        // 换乘点全丢了。这里保留原始分段。
+        steps: mode === "transit" ? stepList(p.segments) : null,
         // 同一段可能有好几套走法（腾讯一次返回 2~3 条）。少于两套不给 chip ——
         // 只有一个选项的"选择"是噪音。
         opts: mode === "transit" ? optList(p) : null,
@@ -751,27 +824,7 @@
     }
     detail.push("点分段放大");
 
-    var cards = segs.map(function (s, i) {
-      // 跨城段的 duration_minutes 是**门到门**（接驳 + 车上 + 接驳），
-      // 写「高铁 · 649 分钟」会被读成车上坐 649 分钟 —— 实测 649 = 72 + 512 + 65。
-      // 标成「全程」才对得上下面那三行。
-      var mins = s.minutes != null
-        ? " · " + (s.scope === "cross" ? "全程 " : "") + s.minutes + " 分钟"
-        : "";
-      // 公交段：徽章文字按换乘链说（地铁/公交/地铁+公交），颜色取"最占时间那段的
-      // 颜色"，并在前面画一条与地图同色的色条 —— 卡片与线从此是同一套语言。
-      var legs = s.legs;
-      var label = (legs && legLabel(legs)) || MODE_CN[s.mode] || s.mode;
-      var tint = legs ? legTint(legs) : "";
-      return '<div class="seg-card" role="button" tabindex="0" data-seg="' + i + '">' +
-        '<span class="seg-mode ' + s.mode + (legs ? " has-legs" : "") + '"' +
-        (tint ? ' style="color:' + tint + '"' : "") + ">" +
-        legBar(legs) + esc(label) + esc(mins) + "</span>" +
-        '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
-        '<div class="seg-meta">' + segMetaHtml(s, i) + "</div>" +
-        optsHtml(s.opts) +
-        "</div>";
-    }).join("");
+    var cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
 
     return bar +
       '<div id="route-sheet" data-snap="half"><div class="grab"></div>' + verBarHtml() +
@@ -779,6 +832,58 @@
       "<span>" + esc(detail.join(" · ")) + "</span></div>" +
       '<div class="seg-list">' + cards + "</div></div>" +
       status;
+  }
+
+  /** 一张分段卡：**段头常显，明细默认折叠**。
+   *
+   *  抽屉只有 44% 屏高，一段公交的明细能有七八步；全展开会把后面几段顶出
+   *  可视区，用户反而看不到"这趟一共几段、每段多久"。折叠后点一下才展开。
+   *
+   *  可展开的判据是"有 steps 或有方案 chip"，两者都没有的段（比如驾车）
+   *  不画箭头 —— 画了就是告诉用户"点我有点东西"，点开却什么都没有。
+   */
+  function segCardHtml(s, i) {
+    // 跨城段的 duration_minutes 是**门到门**（接驳 + 车上 + 接驳），
+    // 写「高铁 · 649 分钟」会被读成车上坐 649 分钟 —— 实测 649 = 72 + 512 + 65。
+    // 标成「全程」才对得上下面那三行。
+    var mins = s.minutes != null
+      ? " · " + (s.scope === "cross" ? "全程 " : "") + s.minutes + " 分钟"
+      : "";
+    // 公交段：徽章文字按换乘链说（地铁/公交/地铁+公交），颜色取"最占时间那段的
+    // 颜色"，并在前面画一条与地图同色的色条 —— 卡片与线从此是同一套语言。
+    var legs = s.legs;
+    var label = (legs && legLabel(legs)) || MODE_CN[s.mode] || s.mode;
+    var tint = legs ? legTint(legs) : "";
+    var steps = s.steps;
+    var expandable = !!(steps || s.opts);
+
+    return '<div class="seg-card" role="button" tabindex="0" data-seg="' + i +
+      '" aria-expanded="false">' +
+      '<div class="seg-head">' +
+      '<span class="seg-mode ' + s.mode + (legs ? " has-legs" : "") + '"' +
+      (tint ? ' style="color:' + tint + '"' : "") + ">" +
+      legBar(legs) + esc(label) + esc(mins) + "</span>" +
+      (expandable ? '<i class="seg-chev" aria-hidden="true"></i>' : "") +
+      "</div>" +
+      '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
+      '<div class="seg-meta">' + segMetaHtml(s, i) + "</div>" +
+      (expandable
+        ? '<div class="seg-detail" hidden>' + optsHtml(s.opts) + stepsHtml(steps) + "</div>"
+        : "") +
+      "</div>";
+  }
+
+  /** 逐步骤明细。色块颜色与地图**同源**（TravelPalette.LEG），不另抄 hex。 */
+  function stepsHtml(steps) {
+    if (!steps || !steps.length) return "";
+    var pal = legPalette();
+    return '<ol class="seg-steps">' + steps.map(function (st, k) {
+      var color = (pal[st.kind] || {}).color || "currentColor";
+      return '<li class="seg-step" data-step="' + k + '">' +
+        '<i class="swatch" style="background:' + color + '"></i>' +
+        '<span class="seg-step-txt">' + esc(stepText(st)) + "</span>" +
+        "</li>";
+    }).join("") + "</ol>";
   }
 
   /** 方案 chip：「方案1 · 8.8 km · 50 分钟」。第一套默认亮（地图上也画成满色）。
@@ -914,41 +1019,34 @@
   }
 
   function bindRouteOverlay() {
-    $$("#route-overlay .seg-card").forEach(function (card) {
-      card.addEventListener("click", function () {
-        selectSeg(Number(card.dataset.seg));
-      });
-      // 卡片从 <button> 换成 div[role=button]（里面要放 chip，按钮不能嵌套），
-      // 键盘行为得自己补回来
-      card.addEventListener("keydown", function (ev) {
-        if (ev.key !== "Enter" && ev.key !== " ") return;
-        ev.preventDefault();
-        selectSeg(Number(card.dataset.seg));
-      });
-    });
-    // 方案 chip：只换这一段的高亮和地图上的线，**不重绘抽屉** ——
-    // 重绘会丢滚动位置，用户手指还停在卡片上，卡片却跳回顶部
-    $$("#route-overlay .seg-opt").forEach(function (btn) {
-      btn.addEventListener("click", function (ev) {
-        // 不停下来，外层卡片的 click 会再触发一次"选中这一段"
-        ev.stopPropagation();
-        var card = btn.closest(".seg-card");
-        if (!card) return;
-        var i = Number(card.dataset.seg);
-        var v = Number(btn.dataset.opt) || 0;
-
-        var sibs = card.querySelectorAll(".seg-opt");
-        for (var k = 0; k < sibs.length; k++) {
-          var on = sibs[k] === btn;
-          sibs[k].classList.toggle("on", on);
-          sibs[k].setAttribute("aria-pressed", on ? "true" : "false");
+    // 事件委托到列表：``applyTrip`` 在班次到货时会重写卡片内部的 innerHTML，
+    // 逐个节点绑定的话，重写一次之后点击就全失效了。列表本身只随整层重绘
+    // 重建，和 bindRouteOverlay 同频，不必清理旧监听。
+    var list = $("#route-overlay .seg-list");
+    if (list) {
+      list.addEventListener("click", function (ev) {
+        // 方案 chip：只换这一段的高亮和地图上的线，**不重绘抽屉** ——
+        // 重绘会丢滚动位置，用户手指还停在卡片上，卡片却跳回顶部
+        var chip = ev.target.closest(".seg-opt");
+        if (chip) {
+          // 停在这里：外层卡片的 click 是"展开/收起"，chip 不该把它触发一遍
+          ev.stopPropagation();
+          var box = chip.closest(".seg-card");
+          if (box) pickOption(box, chip);
+          return;
         }
-
-        // 先让这张卡进入选中态（其他段压淡），再切方案（把视野跟到这套上）
-        if (!card.classList.contains("on")) selectSeg(i);
-        if (window.RouteMap) window.RouteMap.selectOption(i, v);
+        var card = ev.target.closest(".seg-card");
+        if (card) toggleSeg(Number(card.dataset.seg));
       });
-    });
+      list.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        var card = ev.target.closest(".seg-card");
+        // chip 是 <button>，Enter/Space 自己会派发 click，别在这里再处理一遍
+        if (!card || ev.target !== card) return;
+        ev.preventDefault();
+        toggleSeg(Number(card.dataset.seg));
+      });
+    }
     $$("#route-overlay [data-act]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         if (!window.RouteMap) return;
@@ -968,6 +1066,55 @@
       });
     });
     bindSheetDrag();
+  }
+
+  /** 点一张卡：选中它 + 展开明细（**手风琴**，同时只开一张）。
+   *
+   *  抽屉只有 44% 屏高，允许同时展开多张的话，第二张一开第一张就被挤出可视区，
+   *  用户还得回头找。再点同一张 = 收起，但**保持选中** —— 收起明细不该把地图
+   *  上的高亮一起撤掉。
+   */
+  function toggleSeg(i) {
+    var cards = $$("#route-overlay .seg-card");
+    var target = null;
+    cards.forEach(function (c) {
+      if (Number(c.dataset.seg) === i) target = c;
+      else setOpen(c, false);
+    });
+    if (!target) return;
+    selectSeg(i);                     // 选中态 + 地图聚焦，和以前的行为一致
+    // 没有明细的段（驾车 / 高铁）：点一下只是选中，不假装能展开
+    if (!target.querySelector(".seg-detail")) return;
+    var open = !target.classList.contains("open");
+    setOpen(target, open);
+    // 点最下面那张时，展开的内容会掉到抽屉可视区外 —— 等于没展开。
+    // ``nearest`` 只滚最近的可滚容器（.seg-list），不会把整页带跑。
+    if (open) target.scrollIntoView({ block: "nearest" });
+  }
+
+  /** 只改展开状态。``hidden`` 与 class 一起改：前者管可见性，后者管箭头朝向，
+   *  只改一个就会出现"箭头转过去了、内容没出来"。 */
+  function setOpen(card, open) {
+    if (card.classList.contains("open") === open) return;
+    card.classList.toggle("open", open);
+    card.setAttribute("aria-expanded", open ? "true" : "false");
+    var detail = card.querySelector(".seg-detail");
+    if (detail) detail.hidden = !open;
+  }
+
+  /** 选方案 chip：只换高亮，不重绘抽屉（重绘会丢滚动位置）。 */
+  function pickOption(card, chip) {
+    var i = Number(card.dataset.seg);
+    var v = Number(chip.dataset.opt) || 0;
+    var sibs = card.querySelectorAll(".seg-opt");
+    for (var k = 0; k < sibs.length; k++) {
+      var on = sibs[k] === chip;
+      sibs[k].classList.toggle("on", on);
+      sibs[k].setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    // 先让这张卡进入选中态（其他段压淡），再切方案（把视野跟到这套上）
+    if (!card.classList.contains("on")) selectSeg(i);
+    if (window.RouteMap) window.RouteMap.selectOption(i, v);
   }
 
   function selectSeg(i) {

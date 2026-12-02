@@ -742,6 +742,34 @@ body.lb-open { overflow: hidden; }
 /* 卡片是 div[role=button]（里面要放方案 chip，按钮不能嵌套按钮）：
    键盘聚焦时给个和悬停同级的反馈，别让 Tab 键走到这里像没反应 */
 .seg-card:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+/* 段头：徽章 + 展开三角。三角只画在"有明细可展开"的段上（没有步骤的驾车段
+   画了就是骗点）。用边框三角而不是字形：项目要求源文件能存成 cp936 */
+.seg-head { display: flex; align-items: center; gap: 6px; }
+.seg-head .seg-mode { flex: 1; min-width: 0; }
+.seg-chev {
+  flex: none; width: 0; height: 0; margin-right: 3px;
+  border-left: 4px solid transparent; border-right: 4px solid transparent;
+  border-top: 5px solid var(--muted);
+  transition: transform .16s ease;
+}
+.seg-card.open .seg-chev { transform: rotate(180deg); }
+/* 明细默认折叠（hidden）。展开后与上方信息用虚线隔开，否则"起点 → 终点"
+   和第一行步骤会糊成一段，看不出哪句是路径哪句是走法 */
+.seg-detail { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.seg-detail .seg-opts { margin-top: 0; }
+/* 逐步骤：内部滚动，不让一张长卡片把抽屉顶满（44% 高度时地图仍要看得到）。
+   overscroll-behavior 防止滚到底后把滚动甩给外层 .seg-list —— 那会突然加速 */
+.seg-steps {
+  list-style: none; margin: 8px 0 0; padding: 0;
+  max-height: 34vh; overflow-y: auto; overscroll-behavior: contain;
+}
+.seg-step {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 5px 2px; font-size: 12px; line-height: 1.45; color: var(--ink);
+}
+.seg-step + .seg-step { border-top: 1px solid #f1f3f6; }
+/* 色块取自地图同一份调色板（内联 background 由 tabs.js 写） */
+.swatch { flex: none; width: 4px; height: 13px; border-radius: 2px; align-self: center; }
 /* 方案 chip：一段公交可能带回 2~3 套走法，选中的那套地图上是满色，
    其余压淡。chip 直接放在卡片里，点它不展开卡片（P6 才做逐步骤） */
 .seg-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }

@@ -306,3 +306,79 @@ def test_chip_state_uses_aria_pressed():
     """选中态不能只靠颜色 —— 深色底、色弱、读屏都要能分辨。"""
     assert 'aria-pressed="' in TABS
     assert 'class="seg-opt' in TABS
+
+
+# ----------------------------------------------------------------------
+# P6：底栏展开逐步骤明细
+# ----------------------------------------------------------------------
+
+def test_card_detail_is_folded_by_default():
+    """明细默认折叠：抽屉只有 44% 屏高，一段公交七八步，全展开会把后面几段
+    顶出可视区 —— 用户连"这趟一共几段"都看不到了。"""
+    card = _fn(TABS, "segCardHtml", "  /** 逐步骤明细")
+    assert 'class="seg-detail" hidden' in card
+    assert '" aria-expanded="false">' in card
+
+
+def test_only_expandable_cards_get_a_chevron():
+    """没有步骤、也没有方案 chip 的段（驾车）不画箭头 —— 画了就是骗点。"""
+    card = _fn(TABS, "segCardHtml", "  /** 逐步骤明细")
+    assert "var expandable = !!(steps || s.opts);" in card
+    assert "seg-chev" in card and 'aria-hidden="true"' in card
+
+
+def test_steps_are_not_merged_like_the_colour_bar():
+    """色条可以合并相邻同类，明细不行：合并掉就说不清在哪换乘。"""
+    steps = _fn(TABS, "stepList", "  /** 一步怎么读")
+    assert "legKind(x)" in steps, "明细与色条必须共用同一份判据"
+    assert "last.kind" not in steps, "明细不能像 legChain 那样合并相邻同类"
+
+
+def test_step_text_only_uses_fields_that_exist():
+    """站数只在 >0 时写（缺字段写「0 站」比不写更误导）；
+    没给线路名就退回「地铁/公交」，**不编线路**。"""
+    text = _fn(TABS, "stepText", "  /** 公交段的文字按链子说清")
+    assert "st.meters != null" in text
+    assert "if (st.stops)" in text
+    assert "LEG_CN[st.kind]" in text
+
+
+def test_accordion_keeps_only_one_card_open():
+    """同时只开一张；再点同一张收起，但**保持选中** —— 收起明细不该把地图上的
+    高亮一起撤掉。"""
+    tog = _fn(TABS, "toggleSeg", "  function setOpen")
+    assert "setOpen(c, false)" in tog, "开新卡时要先收起其他卡，否则会同时展开多张"
+    assert "selectSeg(i)" in tog
+    assert '!target.classList.contains("open")' in tog
+
+
+def test_card_events_are_delegated_to_the_list():
+    """``applyTrip`` 在班次到货时会重写卡片内部 innerHTML；逐个节点绑定的话，
+    重写一次点击就全失效（这正是 P6 加明细后会踩到的坑）。"""
+    bind = _fn(TABS, "bindRouteOverlay", "  /** 点一张卡")
+    assert 'list.addEventListener("click"' in bind
+    assert '$$("#route-overlay .seg-card").forEach' not in bind
+
+
+def test_step_swatch_uses_the_shared_palette():
+    """色块与地图同源，不能另抄 hex —— 2026-11-26 的颜色事故就是抄出来的。"""
+    html = _fn(TABS, "stepsHtml", "  /** 方案 chip")
+    assert "legPalette()" in html
+    assert "pal[st.kind]" in html
+
+
+def test_step_list_scrolls_inside_the_sheet():
+    """44% 高度时明细内部滚动，别把抽屉顶满；``contain`` 防止滚到底后把滚动
+    甩给外层 ``.seg-list``（会突然加速）。"""
+    rule = _rule(".seg-steps")
+    assert "max-height: 34vh" in rule
+    assert "overscroll-behavior: contain" in rule
+
+
+def test_expanding_scrolls_the_card_into_view():
+    """点最下面那张时，展开的内容会掉到抽屉可视区外 —— 等于没展开。
+
+    用 ``nearest`` 只滚最近的可滚容器（.seg-list），不会把整页带跑。
+    """
+    tog = _fn(TABS, "toggleSeg", "  function setOpen")
+    assert 'scrollIntoView({ block: "nearest" })' in tog
