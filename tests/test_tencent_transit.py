@@ -650,3 +650,35 @@ def test_step_index_is_the_original_step_position():
 
     assert [leg["step"] for leg in legs] == [1, 2]
     assert [seg["step"] for seg in plan["segments"]] == [1, 2]
+
+
+def test_normalize_route_carries_geometry_per_option(monkeypatch):
+    """``route()`` 也要把折线留在 ``routes[].geometry`` 里。
+
+    这是"卡片与地图同源"的前提：明细（``segments``）和折线（``geometry``）必须是
+    **同一次响应**的两份投影。2026-12-07 之前折线只走 ``transit_path()``，
+    前端按起终点另取一次，于是同一段路在卡片上是 9 号线、地图上画成 13 号线
+    （隔十几天腾讯首推变了），点某一步还没反应。
+    """
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_GEO)])
+    payload, _ = _tencent.route("transit", "30.6573,104.0655", "30.6438,104.0483")
+    entry = payload["result"]["routes"][0]
+
+    assert entry["geometry"], "折线要跟着 routes 一起回来"
+    assert [leg["kind"] for leg in entry["geometry"]] == [
+        seg["kind"] for seg in entry["segments"]
+    ], "两份投影的段数/顺序必须一致"
+    # 编号同源：底栏第 N 步点的就是图上第 N 条腿
+    assert [leg.get("step") for leg in entry["geometry"]] == [
+        seg.get("step") for seg in entry["segments"]
+    ]
+
+
+def test_normalize_route_geometry_never_leaks_into_model_segments(monkeypatch):
+    """折线只挂在 route 上，**不许**混进 ``segments`` —— 那一条要进模型上下文。"""
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_GEO)])
+    payload, _ = _tencent.route("transit", "30.6573,104.0655", "30.6438,104.0483")
+
+    for segment in payload["result"]["routes"][0]["segments"]:
+        assert "points" not in segment
+        assert "geometry" not in segment

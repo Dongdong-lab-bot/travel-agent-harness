@@ -526,7 +526,8 @@ def test_no_legs_falls_back_to_a_straight_line():
     （它的 legs 是"接驳 + 城际直线 + 接驳"三段）。
     """
     block = RM.split("function drawAll", 1)[1].split("function segPointsOf", 1)[0]
-    assert "if (transitCache[seg.key])" in block
+    # 键走 cacheKeyOf：产物自带几何时是 geometryKey，否则退回端点键
+    assert "if (transitCache[cacheKeyOf(seg)])" in block
     # 没有 legs 就落到 drawSegLine，走 MODE[mode] 的虚线兜底
     assert "drawSegLine(seg, i);" in block
 
@@ -1035,3 +1036,85 @@ def test_option_state_resets_with_the_batch():
     """换一批数据（切版本）后方案选择回到第一套：旧下标可能指向不存在的方案。"""
     show_block = RM.split("function show(payload)", 1)[1]
     assert "st.activeOpt = [];" in show_block.split("st.seq += 1;")[0]
+
+
+# ----------------------------------------------------------------------
+# 产物自带几何（P8，2026-12-07）
+# ----------------------------------------------------------------------
+#
+# 病根：明细来自 ``plan_route`` 那一刻的响应、折线由前端按起终点另取一次并
+# 永久缓存 —— 两份快照可以差十几天（实测 9 号线 vs 13 号线），于是卡片和地图
+# 各说各话，点某一步还对不上任何一条线。
+# 修法：折线随产物落库，产物里带 ``geometry_key``，前端按键取。
+
+
+def test_transit_prefers_the_geometry_that_came_with_the_artifact():
+    """有 ``geometryKey`` 就按键取：那份折线和卡片明细是同一份响应。"""
+    block = RM[RM.index("function fetchTransit") : RM.index("function fetchTransitLive")]
+    assert "seg.geometryKey" in block
+    assert "/api/geometry?key=" in RM
+    assert "function fetchStoredGeom" in RM
+    # 读不到必须退回现取 —— 老产物、库被清、键失效都要能画
+    assert "return fetchTransitLive(seg);" in block
+
+
+def test_stored_geometry_reports_missing_without_raising():
+    """后端读不到给的是 ``ok=False``：前端据此退回现取，不当成错误刷状态条。
+
+    这里守的是"不重试"：``missing`` 不是限流，重试只会在同一秒打三次。
+    """
+    block = RM[RM.index("function fetchStoredGeom") : RM.index("function fetchTransitLive")]
+    assert 'reason: (data && data.reason) || "missing"' in block
+    assert "PATH_RETRYABLE" not in block
+
+
+def test_geometry_cache_is_keyed_by_the_artifact_not_the_endpoints():
+    """缓存键必须能区分"哪一版走法"，否则同起终点的两次规划互相覆盖。
+
+    ``seg.key`` 只有 ``mode|from|to``：换成地铁再排一次，两版共用一格缓存，
+    后到的把先到的盖掉 —— 卡片换了一版、地图还是上一版。
+    """
+    assert "function cacheKeyOf" in RM
+    assert "transitCache[seg.key]" not in RM
+    assert "transitCache[cacheKeyOf(seg)]" in RM
+
+
+def test_artifact_geometry_key_reaches_the_map():
+    """产物里的 ``geometry_key`` 要一路传到 seg 上，否则地图拿不到。"""
+    assert "geometryKey: String(p.geometry_key || \"\")" in TABS
+    assert "seg.geometryKey" in RM
+
+
+# ----------------------------------------------------------------------
+# 卡片与地图不同源时要明说（P8 止血，2026-12-07）
+# ----------------------------------------------------------------------
+#
+# 静默的不一致最贵：用户点了 9 号线那一行没反应，也没框到 13 号线，
+# 只会以为"点击坏了"。修完数据源之后，老产物仍可能对不上（它们是按起终点
+# 现取的），所以这一层提示必须留着。
+
+
+def test_fit_check_compares_ride_line_names():
+    """只比乘车段的线路名序列：步行段没有名字，数量本来就因方案而异。"""
+    block = RM[RM.index("function cardMapFit") : RM.index("function stepMetaOf")]
+    assert 's.kind === "walk"' in block
+    assert 'leg.kind !== "ride"' in block
+    assert 'card.join(">") === map.join(">")' in block
+    # 比不出来（老几何缺 line）不能算"不匹配"，否则老会话天天弹提示
+    assert "if (!card.length || !map.length) return null;" in block
+
+
+def test_mismatch_is_reported_once_per_segment():
+    """drawAll 每次都重画，提示必须只发一次，否则状态条被同一句话刷满。"""
+    block = RM[RM.index("function noteFit") : RM.index("function drawSegLine")]
+    assert "if (st.fitWarn[i]) return;" in block
+    assert "st.fitWarn = {};" in RM, "换一批数据要清掉上一批的标记"
+    assert "noteFit(seg, i, act);" in RM
+
+
+def test_clicking_a_step_without_a_matching_leg_says_why():
+    """点了一步却没有对应的线：要说出原因，不能静默 return false。"""
+    block = RM[RM.index("function focusStep") : RM.index("function selectOption")]
+    assert "cardMapFit(seg, opt)" in block
+    assert "找不到对应的线" in block
+    assert '"focus-" + i' in block

@@ -581,6 +581,10 @@
         key: key,
         artId: art.id,
         mode: mode,
+        // 产物自带的那份折线（P8）。有它就按它取几何 —— 卡片明细与折线来自
+        // 同一次上游响应，不会再出现"卡片 9 号线、地图 13 号线"。
+        // 老产物没有这个字段，地图照旧按起终点现取。
+        geometryKey: String(p.geometry_key || ""),
         // 公交段带上换乘链：卡片据此画出与地图逐段一致的色条（见 legChain 注释）
         legs: mode === "transit" ? legChain(p.segments) : null,
         // 逐步骤明细（P6）：**不能从 legs 反推** —— legChain 已经合并了相邻同类，

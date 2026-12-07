@@ -666,3 +666,87 @@ def test_route_versions_endpoint_numbers_plans(client):
 
 def test_route_versions_404_for_unknown_conversation(client):
     assert client.get("/api/conversations/c_nope/route_versions").status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# 产物自带的几何（2026-12-07）
+# --------------------------------------------------------------------------- #
+#
+# 为什么要有这个接口：``plan_route`` 把"排这条路那一刻"的折线随产物落库了，
+# 前端按键取回来画，卡片明细和地图折线必然是同一份快照。以前前端按起终点
+# 另取一次，隔十几天腾讯首推从 9 号线变成 13 号线，两边就对不上了。
+
+
+def _store_transit_geometry(key: str) -> None:
+    store.geometry_put(
+        key,
+        kind="transit",
+        mode="transit",
+        origin="22.504090,113.953110",
+        destination="22.478520,113.913370",
+        payload={
+            "ok": True,
+            "mode": "transit",
+            "source": "tencent",
+            "legs": [
+                {"kind": "ride", "line": "地铁9号线", "step": 1,
+                 "points": [{"lat": 22.50409, "lng": 113.95311},
+                            {"lat": 22.51, "lng": 113.95}]}
+            ],
+            "options": [
+                {"variant": 0, "legs": [
+                    {"kind": "ride", "line": "地铁9号线", "step": 1,
+                     "points": [{"lat": 22.50409, "lng": 113.95311},
+                                {"lat": 22.51, "lng": 113.95}]}
+                ]}
+            ],
+        },
+    )
+
+
+def test_geometry_endpoint_returns_the_saved_snapshot(client):
+    key = "transit|transit|22.504090,113.953110|22.478520,113.913370|abc123def456"
+    _store_transit_geometry(key)
+
+    res = client.get("/api/geometry", params={"key": key})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["options"][0]["legs"][0]["line"] == "地铁9号线"
+
+
+def test_geometry_endpoint_reports_missing_without_404(client):
+    """读不到要能让前端分支：返回 ``ok=False``，不是 404。"""
+    res = client.get(
+        "/api/geometry",
+        params={"key": "transit|transit|1.000000,1.000000|2.000000,2.000000|ffffffffffff"},
+    )
+    assert res.status_code == 200
+    assert res.json()["ok"] is False
+    assert res.json()["reason"] == "missing"
+
+
+def test_geometry_endpoint_rejects_foreign_keys(client):
+    """这个接口不是任意 KV 读：只认自家两种前缀。"""
+    assert client.get("/api/geometry", params={"key": "foo"}).status_code == 400
+    assert client.get("/api/geometry", params={"key": "user|u_demo"}).status_code == 400
+
+
+def test_create_app_binds_the_geometry_sink(client):
+    """``create_app`` 必须把旁路接到 ``store``，否则产物永远拿不到 ``geometry_key``。"""
+    from agent_harness.tools import map as tool_map
+
+    assert tool_map._geometry_sink is not None
+    assert tool_map._geometry_sink(
+        key="transit|transit|22.504090,113.953110|22.478520,113.913370|bind000000001",
+        kind="transit",
+        mode="transit",
+        origin="22.504090,113.953110",
+        destination="22.478520,113.913370",
+        payload={"ok": True, "legs": [], "options": []},
+    ) is True
+    got = client.get(
+        "/api/geometry",
+        params={"key": "transit|transit|22.504090,113.953110|22.478520,113.913370|bind000000001"},
+    )
+    assert got.json()["ok"] is True

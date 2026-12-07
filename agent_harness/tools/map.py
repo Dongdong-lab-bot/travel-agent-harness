@@ -23,9 +23,10 @@ Key 落位与体检见 ``docs/数据来源策略.md`` §3.3 与 ``scripts/probe_
 4. **公交多一层换乘链 ``segments``**（可选字段）：只说"40 分钟"答不了"坐几号线"，
    所以 transit 会把 ``walk`` / ``ride`` 分段带回来，``ride`` 带线路名与上/下车站。
    **只报这里出现的线路名**，车次、方向、首末班一律不补 —— 那些接口不给。
-   这条链**不含几何**：折线是给前端画的，走另一条通路 ——
-   驾车/步行/骑行走 ``GET /api/route_path``，公交走 ``GET /api/transit_path``
-   （后者按段给 ``polyline`` 与站点坐标）。工具这里只给"怎么坐"，不给"怎么画"。
+   这条链**不含几何**（折线是给前端画的，见下一条），但它和几何是**同一次
+   上游响应**的两份投影，所以返回值额外带一个 ``geometry_key``：折线按这个键
+   落在库里，前端拿它画线，卡片与地图从此不可能各说各话（2026-12-07 修）。
+   折线本身**不进模型上下文**，键只是一个短字符串。
 
 ## 两种入参写法（都是为了同一个目的：省配额、少歧义）
 
@@ -38,6 +39,7 @@ Key 落位与体检见 ``docs/数据来源策略.md`` §3.3 与 ``scripts/probe_
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -56,6 +58,9 @@ __all__ = [
     "plan_route",
     "parse_route_payload",
     "resolve_mode",
+    "bind_geometry_sink",
+    "geometry_fingerprint",
+    "MAX_ROUTE_ALTERNATIVES",
     "ROUTE_MODES",
 ]
 
@@ -105,6 +110,124 @@ def resolve_mode(mode: Any) -> str | None:
 #: 只要 40 分钟，**比排第一的还快**。只给第一条，就会把"坐地铁"答成"坐公交"。
 #: 备选只对公交生效：问"多远"的驾车/步行不需要五条平行方案。
 MAX_ROUTE_ALTERNATIVES = 2
+
+
+#: 几何旁路（由 ``app.api.create_app`` 注入 ``store.geometry_put``）。
+#:
+#: **为什么折线不走返回值**：返回值要进模型上下文，一份公交几何 20~120 KB、
+#: 三套方案几万个坐标 —— 模型看的是"几号线、几分钟"，从不看坐标。
+#: 所以折线在这里落库，返回值只带一个 ``geometry_key``。
+#:
+#: **为什么要落库**：明细与折线本是**同一次响应**，以前却各走一条路（明细进
+#: 产物、折线由前端按起终点现取并永久缓存）。2026-12-07 实测：同一对起终点
+#: 隔十几天再查，腾讯首推从"9 号线 6.4 km"变成"13 号线 11.3 km"，于是卡片说
+#: 9 号线、地图画 13 号线，点某一步还能对上另一条线 —— 谁都没错，只是两份快照
+#: 不同时。落库之后，产物自带"当时那份折线"，前端不必再去问一次。
+#:
+#: 挂钩为空时（CLI 单跑、工具单测）什么都不做 —— 前端退回按起终点现取。
+_geometry_sink: Any = None
+
+
+def bind_geometry_sink(sink: Any) -> None:
+    """接上几何的持久层（幂等）。传 ``None`` 就是断开。"""
+    global _geometry_sink
+    _geometry_sink = sink
+
+
+def geometry_fingerprint(options: Any) -> str:
+    """一套方案的内容指纹（12 位十六进制），用来区分"同起终点的不同走法"。
+
+    取**整套 options 的规范化 JSON**，而不是"第一条的线路名"：线路名相同、
+    站序不同的两套走法也必须分开（同一条线两端各换乘一次是常见事）。
+    """
+    try:
+        raw = json.dumps(
+            options, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    except (TypeError, ValueError):
+        return ""
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _geometry_sidecar(
+    payload: Any, origin: str, destination: str
+) -> tuple[str, dict[str, Any]] | None:
+    """这次响应里的逐段折线 -> ``(几何键, 可直接画的几何)``；凑不出返回 ``None``。
+
+    返回的形状与 ``/api/transit_path`` **完全一致**（``legs`` + ``options``），
+    前端两条通路共用一套渲染，不需要知道这份几何是刚取的还是产物自带的。
+
+    键里带指纹：同起终点重新规划得到的是**另一行** —— 不这样的话，重排一次就
+    又回到"卡片一套、地图另一套"的老毛病。
+    """
+    routes = (payload.get("result") or {}).get("routes") or []
+    if not isinstance(routes, list):
+        return None
+
+    options: list[dict[str, Any]] = []
+    for idx, raw in enumerate(routes[:_tencent.MAX_TRANSIT_OPTIONS]):
+        if not isinstance(raw, dict):
+            continue
+        # 只要画得出来的腿：上游偶尔只给站名不给折线，那种腿在图上是一条
+        # 「凭空出现」的短线。与 ``mapview.sanitize_geometry`` 同一条口径。
+        raw_legs = raw.get("geometry")
+        legs = [
+            leg
+            for leg in (raw_legs if isinstance(raw_legs, list) else [])
+            if isinstance(leg, dict) and len(leg.get("points") or []) >= 2
+        ]
+        if not legs:
+            continue
+        option: dict[str, Any] = {"variant": idx, "legs": legs}
+        distance = as_int(raw.get("distance"))
+        if distance is not None and distance > 0:
+            option["distance_meters"] = distance
+        duration = as_int(raw.get("duration"))
+        if duration is not None and duration > 0:
+            option["duration_minutes"] = duration
+        options.append(option)
+
+    if not options:
+        return None
+
+    first = options[0]
+    body: dict[str, Any] = {
+        "ok": True,
+        "mode": "transit",
+        "source": _geo.source_name(payload),
+        "legs": first["legs"],
+        "options": options,
+    }
+    for field in ("distance_meters", "duration_minutes"):
+        if field in first:
+            body[field] = first[field]
+
+    fingerprint = geometry_fingerprint(options)
+    if not fingerprint:
+        return None
+    key = "|".join(("transit", "transit", str(origin), str(destination), fingerprint))
+    return key, body
+
+
+def _emit_geometry(
+    key: str, body: dict[str, Any], origin: str, destination: str
+) -> bool:
+    """把几何交给旁路落库。存不了只是"没有产物自带几何"，**绝不拖垮算路线**。"""
+    if _geometry_sink is None:
+        return False
+    try:
+        return bool(
+            _geometry_sink(
+                key=key,
+                kind="transit",
+                mode="transit",
+                origin=origin,
+                destination=destination,
+                payload=body,
+            )
+        )
+    except Exception:  # noqa: BLE001 —— 见 docstring
+        return False
 
 
 def _legs_of(candidate: dict[str, Any]) -> dict[str, Any]:
@@ -454,13 +577,16 @@ def plan_route(
 
     assert origin is not None and destination is not None  # 上面已提前返回
 
-    payload, request_error = _geo.route(
-        mode_key,
-        _tencent.format_lat_lng(origin["location"]["lat"], origin["location"]["lng"]),
-        _tencent.format_lat_lng(
-            destination["location"]["lat"], destination["location"]["lng"]
-        ),
+    # 先落成字符串：几何键与上游请求必须用**同一个**坐标文本，否则产物自带的
+    # 几何和"按起终点现取"那条通路会算出两个键。
+    origin_text = _tencent.format_lat_lng(
+        origin["location"]["lat"], origin["location"]["lng"]
     )
+    destination_text = _tencent.format_lat_lng(
+        destination["location"]["lat"], destination["location"]["lng"]
+    )
+
+    payload, request_error = _geo.route(mode_key, origin_text, destination_text)
     if request_error:
         return err(
             f"MapError: route query failed ({request_error})",
@@ -494,31 +620,44 @@ def plan_route(
             ),
         )
 
-    return json.dumps(
-        {
-            "from": origin,
-            "to": destination,
-            "mode": mode_key,
-            **legs,
-            "source": _geo.source_name(payload),
-            **_geo.source_extra(payload),
-            "note": (
-                f"{_MODE_CN[mode_key]}路线，第一条推荐方案。距离单位是**米**、"
-                "耗时单位是**分钟**，请自行换算后再讲给用户（例如 1280 米约 1.3 公里）。"
-                "坐标是 GCJ-02。实际路况会有浮动，重要赶车/赶机的安排要留富余时间。"
-                + (
-                    "`segments` 是换乘链（walk / ride 交替）：ride 段带线路名与上/下车站，"
-                    "**只报这里出现的线路名**，不要自行补车次、方向、首末班时间或票价；"
-                    "取不到站名时如实说未知。没有 `segments` 说明这条方案只给到汇总，"
-                    "此时不要编换乘细节。"
-                    "`alternatives` 是另外几条候选方案（最多 2 条），结构与本条相同："
-                    "**用户点名了交通方式就按它挑** —— 问「坐地铁」就选 `subway` 为 true 的，"
-                    "问「坐公交」就选不是地铁的；本条不是那个方式时，用备选那一条回答，"
-                    "并把它的距离耗时一起报出来。都没有符合的，才如实说没有该方式的方案。"
-                    if mode_key == "transit"
-                    else ""
-                )
-            ),
-        },
-        ensure_ascii=False,
-    )
+    # 公交：把这次响应里的折线随产物落库，返回值只留一个键。
+    # 落库失败（没有挂钩 / 库写不进去）就不给键 —— 前端退回按起终点现取，
+    # 功能不受影响，只是又回到"可能不同源"的老行为。
+    geometry_key = ""
+    if mode_key == "transit":
+        sidecar = _geometry_sidecar(payload, origin_text, destination_text)
+        if sidecar is not None:
+            candidate, body = sidecar
+            if _emit_geometry(candidate, body, origin_text, destination_text):
+                geometry_key = candidate
+
+    out: dict[str, Any] = {
+        "from": origin,
+        "to": destination,
+        "mode": mode_key,
+        **legs,
+        "source": _geo.source_name(payload),
+        **_geo.source_extra(payload),
+        "note": (
+            f"{_MODE_CN[mode_key]}路线，第一条推荐方案。距离单位是**米**、"
+            "耗时单位是**分钟**，请自行换算后再讲给用户（例如 1280 米约 1.3 公里）。"
+            "坐标是 GCJ-02。实际路况会有浮动，重要赶车/赶机的安排要留富余时间。"
+            + (
+                "`segments` 是换乘链（walk / ride 交替）：ride 段带线路名与上/下车站，"
+                "**只报这里出现的线路名**，不要自行补车次、方向、首末班时间或票价；"
+                "取不到站名时如实说未知。没有 `segments` 说明这条方案只给到汇总，"
+                "此时不要编换乘细节。"
+                "`alternatives` 是另外几条候选方案（最多 2 条），结构与本条相同："
+                "**用户点名了交通方式就按它挑** —— 问「坐地铁」就选 `subway` 为 true 的，"
+                "问「坐公交」就选不是地铁的；本条不是那个方式时，用备选那一条回答，"
+                "并把它的距离耗时一起报出来。都没有符合的，才如实说没有该方式的方案。"
+                if mode_key == "transit"
+                else ""
+            )
+        ),
+    }
+    if geometry_key:
+        # 地图据此取"这一次排的折线"，与上面 segments 同源。
+        # 模型看不到它指向的坐标，只看到一个键。
+        out["geometry_key"] = geometry_key
+    return json.dumps(out, ensure_ascii=False)

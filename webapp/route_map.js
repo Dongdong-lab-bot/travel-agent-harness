@@ -107,6 +107,9 @@
     activeOpt: [],
     seq: 0,
     pending: null,
+    /* 哪些段已经报过"卡片与地图不同源"。一次加载只报一次 —— drawAll 每取回
+       一段就重画一遍，不记状态的话状态条会被同一句话刷满。 */
+    fitWarn: {},
     msgs: []          // 本轮加载的提示流水，见 pickStatus()
   };
   var me = {
@@ -1300,6 +1303,35 @@
     // 一段都没画出来（legs 全是不足两点的残段）：退回直线示意，
     // **不能留成空白** —— 那一段会从地图上凭空消失。
     if (!drawn) drawSegLine(seg, i);
+
+    noteFit(seg, i, act);
+  }
+
+  /** 卡片那套和图上这套不是同一套走法时，说一句（每段每轮只说一次）。
+   *
+   *  P8 之后**新排**的路线不会走到这里：折线随产物走，明细与几何同源。
+   *  但 2026-12-07 之前的历史产物仍是"按起终点现取"，那些会话里卡片可能写
+   *  9 号线、图上画 13 号线 —— 以前这种不一致是**静默**的，点某一步没反应，
+   *  用户只能猜是地图坏了。宁可说一句"对不上"，也不要安静地骗人。
+   */
+  function noteFit(seg, i, v) {
+    var fit = cardMapFit(seg, v);
+    var key = "fit-" + i;
+    if (fit && fit.ok === false) {
+      if (st.fitWarn[i]) return;
+      st.fitWarn[i] = true;
+      emit(
+        "info",
+        "这一版排的是 " + fit.card.join("、") + "，地图数据是 " + fit.map.join("、") +
+          "；按步骤定位可能对不上",
+        key
+      );
+      return;
+    }
+    if (st.fitWarn[i]) {
+      st.fitWarn[i] = false;
+      retract(key);
+    }
   }
 
   /** 某段带的方案列表，规整成 `[{variant, legs, ...}]`。
@@ -1308,7 +1340,7 @@
    *  （服务重启后老会话仍可能从别处塞进来），这里兼容一下，免得整段消失。
    */
   function variantList(seg) {
-    var entry = transitCache[seg.key];
+    var entry = transitCache[cacheKeyOf(seg)];
     if (!entry) return [];
     if (entry.variants && entry.variants.length) return entry.variants;
     if (entry.legs) return [{ variant: 0, legs: entry.legs }];
@@ -1386,7 +1418,7 @@
     st.segs.forEach(function (seg, i) {
       // 有逐段几何就按段画（公交的步行/地铁，跨城的接驳/高铁/接驳）；
       // 没有才退回"两端一条线"。
-      if (transitCache[seg.key]) {
+      if (transitCache[cacheKeyOf(seg)]) {
         drawTransitSeg(seg, i);
         return;
       }
@@ -1446,6 +1478,59 @@
     return out;
   }
 
+  /** 某一套方案在**卡片侧**的步骤表（来自产物 payload）。 */
+  function stepPoolOf(seg, v) {
+    var opts = (seg && seg.opts) || [];
+    for (var k = 0; k < opts.length; k++) {
+      if (Number(opts[k].variant) === Number(v)) return opts[k].steps || null;
+    }
+    return (seg && seg.steps) || null;
+  }
+
+  /** 某一套方案在**地图侧**的腿（来自几何）。 */
+  function variantLegs(seg, v) {
+    var list = variantList(seg);
+    for (var k = 0; k < list.length; k++) {
+      if (Number(list[k].variant) === Number(v)) return list[k].legs || [];
+    }
+    return [];
+  }
+
+  /** 卡片这套走法与图上这套走法**是不是同一套**。
+   *
+   *  只比"乘车段的线路名序列"：步行段没有名字，数量在不同方案里本来就不一样；
+   *  线路名是用户唯一能对上号的东西（卡片写"地铁9号线"、图上画 13 号线，
+   *  就是这个病最直观的样子）。
+   *
+   *  返回 ``null`` = 比不出来（任一侧没有名字，比如老几何缺 ``line``）——
+   *  不当成不匹配，否则老会话会天天弹"不同源"。
+   *  返回 ``{ok:false, card:[...], map:[...]}`` 时调用方要把差异说出来：
+   *  **静默的错误最贵** —— 用户点了没反应，只会以为功能坏了。
+   */
+  function cardMapFit(seg, v) {
+    var steps = stepPoolOf(seg, v);
+    var legs = variantLegs(seg, v);
+    if (!steps || !steps.length || !legs.length) return null;
+
+    var card = [];
+    for (var j = 0; j < steps.length; j++) {
+      var s = steps[j];
+      if (!s || s.kind === "walk") continue;
+      var name = String(s.line || "").trim();
+      if (name) card.push(name);
+    }
+    var map = [];
+    for (var m = 0; m < legs.length; m++) {
+      var leg = legs[m];
+      if (!leg || leg.kind !== "ride") continue;
+      var line = String(leg.line || "").trim();
+      if (line) map.push(line);
+    }
+    if (!card.length || !map.length) return null;
+
+    return { ok: card.join(">") === map.join(">"), card: card, map: map };
+  }
+
   /** 这一步的"身份证"：方式 + 线路名。来自卡片（产物 payload），不是几何。
    *
    *  ``steps``（卡片明细）与 ``legs``（地图几何）**可能是两次不同请求的结果**：
@@ -1455,12 +1540,7 @@
    *  那一段上，比不框更糟。
    */
   function stepMetaOf(seg, v, step) {
-    var opts = (seg && seg.opts) || [];
-    var pool = null;
-    for (var k = 0; k < opts.length; k++) {
-      if (Number(opts[k].variant) === Number(v)) { pool = opts[k].steps || null; break; }
-    }
-    if (!pool) pool = (seg && seg.steps) || null;
+    var pool = stepPoolOf(seg, v);
     if (!pool || !pool.length) return null;
     for (var j = 0; j < pool.length; j++) {
       if (pool[j] && Number(pool[j].step) === Number(step)) return pool[j];
@@ -1489,12 +1569,7 @@
   /** 这一步是**第几个**步行段（从 0 数）；不是步行步就返回 -1。
    *  步行段没有名字，两份响应错位时只能按出现次序对。 */
   function walkOrdinalOf(seg, v, step) {
-    var opts = (seg && seg.opts) || [];
-    var pool = null;
-    for (var k = 0; k < opts.length; k++) {
-      if (Number(opts[k].variant) === Number(v)) { pool = opts[k].steps || null; break; }
-    }
-    if (!pool) pool = (seg && seg.steps) || null;
+    var pool = stepPoolOf(seg, v);
     if (!pool) return -1;
     var nth = 0;
     for (var j = 0; j < pool.length; j++) {
@@ -1585,7 +1660,22 @@
     if (changed) drawAll();
 
     var pts = stepPointsOf(seg, opt, step);
-    if (!pts.length) return false;
+    if (!pts.length) {
+      // **说清楚为什么不动**：以前这里是静默返回 false，用户点了没反应，
+      // 只能以为"点击坏了"。2026-12-07 之前的历史产物里，卡片与地图的
+      // 明细/折线本来就是两次不同请求的结果，这种对不上是常有的事。
+      var miss = cardMapFit(seg, opt);
+      emit(
+        "warn",
+        miss && miss.ok === false
+          ? "这一步在图上找不到对应的线（这一版排的是 " + miss.card.join("、") +
+              "，地图数据是 " + miss.map.join("、") + "）"
+          : "这一步没有可用的路线几何，已跳过定位",
+        "focus-" + i
+      );
+      return false;
+    }
+    retract("focus-" + i);
     autoFit = false;
     fitVisible(pts);
     return true;
@@ -1739,6 +1829,16 @@
     return st.conv ? "&conv=" + encodeURIComponent(st.conv) : "";
   }
 
+  /** 一段几何的缓存键。
+   *
+   *  以前一律用 ``seg.key``（``mode|from|to``）—— 那只能区分"哪两个点之间"，
+   *  区分不了"哪一版走法"：同起终点重排一次（换成地铁 / 换推荐方案）就会共用
+   *  一格缓存，后取到的那份把先取到的盖掉。产物自带几何时用
+   *  ``geometryKey``（键里带方案指纹），一份产物一份几何，天然不打架。 */
+  function cacheKeyOf(seg) {
+    return (seg && seg.geometryKey) || (seg && seg.key) || "";
+  }
+
   /** 取一段折线。返回 `{points, reason}`。
    *  失败也把 `reason` 带出来 —— 外层既要知道"重试有没有用"，也要能把真实
    *  原因报给用户；只返回 `null` 的话这两件事都做不到。 */
@@ -1774,6 +1874,43 @@
    *  每种交通方式要各自上色、各自标站，一串点表达不了这层结构。
    *  `/api/route_path` 仍然只服务驾车/步行/骑行。 */
   function fetchTransit(seg) {
+    // 产物自带几何优先（P8）：那份折线和卡片明细是**同一次**上游响应的两个
+    // 投影，所以不可能出现"卡片 9 号线、图上 13 号线"。
+    // 读不到（老产物 / 库里被清 / 键失效）再按起终点现取 —— 老行为不变。
+    if (seg.geometryKey) {
+      return fetchStoredGeom(seg).then(function (out) {
+        if (out.legs) return out;
+        return fetchTransitLive(seg);
+      });
+    }
+    return fetchTransitLive(seg);
+  }
+
+  /** 按产物里的键取那份折线。返回形状与 ``fetchTransitLive`` 完全一致。 */
+  function fetchStoredGeom(seg) {
+    var url = "/api/geometry?key=" + encodeURIComponent(seg.geometryKey) + convQuery();
+
+    return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (res) {
+        if (!res.ok) return { legs: null, reason: "http_" + res.status };
+        return res.json();
+      })
+      .then(function (data) {
+        if (data && data.ok && Array.isArray(data.legs) && data.legs.length) {
+          return {
+            legs: data.legs,
+            options: Array.isArray(data.options) ? data.options : null,
+            reason: ""
+          };
+        }
+        // missing / 结构不对：交给调用方退回现取，不报错也不重试
+        return { legs: null, reason: (data && data.reason) || "missing" };
+      })
+      .catch(function () { return { legs: null, reason: "network_error" }; });
+  }
+
+  /** 按起终点**现取**（P8 之前的唯一通路，老产物与失效键走这里）。 */
+  function fetchTransitLive(seg) {
     var url =
       "/api/transit_path?from=" +
       encodeURIComponent(fix(seg.from.lat) + "," + fix(seg.from.lng)) +
@@ -1932,7 +2069,7 @@
   function upgradePaths(seq) {
     var todo = [];
     st.segs.forEach(function (seg) {
-      if (pathCache[seg.key] || transitCache[seg.key]) return;
+      if (pathCache[seg.key] || transitCache[cacheKeyOf(seg)]) return;
       // 跨城段也要取：它取的不是折线，而是"车站 + 两端接驳"，
       // 取不到才退回原来的两端直线（drawSegLine 的默认行为）。
       todo.push(seg);
@@ -1958,7 +2095,7 @@
         if (out.legs) {
           // 存成 `{variants:[...]}`：一套方案一组线，由 drawTransitSeg 分色。
           // 老接口/老缓存只给 legs，也包成"只有一套"，下游不用分支。
-          transitCache[seg.key] = {
+          transitCache[cacheKeyOf(seg)] = {
             variants: (out.options && out.options.length)
               ? out.options
               : [{ variant: 0, legs: out.legs }]
@@ -2048,6 +2185,7 @@
         // 换一批数据（切版本/重新规划）→ 方案选择回到第一套。
         // 留着上一批的下标，新数据段数更少时会指向不存在的方案。
         st.activeOpt = [];
+        st.fitWarn = {};
         st.seq += 1;
 
         drawAll();

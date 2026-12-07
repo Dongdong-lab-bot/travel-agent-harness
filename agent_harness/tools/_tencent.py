@@ -944,6 +944,16 @@ def _normalize_route(payload: dict[str, Any], mode: str = "") -> dict[str, Any]:
     公交这边**只留必要字段**，不把整个 ``routes[]`` 透出去 —— 里面装着
     ``steps[].lines[].polyline``（压缩坐标串）和途经站坐标，进模型上下文就是
     几万 token 的噪音，而模型只念站名、不看坐标。
+
+    ## 2026-12-07：折线改在 ``geometry`` 里带上，但**不进模型**
+
+    以前折线只走 ``transit_path()``（前端现取），明细走这里 —— 同一个响应被拆
+    成两半、各自冻在不同时刻，于是"卡片说 9 号线、地图画 13 号线"（实测见
+    ``map.plan_route`` 的 ``geometry_key``）。现在把 ``_transit_legs()`` 的结果
+    挂到每条 route 的 ``geometry`` 上，让上层能把它随产物落库。
+
+    它**仍然进不了模型上下文**：``map.parse_route_payload`` 只挑
+    ``distance`` / ``duration`` / ``segments``，不认这个字段。
     """
     if mode != "transit":
         return payload
@@ -969,6 +979,11 @@ def _normalize_route(payload: dict[str, Any], mode: str = "") -> dict[str, Any]:
             entry["transfer_count"] = plan["transfer_count"]
             if plan.get("truncated"):
                 entry["truncated"] = True
+        # 同一份 ``steps`` 的另一投影：给地图画的折线。**不塞进 segments** ——
+        # 那条链是要进模型上下文的（见 docstring）。
+        geometry = _transit_legs(raw)
+        if geometry:
+            entry["geometry"] = geometry
         out.append(entry)
     normalized = dict(payload)
     normalized["result"] = dict(payload.get("result") or {}, routes=out)

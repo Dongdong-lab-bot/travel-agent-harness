@@ -35,6 +35,11 @@ from app import store
 from app.config import AppConfig, ROOT
 from app.runs import Busy, manager
 
+# 几何旁路要接到工具层：``plan_route`` 把"这次响应里的折线"交给我们落库，
+# 返回值只带一个 ``geometry_key``（见 ``map.plan_route``）。**只依赖这一个模块**，
+# 不把整个 harness 拉进来。
+from agent_harness.tools import map as tool_map
+
 __all__ = ["create_app"]
 
 
@@ -128,6 +133,28 @@ def _client_ip(request: Request) -> str:
     return str(ip)
 
 
+def _store_route_geometry(
+    *, key: str, kind: str, mode: str, origin: str, destination: str, payload: Any
+) -> bool:
+    """``plan_route`` 的几何旁路：原样落库。
+
+    返回 ``False`` 时工具侧就不给 ``geometry_key``，前端退回"按起终点现取"——
+    也就是回退到 2026-12-07 之前的行为，功能不缺，只是可能不同源。
+    所以这里**绝不能抛**：存不下几何是缓存问题，不是算路线失败。
+    """
+    try:
+        return store.geometry_put(
+            key,
+            kind=kind,
+            mode=mode,
+            origin=origin,
+            destination=destination,
+            payload=payload,
+        )
+    except Exception:  # noqa: BLE001 —— 见 docstring
+        return False
+
+
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or AppConfig.from_env(ROOT / ".env")
 
@@ -141,6 +168,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     # 几何持久层接上：取过的折线落库，历史路线回看零请求、零配额。
     # 放在这里而不是 mapview 顶层 import —— mapview 保持纯展示、单测不建库。
     mapview.bind_geometry(store.geometry_get, store.geometry_put)
+
+    # 产物自带的几何：``plan_route`` 落库、返回值只带键，前端按键取。
+    # 这是"卡片与地图同源"的唯一保证 —— 明细和折线来自同一次上游响应。
+    tool_map.bind_geometry_sink(_store_route_geometry)
 
     manager.configure(cfg)
 
@@ -380,6 +411,36 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         return await asyncio.to_thread(
             mapview.transit_path, mapview.fmt(*start), mapview.fmt(*end), conv=conv
         )
+
+    @app.get("/api/geometry")
+    async def geometry(
+        key: str = Query(..., max_length=160),
+        conv: str = Query("", max_length=64),
+        _uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """产物自带的那份折线（``plan_route`` 落库，key 在产物里）。
+
+        与 ``/api/transit_path`` 的分工：那个**现取**（会烧配额、内容随时间变），
+        这个只读库里那一份 —— 也就是"排这条路的那一刻，图上长什么样"。
+        卡片明细和这里的几何来自同一次上游响应，所以两者必然一致。
+
+        读不到就返回 ``ok=False`` + ``reason="missing"``，让前端退回现取；
+        **不要 404** —— 前端要的是一个能分支的结果，不是一个异常。
+        """
+        raw = str(key or "").strip()
+        # 只认自家两种键：``transit|...`` / ``path|...``。别的值没有意义，
+        # 也顺手挡掉"拿这个接口当任意 KV 读"的用法。
+        if not raw.startswith(("transit|", "path|")) or len(raw) > 160:
+            raise HTTPException(status_code=400, detail="bad_key")
+
+        payload = await asyncio.to_thread(store.geometry_get, raw, conv=conv)
+        if payload is None:
+            return {
+                "ok": False,
+                "reason": "missing",
+                "error": "这条路线没有随产物保存几何，需要重新取一次。",
+            }
+        return payload
 
     @app.get("/api/intercity")
     async def intercity(

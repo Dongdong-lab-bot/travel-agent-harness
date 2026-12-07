@@ -649,3 +649,224 @@ def test_driving_payload_has_no_alternatives(monkeypatch):
     data = json.loads(map_tools.plan_route("30.630,104.142", "30.669,104.058"))
     assert "alternatives" not in data
     assert data["distance_meters"] == 3200
+
+
+# ----------------------------------------------------------------------
+# 几何随产物落库（2026-12-07）：明细与折线必须同源
+# ----------------------------------------------------------------------
+#
+# 背景：同一次上游响应里既有换乘链（给模型/卡片）也有折线（给地图）。以前
+# 折线只走 ``/api/transit_path``（前端按起终点另取一次并永久缓存），于是
+# 同一段路，卡片上是 9 号线、地图上画的是 13 号线 —— 隔十几天腾讯首推变了。
+# 现在 ``plan_route`` 把这次响应的折线交给旁路落库，返回值只带 ``geometry_key``。
+
+TRANSIT_WITH_GEOM = {
+    "status": 0,
+    "result": {
+        "routes": [
+            {
+                "distance": 6337,
+                "duration": 35,
+                "steps": [
+                    {
+                        "mode": "WALKING",
+                        "distance": 540,
+                        "duration": 8,
+                        "polyline": [22.504090, 113.953110, 300, -100],
+                    },
+                    {
+                        "mode": "TRANSIT",
+                        "duration": 9,
+                        "lines": [
+                            {
+                                "vehicle": "SUBWAY",
+                                "title": "地铁9号线",
+                                "station_count": 1,
+                                "geton": {
+                                    "title": "深圳湾公园",
+                                    "location": {"lat": 22.504090, "lng": 113.953110},
+                                },
+                                "getoff": {
+                                    "title": "红树湾南",
+                                    "location": {"lat": 22.510000, "lng": 113.950000},
+                                },
+                                "polyline": [22.504090, 113.953110, 6000, -3000],
+                            }
+                        ],
+                    },
+                    {
+                        "mode": "WALKING",
+                        "distance": 260,
+                        "duration": 4,
+                        "polyline": [22.510000, 113.950000, 100, 100],
+                    },
+                ],
+            },
+            {
+                "distance": 11319,
+                "duration": 60,
+                "steps": [
+                    {
+                        "mode": "TRANSIT",
+                        "duration": 20,
+                        "lines": [
+                            {
+                                "vehicle": "SUBWAY",
+                                "title": "地铁13号线",
+                                "station_count": 3,
+                                "geton": {
+                                    "title": "深圳湾口岸",
+                                    "location": {"lat": 22.502945, "lng": 113.950629},
+                                },
+                                "getoff": {
+                                    "title": "后海",
+                                    "location": {"lat": 22.526000, "lng": 113.945000},
+                                },
+                                "polyline": [22.502945, 113.950629, 8000, -2000],
+                            }
+                        ],
+                    },
+                    {
+                        "mode": "WALKING",
+                        "distance": 120,
+                        "duration": 2,
+                        "polyline": [22.526000, 113.945000, 50, 50],
+                    },
+                ],
+            },
+        ]
+    },
+}
+
+
+@pytest.fixture
+def geom_sink(monkeypatch):
+    """接一个只记录的旁路；用例结束时断开，免得污染别的用例。"""
+    saved: list[dict] = []
+
+    def sink(**kwargs):
+        saved.append(kwargs)
+        return True
+
+    monkeypatch.setattr(map_tools, "_geometry_sink", sink, raising=False)
+    return saved
+
+
+def test_transit_route_carries_geometry_key_from_the_same_response(
+    monkeypatch, geom_sink
+):
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_WITH_GEOM)])
+    data = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )
+
+    assert len(geom_sink) == 1, "一次成功规划只落一份几何"
+    call = geom_sink[0]
+    assert call["kind"] == "transit" and call["mode"] == "transit"
+    assert call["key"].startswith("transit|transit|22.504090,113.953110|22.478520,113.913370|")
+    assert data["geometry_key"] == call["key"], "产物里的键就是落库的那个键"
+
+    body = call["payload"]
+    assert body["ok"] is True
+    assert len(body["options"]) == 2, "两套走法各存一份，不合并"
+    assert [leg["line"] for leg in body["options"][0]["legs"] if leg["kind"] == "ride"] == [
+        "地铁9号线"
+    ]
+    # 卡片那一条与几何那一条是**同一份响应的两个投影**
+    assert data["segments"][1]["line"] == "地铁9号线"
+    assert body["options"][0]["legs"][1]["step"] == data["segments"][1]["step"]
+
+
+def test_geometry_never_enters_the_model_facing_json(monkeypatch, geom_sink):
+    """坐标不许出现在返回值里：那串东西要进模型上下文。"""
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_WITH_GEOM)])
+    text = map_tools.plan_route(
+        "22.504090,113.953110", "22.478520,113.913370", "transit"
+    )
+    assert '"points"' not in text
+    assert '"geometry"' not in text
+    assert "113.950629" not in text, "坐标一位都不许漏进模型"
+
+
+def test_geometry_key_is_stable_for_the_same_plan(monkeypatch, geom_sink):
+    """同一套方案重复规划 -> 同一个键：库里不会因为重算一次就多一行。"""
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_WITH_GEOM)])
+    first = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )["geometry_key"]
+
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_WITH_GEOM)])
+    second = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )["geometry_key"]
+
+    assert first == second
+
+
+def test_geometry_key_changes_when_the_plan_changes(monkeypatch, geom_sink):
+    """首推从 9 号线变成 13 号线 -> **另一行**，不能覆盖掉旧产物的那份。"""
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_WITH_GEOM)])
+    base = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )["geometry_key"]
+
+    swapped = json.loads(json.dumps(TRANSIT_WITH_GEOM))
+    swapped["result"]["routes"] = list(reversed(swapped["result"]["routes"]))
+    _patch(monkeypatch, [("direction/v1/transit", swapped)])
+    other = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )["geometry_key"]
+
+    assert base != other
+
+
+def test_no_sink_means_no_key(monkeypatch):
+    """没接持久层（CLI 单跑）就不给键：前端退回按起终点现取，功能不缺。"""
+    monkeypatch.setattr(map_tools, "_geometry_sink", None, raising=False)
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_WITH_GEOM)])
+    data = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )
+    assert "geometry_key" not in data
+    assert data["duration_minutes"] == 35, "落不了库不影响算路线"
+
+
+def test_sink_failure_does_not_break_the_route(monkeypatch):
+    """存不下几何是缓存问题，不是算路线失败 —— 绝不能把异常抛给对话。"""
+    def boom(**_kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(map_tools, "_geometry_sink", boom, raising=False)
+    _patch(monkeypatch, [("direction/v1/transit", TRANSIT_WITH_GEOM)])
+    data = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )
+    assert "geometry_key" not in data
+    assert data["distance_meters"] == 6337
+
+
+def test_legs_without_points_are_not_stored(monkeypatch, geom_sink):
+    """上游只给站名不给折线：这种腿存进去只会画出一条凭空出现的短线。"""
+    blind = json.loads(json.dumps(TRANSIT_WITH_GEOM))
+    for route in blind["result"]["routes"]:
+        for step in route["steps"]:
+            step.pop("polyline", None)
+            for line in step.get("lines") or []:
+                line.pop("polyline", None)
+                line.pop("geton", None)
+                line.pop("getoff", None)
+
+    _patch(monkeypatch, [("direction/v1/transit", blind)])
+    data = json.loads(
+        map_tools.plan_route("22.504090,113.953110", "22.478520,113.913370", "transit")
+    )
+    assert "geometry_key" not in data, "一条都画不出来就别给键，让前端走现取"
+    assert geom_sink == []
+
+
+def test_driving_route_has_no_geometry_key(monkeypatch, geom_sink):
+    """只有公交有"折线不行就换直线"的问题；驾车/步行的现取通路照旧。"""
+    _patch(monkeypatch, [("direction/v1/driving", DRIVING_OK)])
+    data = json.loads(map_tools.plan_route("30.630,104.142", "30.669,104.058"))
+    assert "geometry_key" not in data
+    assert geom_sink == []
