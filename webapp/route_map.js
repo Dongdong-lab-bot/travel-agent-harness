@@ -1057,6 +1057,18 @@
    *  压淡的目的是**退到背景**，不是抹掉：0.45 还认得出走向，也不和选中段抢。 */
   var DIM_SEG_OPACITY = 0.45;
 
+  /** 聚焦某一步时，"这算不算一个点"的阈值（度，约 60 米）。
+   *
+   *  站内换乘那种腿是 ``distance=0``：两个坐标**完全一样**。交给 ``fitBounds``
+   *  会让 SDK 一路放大到 19 级街道图 —— 屏幕上一根线都没有（本来就没有），
+   *  底下全是路口和店铺名，看着像"地图跳到了别的地方去"。实测点南油那段
+   *  0 米换乘就是这个效果（截图 2026-12-07）。 */
+  var NEAR_ZERO_SPAN = 0.0006;
+
+  /** 退化步段的定级：17 级能同时看见换乘站和两条地铁的走向，
+   *  又不会把整段路缩成一根蚂蚁。 */
+  var NEAR_ZERO_ZOOM = 17;
+
   /** 画一根线。公交方案里一段行程含多种交通方式，会调多次 —— 所以这里只管
    *  "画一根"，"哪几根属于同一张卡片"由 ``st.lines[i]``（几何 id 数组）表达。
    *
@@ -1695,7 +1707,8 @@
     }
     retract("focus-" + i);
     autoFit = false;
-    fitVisible(pts);
+    // 0 米换乘这种退化步段不能 fitBounds（见 focusPoints）
+    focusPoints(pts);
     return true;
   }
 
@@ -1770,6 +1783,55 @@
    *  经纬度再加进取景框"的绕法整段删掉了：那时 `setViewport` 的 `margins` 不生效，
    *  才不得不自己算墨卡托包围盒。现在一次说清四边各让开多少即可 ——
    *  上边让开状态条、下边让开抽屉、左右各 24，剩下的交给 SDK。 */
+  /** 一组点里最大的经纬跨度（度）；点不够就是 ``null``。 */
+  function spanOf(pts) {
+    var minLat = Infinity, maxLat = -Infinity;
+    var minLng = Infinity, maxLng = -Infinity;
+    for (var i = 0; i < pts.length; i++) {
+      var p = pts[i];
+      var lat = Number(p && p.lat), lng = Number(p && p.lng);
+      if (!isFinite(lat) || !isFinite(lng)) continue;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+    if (!isFinite(minLat) || !isFinite(minLng)) return null;
+    return Math.max(maxLat - minLat, maxLng - minLng);
+  }
+
+  /** 这些点的中点（退化成一个点时就是那个点）。 */
+  function midpointOf(pts) {
+    var minLat = Infinity, maxLat = -Infinity;
+    var minLng = Infinity, maxLng = -Infinity;
+    for (var i = 0; i < pts.length; i++) {
+      var p = pts[i];
+      var lat = Number(p && p.lat), lng = Number(p && p.lng);
+      if (!isFinite(lat) || !isFinite(lng)) continue;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+    if (!isFinite(minLat)) return null;
+    return toPoint((minLat + maxLat) / 2, (minLng + maxLng) / 2);
+  }
+
+  /** 聚焦一组点：正常就框住它；**退化成一个点**时居中定级，见 NEAR_ZERO_SPAN。
+   *
+   *  为什么不能直接 ``fitBounds``：跨度 0 的边界框没有"最小可见范围"，
+   *  SDK 只会一直放大到最大级别。用户点的是"站内换乘"这种 0 米步行，
+   *  期望看到"在南油站里换乘"，而不是被扔进街道图里对着一个路口发呆。
+   */
+  function focusPoints(pts) {
+    var span = spanOf(pts);
+    if (span != null && span < NEAR_ZERO_SPAN) {
+      var mid = midpointOf(pts);
+      if (mid) { centerOn(mid, NEAR_ZERO_ZOOM); return; }
+    }
+    fitVisible(pts);
+  }
+
   function fitVisible(pts) {
     if (!map || !pts.length) return;
     var bounds = boundsOf(pts);

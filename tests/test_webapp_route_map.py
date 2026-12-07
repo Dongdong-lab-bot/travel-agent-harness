@@ -1163,3 +1163,44 @@ def test_step_lookup_compares_variant_numerically():
     block = RM[RM.index("function stepPointsOf") : RM.index("function focusStep")]
     assert "Number(list[k].variant) === Number(v)" in block
     assert "list[k].variant === v" not in RM
+
+
+# ----------------------------------------------------------------------
+# 0 米换乘步行（2026-12-07 用户实测）：
+# ----------------------------------------------------------------------
+#
+# 会话 c_lho7nfz42k0j 方案 2 的第 5 行，卡片只有一个"步行"（距离 0、没有耗时），
+# 点了地图停在南油站里、放大到 19 级街道图 —— 用户以为"最后一段步行"没被框到。
+# 两件事都要修：那一步其实是**站内换乘**（不写清就会被当普通步行找），
+# 而跨度 0 的边界框交给 fitBounds 只会把 SDK 顶到最大级别。
+
+
+def test_zero_length_walk_between_rides_reads_as_a_transfer():
+    """0 米步行夹在两条乘车之间 = 站内换乘；起点/终点那条不这么叫。"""
+    block = TABS[TABS.index("function stepText") : TABS.index("function legLabel")]
+    assert "st.meters0 && betweenRides" in block
+    assert '"站内换乘"' in block
+    assert 'prev.kind !== "walk" && !!next && next.kind !== "walk"' in block
+    # 明细行要把"第几步、整套步骤"传进去，否则判不出前后是不是乘车段
+    assert "stepText(st, k, steps)" in TABS
+
+
+def test_step_list_marks_zero_distance_separately_from_missing():
+    """``distance_meters: 0`` 与"没给距离"是两件事，不能都塌成 null。"""
+    assert "meters0: isFinite(meters) && meters <= 0" in TABS
+
+
+def test_degenerate_step_does_not_fit_bounds_to_max_zoom():
+    """跨度趋近 0 的步段：居中定级，不要 fitBounds（会一路放大到 19 级）。"""
+    block = RM[RM.index("function focusPoints") : RM.index("function fitVisible")]
+    assert "spanOf(pts)" in block
+    assert "span < NEAR_ZERO_SPAN" in block
+    assert "centerOn(mid, NEAR_ZERO_ZOOM)" in block
+    # 正常步段仍走框选
+    assert "fitVisible(pts);" in block
+    assert "NEAR_ZERO_SPAN = 0.0006;" in RM
+    assert "NEAR_ZERO_ZOOM = 17;" in RM
+    # focusStep 必须走新入口，别绕过它
+    focus = RM[RM.index("function focusStep") : RM.index("function selectOption")]
+    assert "focusPoints(pts);" in focus
+    assert "fitVisible(pts);" not in focus

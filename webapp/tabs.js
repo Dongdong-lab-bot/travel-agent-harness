@@ -147,7 +147,9 @@
         to: String(x.to_stop || "").trim(),
         stops: isFinite(stops) && stops > 0 ? Math.round(stops) : null,
         minutes: isFinite(mins) && mins >= 0 ? Math.round(mins) : null,
-        meters: isFinite(meters) && meters > 0 ? Math.round(meters) : null
+        meters: isFinite(meters) && meters > 0 ? Math.round(meters) : null,
+        // 0 米（上游明说走了 0 米，不是缺字段）：站内换乘的信号，见 stepText
+        meters0: isFinite(meters) && meters <= 0
       });
     });
     return out.length ? out : null;
@@ -157,11 +159,23 @@
    *  乘车「地铁9号线 深圳湾公园 → 红树湾南 · 1 站 · 3 分钟」。
    *
    *  站数只在 >0 时写：产物缺 ``stop_count`` 时写"0 站"比不写更误导
-   *  （用户会以为就在原地）。 */
-  function stepText(st) {
+   *  （用户会以为就在原地）。
+   *
+   *  **0 米步行要说成"站内换乘"**：腾讯在两趟车之间常给一条 ``distance=0``、
+   *  没有耗时的步行腿（就是站台走到站台）。只写"步行"的话，截图里出现过
+   *  用户把它当成"最后一段步行"去点，结果地图停在南油站里、看着像跑错地方。
+   *  判定要看位置：夹在两条乘车之间才算站内换乘；起点/终点外那条 0 米步行
+   *  不这么叫（那里没有"换乘"可言）。
+   */
+  function stepText(st, k, steps) {
     var bits = [];
     if (st.kind === "walk") {
-      bits.push(st.meters != null ? "步行 " + st.meters + " 米" : "步行");
+      var prev = steps && steps[k - 1];
+      var next = steps && steps[k + 1];
+      var betweenRides =
+        !!prev && prev.kind !== "walk" && !!next && next.kind !== "walk";
+      if (st.meters0 && betweenRides) bits.push("站内换乘");
+      else bits.push(st.meters != null ? "步行 " + st.meters + " 米" : "步行");
     } else {
       var name = st.line || LEG_CN[st.kind] || "乘车";
       if (st.from && st.to) name += " " + st.from + " → " + st.to;
@@ -998,7 +1012,7 @@
       var sid = st.step == null ? k : st.step;
       return '<li class="seg-step" data-step="' + sid + '" tabindex="0">' +
         '<i class="swatch" style="background:' + color + '"></i>' +
-        '<span class="seg-step-txt">' + esc(stepText(st)) + "</span>" +
+        '<span class="seg-step-txt">' + esc(stepText(st, k, steps)) + "</span>" +
         "</li>";
     }).join("") + "</ol>";
   }
