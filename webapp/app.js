@@ -56,6 +56,28 @@
 
   function esc(s) { return window.MD ? window.MD.escape(s) : String(s); }
 
+  /** ``"22.482923,113.916454"`` —— ``plan_route`` 的坐标入参就长这样。 */
+  var COORD_RE = /^\s*-?\d{1,3}(?:\.\d+)?\s*[,，]\s*-?\d{1,3}(?:\.\d+)?\s*$/;
+
+  /** 地点对象 -> 能给人看的一行字。
+   *
+   *  ## 为什么需要它
+   *
+   *  ``plan_route`` 的两端允许直接传 ``"纬度,经度"``（无歧义、省一次地理编码），
+   *  早期产物里 ``name`` 就原样存成了那串数字。卡片和地图标签都直接显示
+   *  ``name``，界面上于是出现「22.482923,113.916454 → 蛇口价值工厂」这种
+   *  半截数字（用户 2026-12-04 反馈）。
+   *
+   *  后端已改成"入参是坐标就补一次逆地理"（见 ``map._readable_place``），
+   *  这里兜住**历史产物**和逆地理失败的情况：认得出是坐标就换一句人话，
+   *  绝不把数字摆给用户。宁可说"地图选点"，也不能让用户去读经纬度。
+   */
+  function placeName(p, fallback) {
+    var name = p && p.name != null ? String(p.name).trim() : "";
+    if (name && !COORD_RE.test(name)) return name;
+    return fallback || "地图选点";
+  }
+
   function toast(msg) {
     var el = $("#toast");
     el.textContent = msg;
@@ -970,6 +992,7 @@
     $: $,
     $$: $$,
     esc: esc,
+    placeName: placeName,
     toast: toast,
     go: go,
     route: route,

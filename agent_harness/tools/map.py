@@ -213,6 +213,61 @@ def _resolve_by_city(
     return None
 
 
+#: 坐标入参的"可读名"缓存。同一个点会被反复规划（换模式、换方案、重算），
+#: 不缓存的话 ``geocoder/v1`` 的 6000 次/日额度会按调用次数烧掉。
+#: 按 4 位小数（约 11 米）归并 —— 挪十几米地址本来也不会变。
+_COORD_NAME_CACHE: dict[tuple[float, float], str] = {}
+_COORD_NAME_CACHE_MAX = 256
+
+
+def _short_address(result: dict[str, Any]) -> str:
+    """逆地理的 ``address`` -> 卡片上能用的一句（``"南山区工业二路"``）。
+
+    剥掉省、市前缀：``"广东省深圳市南山区工业二路"`` 里前两截对
+    "这一段从哪到哪"没有信息量，留着只会把卡片挤满。
+    直辖市会出现 ``province == city``，所以三个前缀分开试，不能只拼一个。
+    """
+    address = str(result.get("address") or "").strip()
+    province = str(result.get("province") or "").strip()
+    city = str(result.get("city") or "").strip()
+    district = str(result.get("district") or "").strip()
+    for prefix in (province + city, province, city):
+        if prefix and address.startswith(prefix):
+            address = address[len(prefix):].strip()
+            break
+    return address or district or city or ""
+
+
+def _readable_place(lat: float, lng: float) -> str:
+    """坐标 -> 一句能读的地点名；拿不到就返回空串。
+
+    ## 为什么必须有这一步
+
+    ``from_place`` 允许直接传 ``"22.48,113.91"``（无歧义、省一次正地理编码），
+    但**产物里的 ``name`` 会原样变成那串数字**，而卡片和地图标签直接显示
+    ``name`` —— 界面上于是出现「22.482923,113.916454 → 蛇口价值工厂」这种
+    半截数字（用户 2026-12-04 反馈）。
+
+    所以入参是坐标时补一次逆地理，把数字换成地名。**失败返回空串**，
+    调用方退回坐标：宁可显示数字，也不能编一个地名 —— 用户会照着走。
+    """
+    key = (round(float(lat), 4), round(float(lng), 4))
+    if key in _COORD_NAME_CACHE:
+        return _COORD_NAME_CACHE[key]
+
+    payload, error = _geo.reverse_geocode(lat, lng)
+    name = ""
+    if not error and payload:
+        message, _hint = _geo.check_status(payload)
+        if not message:
+            name = _short_address(payload.get("result") or {})
+    if name:
+        if len(_COORD_NAME_CACHE) >= _COORD_NAME_CACHE_MAX:
+            _COORD_NAME_CACHE.clear()
+        _COORD_NAME_CACHE[key] = name
+    return name
+
+
 def _resolve_end(
     text: str, label: str, city: str = ""
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -230,11 +285,14 @@ def _resolve_end(
     # 先试坐标：成了就省一次地理编码（也省一次配额），而且没有重名歧义
     coordinates = _tencent.parse_lat_lng(raw)
     if coordinates:
+        # name 不能留成 "22.48,113.91"：卡片、地图标签都直接显示它（见 _readable_place）
         return (
             {
-                "name": raw,
+                "name": _readable_place(coordinates[0], coordinates[1]) or raw,
                 "location": {"lat": coordinates[0], "lng": coordinates[1]},
                 "resolved_by": "coordinates",
+                # 原始入参留着：用户问"你算的是哪个点"时对得上
+                "query": raw,
             },
             None,
         )

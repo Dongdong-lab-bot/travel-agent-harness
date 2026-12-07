@@ -767,6 +767,14 @@ body.lb-open { overflow: hidden; }
   display: flex; align-items: baseline; gap: 8px;
   padding: 5px 2px; font-size: 12px; line-height: 1.45; color: var(--ink);
 }
+/* 每一步都能点（P7）：点它地图框到那一步。这一行本来长得和普通列表项一样，
+   不给 hover 反馈就没人会想到可以点 */
+.seg-step { cursor: pointer; border-radius: 6px; }
+.seg-step:hover { background: #f4f8ff; }
+.seg-step:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+/* 正在看的那一步：淡底 + 左侧竖条。与卡片 .on 的粗边框区分开 ——
+   两级选中不能长得一样，否则分不清"在看这一段"还是"在看这一步" */
+.seg-step.on { background: #eef4ff; box-shadow: inset 2px 0 0 var(--brand); }
 .seg-step + .seg-step { border-top: 1px solid #f1f3f6; }
 /* 老产物的 alternatives 只带回里程/时长，没有逐段：说清"这套没明细"，
    不留一块空白（看着像界面坏了） */

@@ -101,7 +101,6 @@
     conv: "",         // 当前会话 id：只用于几何归属（删会话时清库），不影响画图
     segs: [],
     lines: [],
-    casings: [],
     active: -1,
     // 每段选中的方案号（公交一段可能带回 3 套走法）。缺省 = 0，也就是
     // 第一套；`drawTransitSeg` 按它决定哪套上色、哪套压淡。
@@ -1007,15 +1006,26 @@
     var key = [rec.color, rec.weight, Math.round(rec.opacity * 100),
       rec.dashed ? "d" : "s", rec.casing ? "c" : ""].join("|");
     if (!lineStyles[key]) {
-      lineStyles[key] = new TMap.PolylineStyle({
+      // 描边宽度跟着线宽走。以前固定 5px：5px 的细线套一圈 5px 白边，白边比
+      // 线本身还宽，压淡的对照线就成了一根发白的水印（用户："这条线依然非常淡"）。
+      var border = rec.casing ? Math.max(2, Math.round(rec.weight / 3)) : 0;
+      var spec = {
         color: hexToRgba(rec.color, rec.opacity),
         width: rec.weight,
-        borderWidth: rec.casing ? 5 : 0,
+        borderWidth: border,
         borderColor: "#ffffff",
-        lineCap: "round",
-        dashArray: rec.dashed ? [10, 8] : [0, 0]
-      });
-      if (lineLayer) { try { lineLayer.setStyles(lineStyles); } catch (e) { /* ignore */ } }
+        lineCap: "round"
+      };
+      // 实线不传 dashArray：`[0, 0]` 这种"零长虚线"没有意义，能少给一个
+      // 未知参数就少一个变量（这个文件里已经被"看着无害的参数"坑过两次）。
+      if (rec.dashed) spec.dashArray = [10, 8];
+      lineStyles[key] = new TMap.PolylineStyle(spec);
+      if (lineLayer) {
+        try { lineLayer.setStyles(lineStyles); } catch (e) {
+          // 吞异常会让"样式改不动"变成一只无声的 bug（画面永远是旧宽度）
+          if (typeof window !== "undefined") window.__styleErr = String(e);
+        }
+      }
     }
     return key;
   }
@@ -1030,27 +1040,69 @@
     lineRecById = {};
     clearPins();
     st.lines = [];
-    st.casings = [];
   }
 
+  /** 同段"其他方案"的透明度。
+   *  0.18 在浅色底图上几乎看不见（截图要放大两倍才认得出走向），等于白画；
+   *  0.3 既退到背景又能看出"另一条往哪边走"。 */
+  var DIM_OPT_OPACITY = 0.3;
+
+  /** 选中某一段后，**其他段**的透明度。
+   *
+   *  0.2 时用户的原话是"几乎看不出路线" —— 选中第二段之后，第一段整条消失，
+   *  只剩下选中那段孤零零挂在图上，"这条路线一共两段、另一段从哪到哪"就没法看了。
+   *  压淡的目的是**退到背景**，不是抹掉：0.45 还认得出走向，也不和选中段抢。 */
+  var DIM_SEG_OPACITY = 0.45;
+
   /** 画一根线。公交方案里一段行程含多种交通方式，会调多次 —— 所以这里只管
-   *  "画一根"，"哪几根属于同一张卡片"由 ``st.lines[i]``（几何 id 数组）表达。 */
+   *  "画一根"，"哪几根属于同一张卡片"由 ``st.lines[i]``（几何 id 数组）表达。
+   *
+   *  **选中态的样式在这里就定好**，不靠事后改 styleId。
+   *  以前是画完再用 applyActive() 换样式 + updateGeometries()，实测 rec 和
+   *  geometry.styleId 都变成 8px 了，画面仍是 5px（量像素：切换前后完全一样）。
+   *  所以"选中的加粗、非选中压淡"前移到构造 geometry 之前，
+   *  切段时整层重画（see focusSegment）。 */
   function pushLine(points, style, i, opts) {
     var opt = opts || {};
     if (!map || !lineLayer || !points || points.length < 2) return null;
 
+    var baseWeight = opt.weight || style.weight;
+    var baseOpacity = opt.opacity == null ? 0.95 : opt.opacity;
+    var optNo = opt.opt == null ? 0 : opt.opt;
+
+    // 三档：整段不在焦点 0.45 < 同段其他方案 0.3 < 当前方案满色 + 加粗。
+    //
+    // 注意**没有选中段时也要分档**：一段公交会带回 2~3 套走法，全按原样画
+    // 就是三条细线叠在一处、互相盖住，远看只剩一根发灰的细线 —— 用户的原话是
+    // "这条线依然非常淡"。所以"当前方案"一直加粗到底，其余方案一直压淡；
+    // 选中某段只是把**别的段**再压一档。
+    var selected = st.active === i;
+    var isAct = optNo === activeOptOf(i);
+    var weight = baseWeight;
+    var opacity = baseOpacity;
+    if (st.active >= 0 && !selected) {
+      opacity = DIM_SEG_OPACITY;
+    } else if (!isAct) {
+      opacity = DIM_OPT_OPACITY;
+    } else {
+      opacity = 1;
+      weight = baseWeight + 3;
+    }
+
     var rec = {
       seg: i,
       color: style.color,
-      weight: opt.weight || style.weight,
-      baseWeight: opt.weight || style.weight,
-      baseOpacity: opt.opacity == null ? 0.95 : opt.opacity,
-      opacity: opt.opacity == null ? 0.95 : opt.opacity,
+      weight: weight,
+      baseWeight: baseWeight,
+      baseOpacity: baseOpacity,
+      opacity: opacity,
       dashed: !!opt.dashed,
-      casing: !opt.noCasing,
+      // 只有满色的主线才包白边：白边是不透明的，压在压淡的对照线外面
+      // 会把它糊成一条发白的水印，比不包还难认。
+      casing: !opt.noCasing && opacity >= 1,
       // 这套线属于哪个方案。非公交段恒为 0 —— 它们只有一套走法，
       // 判定"是不是当前方案"时永远为真，不需要分支。
-      opt: opt.opt == null ? 0 : opt.opt
+      opt: optNo
     };
     rec.styleId = lineStyleId(rec);
 
@@ -1059,11 +1111,42 @@
     lineGeomById[id] = geometry;
     lineRecById[id] = rec;
     st.lines[i] = (st.lines[i] || []).concat(id);
-
-    try {
-      lineLayer.add([geometry]);
-    } catch (e) { return null; }
     return id;
+  }
+
+  /** 把这一轮构造好的线**一次性**交给图层，并排好谁压谁。
+   *
+   *  1) **必须批量**。以前每根线自己 `add([g])`，两段路线时先画的那一段（下标 0）
+   *     整段不显示 —— 13 条 geometry 都在图层里、坐标也投得出来，就是画不出。
+   *  2) **后画的压在上面**，所以"要显眼的那套"必须排在数组最后。这一步不能
+   *     靠推入顺序碰运气：`drawAll` 是按段遍历的，段 0 的选中方案先推、段 1 的
+   *     0.45 参照线后推，结果段 1 的淡线压住了段 0 的加粗橙线，中间 10 个
+   *     设备像素被冲成浅橙 —— 用户的原话是"地铁的橙色很淡，几乎看不到"。
+   *     所以这里显式按 rank 排序，rank 0（选中段的当前方案）排最后。
+   */
+  function flushLines() {
+    if (!lineLayer) return;
+    var rows = [];
+    st.lines.forEach(function (ids, i) {
+      (ids || []).forEach(function (id) {
+        var g = lineGeomById[id];
+        var rec = lineRecById[id];
+        if (!g || !g.paths || g.paths.length < 2) return;
+        // rank 越小越该显眼：选中段 0 / 其他段 2；段内当前方案 +0、其他方案 +1
+        var rank = (st.active === i ? 0 : 2) + (rec && rec.opt === activeOptOf(i) ? 0 : 1);
+        rows.push({ g: g, rank: rank });
+      });
+    });
+    // 稳定排序，按 rank **从大到小**入数组：rank 0（选中段的当前方案）排在最后，
+    // 也就是最后画、压在最上面。同档内部保持原来的先后。
+    rows.sort(function (a, b) { return b.rank - a.rank; });
+    var all = rows.map(function (r) { return r.g; });
+    // 样式表**先**落地，几何**后**设置。同一帧里连着调时，实测有一部分线
+    // 拿不到刚创建的样式（图层里明明有 28 条 geometry，画面只出来一半）。
+    try { lineLayer.setStyles(lineStyles); } catch (e) { /* ignore */ }
+    setTimeout(function () {
+      try { lineLayer.setGeometries(all); } catch (e) { /* ignore */ }
+    }, 0);
   }
 
   function legPoints(leg) {
@@ -1169,8 +1252,8 @@
 
     var act = activeOptOf(i);
 
-    // 其余方案先画、选中的最后画：同一图层里后加的压在上面，
-    // 反过来的话"选中变亮"会被后画的浅色线盖住。
+    // 谁压在上面由 `flushLines()` 统一排（靠前的在上），这里只负责把
+    // 选中的那套排到最后推入，读起来顺一点，对最终层级没有影响。
     var draws = [];
     var actItem = null;
     list.forEach(function (item) {
@@ -1232,9 +1315,17 @@
     return [];
   }
 
+  /** 这一段当前选中的方案号。
+   *
+   *  缺省取**列表里第一个真实存在的编号**，而不是写死 0：后端 `variant` 用的是
+   *  原始下标，空方案会被跳过（见 `app/mapview.py`），编号完全可能从 1 开始。
+   *  写死 0 时"默认选中那套"一根线也匹配不上，整段会被当成"其他方案"压淡 ——
+   *  表现就是"这段路线怎么这么淡"，但卡片显示得好好的。 */
   function activeOptOf(i) {
     var v = st.activeOpt[i];
-    return v == null ? 0 : v;
+    if (v != null) return v;
+    var list = variantList(st.segs[i] || {});
+    return list.length ? list[0].variant : 0;
   }
 
   /** 非公交段：一段一条线（驾车/步行/骑行/高铁/航班）。 */
@@ -1284,7 +1375,12 @@
       );
       // 名字放到序号圆点**右侧**，不放在正下方：底图自己的 POI 文字
       // 一律压在点位正下方，放同一个位置必然撞字（景点/商场尤其密）。
-      addPin(esc(p.name || ""), toPoint(p.lat, p.lng), 4, -8, "route-name");
+      // 名字是坐标串（``plan_route`` 收坐标入参）时不画：地图上多一个
+      // 「22.48,113.91」的标签，比不画更糟。
+      var label = window.App && window.App.placeName
+        ? window.App.placeName(p, "")
+        : (p.name || "");
+      if (label) addPin(esc(label), toPoint(p.lat, p.lng), 4, -8, "route-name");
     });
 
     st.segs.forEach(function (seg, i) {
@@ -1298,78 +1394,25 @@
     });
 
     syncPins();       // 新加的 pin 先按当前视野摆好，不用等下一次拖动
-    applyActive();
+    flushLines();     // 线统一在最后一次性交给图层（见 flushLines 注释）
   }
 
-  /** 同段"其他方案"的透明度。
-   *  0.18 在浅色底图上几乎看不见（截图要放大两倍才认得出走向），等于白画；
-   *  0.3 既退到背景又能看出"另一条往哪边走"。 */
-  var DIM_OPT_OPACITY = 0.3;
-
-  /** 选中某一段后，**其他段**的透明度。
+  /** 一段的点。``i`` 给出时只取**这一段当前选中那套方案**。
    *
-   *  0.2 时用户的原话是"几乎看不出路线" —— 选中第二段之后，第一段整条消失，
-   *  只剩下选中那段孤零零挂在图上，"这条路线一共两段、另一段从哪到哪"就没法看了。
-   *  压淡的目的是**退到背景**，不是抹掉：0.45 还认得出走向，也不和选中段抢。 */
-  var DIM_SEG_OPACITY = 0.45;
-
-  /** 选中态：选中的那段加粗、其他段压淡；段内再按方案分层。
-   *  腾讯的线样式只能整条换（没有 `setStrokeWeight`），所以做法是**换 styleId**：
-   *  按新宽度/透明度取一个新样式，再把 geometry 整条 updateGeometries 回去。
-   *  白边跟着样式走，不用单独处理。 */
-  function applyActive() {
-    if (!lineLayer) return;
-    var changed = [];
-    st.segs.forEach(function (seg, i) {
-      var selected = st.active === i;
-      var act = activeOptOf(i);
-      (st.lines[i] || []).forEach(function (id) {
-        var rec = lineRecById[id];
-        var geom = lineGeomById[id];
-        if (!rec || !geom) return;
-
-        // 三档：整段不是重点 < 本段的其他方案 < 当前方案（满色 + 加粗）
-        var isAct = (rec.opt || 0) === act;
-        var opacity;
-        var weight = rec.baseWeight;
-        if (st.active >= 0 && !selected) {
-          opacity = DIM_SEG_OPACITY;
-        } else if (!isAct) {
-          // 同段的其他方案：留着做对照，但不能和选中的那套抢
-          opacity = DIM_OPT_OPACITY;
-        } else {
-          opacity = selected ? 1 : rec.baseOpacity;
-          if (selected) weight = rec.baseWeight + 3;
-        }
-
-        rec.weight = weight;
-        rec.opacity = opacity;
-        var sid = lineStyleId(rec);
-        if (sid !== geom.styleId) {
-          geom.styleId = sid;
-          changed.push(geom);
-        }
-      });
-    });
-    if (!changed.length) return;
-    try { lineLayer.updateGeometries(changed); } catch (e) { /* ignore */ }
-  }
-
-  function segPointsOf(seg) {
-    var out = [];
+   *  为什么不框所有方案（P5 曾这么做）：一次请求会带回 2~3 套并联走法，
+   *  把三套一起框进来，视野被拉远一大截，路线在图上缩成一根细线 ——
+   *  用户以为"没画出来"。真正要交代"另一套存在"的地方是方案 chip，
+   *  不是把地图缩到看不见（P7 的口径）。
+   */
+  function segPointsOf(seg, i) {
     var list = variantList(seg);
     if (list.length) {
-      // 全览要框住**所有方案**：只框选中的那套，另外两套就跑到视野外了，
-      // 用户会以为"方案 2 根本不存在"。
-      list.forEach(function (item) {
-        (item.legs || []).forEach(function (leg) {
-          (leg.points || []).forEach(function (p) {
-            if (isFinite(p.lat) && isFinite(p.lng)) out.push(toPoint(p.lat, p.lng));
-          });
-        });
-      });
-      return out;
+      var v = i == null ? list[0].variant : activeOptOf(i);
+      var picked = variantPoints(seg, v);
+      // 编号对不上（老几何 / 后端跳过的空方案）时退回第一套，别让视野落空
+      return picked.length ? picked : variantPoints(seg, list[0].variant);
     }
+    var out = [];
     var cached = pathCache[seg.key];
     if (cached) {
       cached.forEach(function (p) { out.push(toPoint(p.lat, p.lng)); });
@@ -1381,8 +1424,8 @@
 
   function pathPoints() {
     var pts = [];
-    st.segs.forEach(function (seg) {
-      segPointsOf(seg).forEach(function (p) { pts.push(p); });
+    st.segs.forEach(function (seg, i) {
+      segPointsOf(seg, i).forEach(function (p) { pts.push(p); });
     });
     return pts;
   }
@@ -1403,6 +1446,151 @@
     return out;
   }
 
+  /** 这一步的"身份证"：方式 + 线路名。来自卡片（产物 payload），不是几何。
+   *
+   *  ``steps``（卡片明细）与 ``legs``（地图几何）**可能是两次不同请求的结果**：
+   *  几何缓存按"起终点"存，同一条路先后规划两次会共用一份，而两次的换乘方案
+   *  未必相同。实测「P6 验收」会话里卡片写「地铁13号线」、图上画的是
+   *  「地铁2号线」直达 —— 只看 step 编号的话，点"13号线"会把视野框到 2 号线
+   *  那一段上，比不框更糟。
+   */
+  function stepMetaOf(seg, v, step) {
+    var opts = (seg && seg.opts) || [];
+    var pool = null;
+    for (var k = 0; k < opts.length; k++) {
+      if (Number(opts[k].variant) === Number(v)) { pool = opts[k].steps || null; break; }
+    }
+    if (!pool) pool = (seg && seg.steps) || null;
+    if (!pool || !pool.length) return null;
+    for (var j = 0; j < pool.length; j++) {
+      if (pool[j] && Number(pool[j].step) === Number(step)) return pool[j];
+    }
+    return pool[Number(step)] || null;
+  }
+
+  /** 这条腿能不能代表这一步：方式要对；乘车段还要线路名对得上。
+   *  名字缺失时不当成"不匹配" —— 老几何没有 ``line``，那已经是最好的线索了。
+   *
+   *  **两侧的 kind 不是一套词**：卡片把乘车细分成 ``subway`` / ``bus`` / ``rail``
+   *  （见 tabs 的 ``legKind``），几何只有 ``walk`` / ``ride``。所以这里只能用
+   *  "是不是步行"来判，拿 ``=== "ride"`` 比会一次也命中不了。
+   */
+  function legFitsStep(leg, meta) {
+    if (!leg) return false;
+    if (!meta) return true;
+    var wantRide = meta.kind !== "walk";
+    if ((leg.kind === "ride") !== wantRide) return false;
+    if (!wantRide) return true;
+    var a = String(leg.line || "").trim();
+    var b = String(meta.line || "").trim();
+    return !a || !b || a === b;
+  }
+
+  /** 这一步是**第几个**步行段（从 0 数）；不是步行步就返回 -1。
+   *  步行段没有名字，两份响应错位时只能按出现次序对。 */
+  function walkOrdinalOf(seg, v, step) {
+    var opts = (seg && seg.opts) || [];
+    var pool = null;
+    for (var k = 0; k < opts.length; k++) {
+      if (Number(opts[k].variant) === Number(v)) { pool = opts[k].steps || null; break; }
+    }
+    if (!pool) pool = (seg && seg.steps) || null;
+    if (!pool) return -1;
+    var nth = 0;
+    for (var j = 0; j < pool.length; j++) {
+      if (!pool[j]) continue;
+      if (Number(pool[j].step) === Number(step)) {
+        return pool[j].kind === "walk" ? nth : -1;
+      }
+      if (pool[j].kind === "walk") nth += 1;
+    }
+    return -1;
+  }
+
+  /** 某一段、某套方案里**第 step 步**的折线点（空数组 = 这一步没有几何）。
+   *
+   *  一个 step 在地图上就是一根线（步行/地铁各一根）。匹配分四层，越往后越宽，
+   *  但**任何一层对不上就返回空** —— 卡片据此不高亮。框到错误的那一步，比
+   *  "点了没反应"更让人困惑（用户会以为地图坏了）。
+   *
+   *  1. ``step`` 编号 + 线路名都对得上：明细与几何同一次请求，正常情况；
+   *  2. 只按线路名找：两次请求错位时唯一可靠的东西；
+   *  3. 步行段按"第几个步行"找：它没有名字；
+   *  4. 完全没有明细（老产物）才退回下标 —— 这时没有别的线索了。
+   */
+  function stepPointsOf(seg, v, step) {
+    var list = variantList(seg);
+    var item = null;
+    for (var k = 0; k < list.length; k++) {
+      if (list[k].variant === v) { item = list[k]; break; }
+    }
+    // 编号对不上就**不框**：以前退回第一套，会把视野框到另一个方案上。
+    if (!item) return [];
+
+    var legs = item.legs || [];
+    var meta = stepMetaOf(seg, v, step);
+    var leg = null;
+
+    for (var j = 0; j < legs.length; j++) {
+      if (legs[j] && Number(legs[j].step) === Number(step) && legFitsStep(legs[j], meta)) {
+        leg = legs[j];
+        break;
+      }
+    }
+
+    if (!leg && meta && meta.kind !== "walk" && meta.line) {
+      var want = String(meta.line).trim();
+      for (var m = 0; m < legs.length; m++) {
+        if (legs[m] && legs[m].kind === "ride" &&
+            String(legs[m].line || "").trim() === want) {
+          leg = legs[m];
+          break;
+        }
+      }
+    }
+
+    if (!leg && meta && meta.kind === "walk") {
+      var nth = walkOrdinalOf(seg, v, step);
+      var seen = 0;
+      for (var n = 0; nth >= 0 && n < legs.length; n++) {
+        if (!legs[n] || legs[n].kind === "ride") continue;
+        if (seen === nth) { leg = legs[n]; break; }
+        seen += 1;
+      }
+    }
+
+    if (!leg && !meta) leg = legs[Number(step)] || null;
+    if (!leg) return [];
+
+    var pts = legPoints(leg);
+    if (pts.length < 2) pts = straightLeg(leg);
+    return pts.length >= 2 ? pts : [];
+  }
+
+  /** 点「地铁 9 号线 … N 站」这一行：框到那一步。
+   *
+   *  **不换方案** —— 用户点的是一步，不是"换一条走法"；但这一段要进入选中态，
+   *  否则其他段还是满色，看不出自己在看哪一段。
+   *
+   *  返回 ``false`` = 这一步没有可用几何（腿被清洗丢了 / 老产物缺 points），
+   *  卡片据此**不高亮**：点了没框过去却显示选中，比没反应更让人困惑。
+   */
+  function focusStep(i, v, step) {
+    var seg = st.segs[i];
+    if (!map || !seg) return false;
+    var opt = v == null ? activeOptOf(i) : Number(v);
+    var changed = st.active !== i || activeOptOf(i) !== opt;
+    st.active = i;
+    if (v != null) st.activeOpt[i] = opt;
+    if (changed) drawAll();
+
+    var pts = stepPointsOf(seg, opt, step);
+    if (!pts.length) return false;
+    autoFit = false;
+    fitVisible(pts);
+    return true;
+  }
+
   /** 切某一段的第几套方案（卡片上的「方案 2」之类）。
    *
    *  **不重新请求**：三套几何在第一次取几何时就一起回来了（P3），这里只换
@@ -1418,6 +1606,7 @@
     if (activeOptOf(i) === v) return;
 
     st.activeOpt[i] = v;
+    // 与 focusSegment 同理：样式在 pushLine 里定，重画才生效
     drawAll();
     // 这一段正被选中时，把视野跟到这套方案上：另一套可能远出屏幕，
     // 不跟过去就等于"点了没反应"。
@@ -1528,11 +1717,15 @@
     var seg = st.segs[i];
     if (!map || !seg) return;
     st.active = i;
-    applyActive();
+    // 整层重画：pushLine 会按新的选中态直接给出加粗/压淡后的样式。
+    // 只改 styleId 再 updateGeometries 实测不生效（rec 是 8px、画面还是 5px），
+    // 所以这里走"重建"这条唯一可靠的路径。切段是低频操作，几十条线重建无感。
+    drawAll();
     autoFit = false;
     // 公交一段可能是"步行 + 地铁 + 步行"三根线，取整段的所有点，
-    // 否则点第二张卡片只会框住其中一小截。
-    var pts = segPointsOf(seg);
+    // 否则点第二张卡片只会框住其中一小截。只取**当前那套**（见 segPointsOf），
+    // 三套并联一起框会把视野拉远到看不见。
+    var pts = segPointsOf(seg, i);
     if (!pts.length) return;
     fitVisible(pts);
   }
@@ -1905,6 +2098,7 @@
     show: show,
 
     focusSegment: focusSegment,
+    focusStep: focusStep,
     selectOption: selectOption,
     fitAll: fitAll,
 
@@ -1959,7 +2153,6 @@
       st.conv = "";
       st.segs = [];
       st.lines = [];
-      st.casings = [];
       st.active = -1;
       st.activeOpt = [];
       clearPins();
@@ -2013,18 +2206,32 @@
      *  「真正画到图上的颜色」两张表并排一放，是卡片错了还是线错了立刻分明。
      *  公交一段会画多根（步行 / 公交 / 地铁各一根），所以返回的是二维数组。 */
     lineInfo: function () {
+      // 图层里**实际**有多少条：与 st.lines（"打算画的清单"）对不上，
+      // 就说明这一轮没交上去 —— 用户看到的就是"那段没有线"。
+      var inLayer = -1;
+      try {
+        if (lineLayer && typeof lineLayer.getGeometries === "function") {
+          inLayer = (lineLayer.getGeometries() || []).length;
+        }
+      } catch (e) { /* ignore */ }
       return {
         segments: (st.segs || []).length,
+        layerCount: inLayer,
+        planned: (st.lines || []).reduce(function (n, ids) { return n + (ids || []).length; }, 0),
         lines: (st.lines || []).map(function (ids) {
           return (ids || []).map(function (id) {
             var rec = lineRecById[id];
+            var geom = lineGeomById[id];
             return rec
               ? {
+                  seg: rec.seg,
                   color: rec.color,
                   weight: rec.weight,
                   opacity: rec.opacity,
                   opt: rec.opt,
-                  dashed: !!rec.dashed
+                  dashed: !!rec.dashed,
+                  // 真正下发给图层的值：与上面的 rec 不一致就说明"状态改了、画面没改"
+                  styleId: geom && geom.styleId
                 }
               : null;
           }).filter(Boolean);

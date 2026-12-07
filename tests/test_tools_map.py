@@ -70,7 +70,10 @@ def _isolate(monkeypatch):
     """
     monkeypatch.setattr(_geo, "PROVIDERS", ("tencent",))
     monkeypatch.setattr(_tencent, "get_map_key", lambda: "fake-key")
+    # 坐标补名的缓存是模块级的：不清就会让后面的用例"没发请求也算通过"
+    map_tools._COORD_NAME_CACHE.clear()
     yield
+    map_tools._COORD_NAME_CACHE.clear()
 
 
 def _patch(monkeypatch, routes: list[tuple[str, object]]) -> FakeSession:
@@ -95,6 +98,20 @@ GEOCODER_OK = {
         "address": "成都市青羊区金河路",
         "location": {"lat": 30.6691, "lng": 104.0632},
         "ad_info": {"city": "成都市", "province": "四川省"},
+    },
+}
+
+#: 逆地理（``geocoder/v1`` 传 ``location``）—— 给"坐标入参补可读名"用。
+REVERSE_OK = {
+    "status": 0,
+    "message": "query ok",
+    "result": {
+        "address": "四川省成都市青羊区金河路",
+        "address_component": {
+            "province": "四川省",
+            "city": "成都市",
+            "district": "青羊区",
+        },
     },
 }
 
@@ -227,19 +244,49 @@ def test_check_status_is_empty_on_success():
 
 
 def test_plan_route_coordinates_skip_geocoding(monkeypatch):
-    """传坐标就**不该**再调地理编码 —— 省一次配额，也省一次重名歧义。"""
-    session = _patch(monkeypatch, ROUTES)
+    """传坐标时**不做正地理编码**（不发 ``address``），只补一次逆地理给名字。
+
+    ``name`` 不能留成 ``"30.669,104.063"``：卡片和地图标签直接显示它，
+    界面上就会冒出「22.482923,113.916454 → 蛇口价值工厂」这种半截数字
+    （用户 2026-12-04 反馈）。所以入参是坐标时补一次逆地理 —— 这是
+    ``geocoder/v1`` 的**反查**（带 ``location``），不是正查（带 ``address``）。
+    """
+    session = _patch(
+        monkeypatch, [("geocoder/v1", REVERSE_OK), ("direction/v1/driving", DRIVING_OK)]
+    )
     result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
 
-    assert len(session.calls) == 1, "传坐标时只应有一次请求"
-    assert "direction/v1/driving" in session.calls[0]["url"]
+    geo_calls = [c for c in session.calls if "geocoder/v1" in c["url"]]
+    assert len(geo_calls) == 2, "两端各补一次逆地理"
+    assert all("address" not in c["params"] for c in geo_calls), "坐标不该走正地理编码"
+    assert all("location" in c["params"] for c in geo_calls)
+
     assert result["from"]["resolved_by"] == "coordinates"
+    # 省市前缀剥掉：卡片上"四川省成都市青羊区金河路"读起来太长
+    assert result["from"]["name"] == "青羊区金河路"
+    assert result["from"]["query"] == "30.669,104.063", "原始入参留着，方便对账"
+
+
+def test_plan_route_coordinate_name_falls_back_to_raw_when_reverse_fails(monkeypatch):
+    """逆地理失败**不许编地名** —— 退回坐标，宁可难看也不能指错地方。"""
+    session = _patch(
+        monkeypatch,
+        [
+            ("geocoder/v1", FakeResponse({}, status_code=500)),
+            ("direction/v1/driving", DRIVING_OK),
+        ],
+    )
+    result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+    assert result["from"]["name"] == "30.669,104.063"
+    assert "direction/v1/driving" in session.calls[-1]["url"]
 
 
 def test_plan_route_sends_latitude_first(monkeypatch):
     session = _patch(monkeypatch, ROUTES)
     map_tools.plan_route("30.669,104.063", "30.657,104.081")
-    params = session.calls[0]["params"]
+    # 补名的逆地理也走 geocoder/v1，所以按 url 找路线那次
+    call = next(c for c in session.calls if "direction/v1/driving" in c["url"])
+    params = call["params"]
     assert params["from"] == "30.669000,104.063000"
     assert params["to"] == "30.657000,104.081000"
     assert params["key"] == "fake-key"
@@ -249,7 +296,8 @@ def test_plan_route_geocodes_place_names(monkeypatch):
     session = _patch(monkeypatch, ROUTES)
     result = json.loads(map_tools.plan_route("宽窄巷子", "30.657,104.081"))
 
-    assert len(session.calls) == 2, "地名应触发一次地理编码"
+    # 1 次正地理（地名）+ 1 次逆地理（坐标那端补名）+ 1 次路线
+    assert len(session.calls) == 3
     assert "geocoder/v1" in session.calls[0]["url"]
     assert session.calls[0]["params"]["address"] == "宽窄巷子"
     # 名字用地理编码返回的标题（"宽窄巷子"），比用户输入更规范

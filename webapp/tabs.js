@@ -13,6 +13,7 @@
   var $ = window.App.$;
   var $$ = window.App.$$;
   var esc = window.App.esc;
+  var placeName = window.App.placeName;
 
   var TABS = ["itinerary", "route", "photos", "budget", "flow", "sources"];
   var loaded = {};        // kind -> 完整产物；photos / routes 是**数组**
@@ -138,6 +139,9 @@
       var stops = Number(x.stop_count);
       out.push({
         kind: legKind(x),
+        // 原始 steps 下标（服务端几何里每条 leg 也带同一个号）：点这一步时
+        // 靠它在地图上找到"那根线"，而不是靠数组次序猜。
+        step: (x.step == null || !isFinite(Number(x.step))) ? null : Number(x.step),
         line: String(x.line || x.name || "").trim(),
         from: String(x.from_stop || "").trim(),
         to: String(x.to_stop || "").trim(),
@@ -586,8 +590,10 @@
         // 只有一个选项的"选择"是噪音。
         opts: mode === "transit" ? optList(p) : null,
         scope: isCross ? "cross" : "city",
-        from: { name: p.from.name || "起点", lat: Number(f.lat), lng: Number(f.lng) },
-        to: { name: p.to.name || "终点", lat: Number(t.lat), lng: Number(t.lng) },
+        // 名字在这里就归一，下游（卡片 / 地图 pin）直接拿去显示，
+        // 不用每个渲染点各判一次"这是不是一串坐标"
+        from: { name: placeName(p.from, "起点"), lat: Number(f.lat), lng: Number(f.lng) },
+        to: { name: placeName(p.to, "终点"), lat: Number(t.lat), lng: Number(t.lng) },
         km: p.distance_meters ? Math.round(p.distance_meters / 100) / 10 : null,
         minutes: p.duration_minutes != null ? Math.round(p.duration_minutes) : null,
         transfer: p.transfer_count || 0,
@@ -884,7 +890,7 @@
       '<div class="seg-head">' + segModeHtml(v, mins) +
       (expandable ? '<i class="seg-chev" aria-hidden="true"></i>' : "") +
       "</div>" +
-      '<div class="seg-path">' + esc(s.from.name) + " → " + esc(s.to.name) + "</div>" +
+      '<div class="seg-path">' + esc(placeName(s.from)) + " → " + esc(placeName(s.to)) + "</div>" +
       '<div class="seg-meta">' + segMetaHtml(v, i) + "</div>" +
       (expandable
         ? '<div class="seg-detail" hidden>' + optsHtml(opts) + optsStepsHtml(opts, v.steps) + "</div>"
@@ -973,7 +979,10 @@
     var pal = legPalette();
     return "<ol class=\"seg-steps\"" + attr + hide + ">" + steps.map(function (st, k) {
       var color = (pal[st.kind] || {}).color || "currentColor";
-      return '<li class="seg-step" data-step="' + k + '">' +
+      // data-step 用**原始编号**（st.step），没有才退回下标：地图按编号找线，
+      // 两者平时相等，只在某条腿被清洗丢掉时不同 —— 那时按下标会框错一步。
+      var sid = st.step == null ? k : st.step;
+      return '<li class="seg-step" data-step="' + sid + '" tabindex="0">' +
         '<i class="swatch" style="background:' + color + '"></i>' +
         '<span class="seg-step-txt">' + esc(stepText(st)) + "</span>" +
         "</li>";
@@ -1133,11 +1142,26 @@
           if (box) pickOption(box, chip);
           return;
         }
+        // 明细里的某一步：框到那一步。同样要 stopPropagation ——
+        // 否则外层卡片的"展开/收起"会跟着跑一遍，刚看到的地图又被收回整段
+        var row = ev.target.closest(".seg-step");
+        if (row) {
+          ev.stopPropagation();
+          focusStepIn(row);
+          return;
+        }
         var card = ev.target.closest(".seg-card");
         if (card) toggleSeg(Number(card.dataset.seg));
       });
       list.addEventListener("keydown", function (ev) {
         if (ev.key !== "Enter" && ev.key !== " ") return;
+        // 步骤行是 li（不是 button），Enter/Space 不会自己派发 click
+        var row = ev.target.closest(".seg-step");
+        if (row) {
+          ev.preventDefault();
+          focusStepIn(row);
+          return;
+        }
         var card = ev.target.closest(".seg-card");
         // chip 是 <button>，Enter/Space 自己会派发 click，别在这里再处理一遍
         if (!card || ev.target !== card) return;
@@ -1253,11 +1277,46 @@
     }
   }
 
-  function selectSeg(i) {
+  /** 只改卡片的选中类，不动地图。步骤点击要"先亮卡片、再框那一步"：
+   *  走 ``selectSeg`` 会先框整段、再框一步，视野连着跳两下。 */
+  function markCardOn(i) {
     $$("#route-overlay .seg-card").forEach(function (x) {
       x.classList.toggle("on", Number(x.dataset.seg) === i);
     });
+  }
+
+  /** 撤掉步骤行的选中条。点段头「回到整段」时，那一步的高亮也该一起收。 */
+  function clearStepMarks() {
+    $$("#route-overlay .seg-step.on").forEach(function (el) {
+      el.classList.remove("on");
+    });
+  }
+
+  function selectSeg(i) {
+    markCardOn(i);
+    clearStepMarks();
     if (window.RouteMap) window.RouteMap.focusSegment(i);
+  }
+
+  /** 点明细里的某一步：卡片进入选中态 + 地图框到那一步。
+   *
+   *  高亮只在**真的框过去**之后才加：这一步没有可用几何（腿被清洗丢了、
+   *  老产物缺 points）时显示成选中，等于告诉用户"正在看这一步"，
+   *  而他看的还是上一段的视野 —— 比没反应更让人困惑。
+   */
+  function focusStepIn(row) {
+    var card = row.closest(".seg-card");
+    if (!card) return;
+    var i = Number(card.dataset.seg);
+    // 明细按方案分栏（data-opt）；只有一套方案时没有这个属性，用当前方案
+    var col = row.closest(".seg-steps[data-opt]");
+    var v = col ? Number(col.dataset.opt) : optOf(i);
+    var k = Number(row.dataset.step);
+
+    markCardOn(i);
+    clearStepMarks();
+    if (!window.RouteMap) return;
+    if (window.RouteMap.focusStep(i, v, k)) row.classList.add("on");
   }
 
   /** 状态条：主槽显示**级别最高**的那一条，其余收进 `+N`，点开看全部。

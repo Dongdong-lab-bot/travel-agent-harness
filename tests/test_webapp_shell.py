@@ -228,6 +228,26 @@ def test_opening_a_conversation_goes_back_to_the_newest_version():
     assert 'viewMid = ""' in load_fn
 
 
+def test_place_names_never_leak_raw_coordinates():
+    """``plan_route`` 两端允许直接传 ``"22.48,113.91"``，产物里的 ``name``
+    就原样是那串数字，而卡片直接显示 ``name``。
+
+    2026-12-04 用户的原话是「下栏怎么显示数字了？这串数字是坐标吗？」
+    —— 卡片上写着「22.482923,113.916454 → 蛇口价值工厂」。
+    守两条：坐标认得出来、两个渲染点（卡片 / 地图标签）都必须走 ``placeName``。
+    """
+    assert "placeName: placeName" in APP, "app.js 没把它挂出去，tabs/route_map 拿不到"
+    assert "COORD_RE" in APP and "地图选点" in APP
+
+    card = _fn(TABS, "segCardHtml", "  /** 某一段**此刻**选中的方案号")
+    assert "placeName(s.from)" in card and "placeName(s.to)" in card
+    assert "s.from.name" not in card, "直接拼 name 会把经纬度摆到卡片上"
+
+    segs = _fn(TABS, "routeSegments", "  function interleaveCityCross")
+    assert 'placeName(p.from, "起点")' in segs
+    assert 'placeName(p.to, "终点")' in segs
+
+
 def test_route_cta_and_version_bar_have_styles():
     """DOM 有了、样式没跟上 = 点了看不见（2026-11-26 右键菜单的原样翻版）。"""
     assert "var(--brand)" in _rule(".route-cta button")

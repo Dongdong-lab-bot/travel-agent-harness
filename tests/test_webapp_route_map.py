@@ -164,11 +164,21 @@ def test_route_is_cased_with_polyline_border():
 
     不再画第二根白线 —— 一个 MultiPolyline 图层里每段一条 geometry，
     白边由渲染器画，拐角处不会露怯，重画也只是 ``setGeometries([])``。
+
+    描边宽度**跟着线宽走**：固定 5px 时，5px 的线套一圈 5px 白边，白边比线还宽，
+    压淡的对照线就成了一根发白的水印。
     """
-    assert "borderWidth: rec.casing ? 5 : 0" in RM
+    assert "var border = rec.casing ? Math.max(2, Math.round(rec.weight / 3)) : 0;" in RM
+    assert "borderWidth: border" in RM
     assert 'borderColor: "#ffffff"' in RM
     assert "new TMap.MultiPolyline" in RM
     assert "new BMapGL.Polyline" not in RM
+
+
+def test_only_the_bold_line_gets_a_white_casing():
+    """白边是不透明的，压在压淡的对照线外面只会把它糊得更看不清。"""
+    block = RM.split("function pushLine", 1)[1].split("function flushLines", 1)[0]
+    assert "casing: !opt.noCasing && opacity >= 1" in block
 
 
 def test_fit_whole_route_inside_the_visible_area():
@@ -208,8 +218,13 @@ def test_visible_box_keeps_room_for_the_sheet():
 
 
 def test_dashed_fallback_is_visually_distinct():
-    """虚线表示"这一段没有真实道路几何"。腾讯的虚线是 ``dashArray``，不是 strokeStyle。"""
-    assert 'dashArray: rec.dashed ? [10, 8] : [0, 0]' in RM
+    """虚线表示"这一段没有真实道路几何"。腾讯的虚线是 ``dashArray``，不是 strokeStyle。
+
+    只在真需要虚线时才传：实线传 `[0, 0]` 是"零长虚线"，没意义。
+    """
+    block = RM.split("function lineStyleId", 1)[1].split("function clearAllOverlays", 1)[0]
+    assert "if (rec.dashed) spec.dashArray = [10, 8];" in block
+    assert "dashArray: rec.dashed" not in block, "实线别再传空 dashArray"
     assert "opacity: dashed ? 0.45 : 0.95" in RM
     assert 'strokeStyle: opt.dashed' not in RM
 
@@ -510,7 +525,7 @@ def test_no_legs_falls_back_to_a_straight_line():
     判据是"**有没有逐段几何**"，不是"是不是公交"：跨城段也走 transitCache
     （它的 legs 是"接驳 + 城际直线 + 接驳"三段）。
     """
-    block = RM.split("function drawAll", 1)[1].split("function applyActive", 1)[0]
+    block = RM.split("function drawAll", 1)[1].split("function segPointsOf", 1)[0]
     assert "if (transitCache[seg.key])" in block
     # 没有 legs 就落到 drawSegLine，走 MODE[mode] 的虚线兜底
     assert "drawSegLine(seg, i);" in block
@@ -815,11 +830,19 @@ def test_every_option_gets_its_own_lines():
     assert "activeOptOf(i)" in block
 
 
-def test_active_option_is_drawn_last_so_it_sits_on_top():
-    """同一图层后加的压在上面。选中的那套先画的话，会被后画的浅色线盖住。"""
-    block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
-    assert "else draws.push(item);" in block
-    assert "if (actItem) draws.push(actItem);" in block
+def test_active_option_is_handed_to_the_layer_last_so_it_sits_on_top():
+    """`MultiPolyline` 里**后画的压在上面**，所以选中的那套必须最后交上去。
+
+    踩过的坑：段 0 的选中方案先被推进 `st.lines`，段 1 的 0.45 参照线后推。
+    图层按数组顺序画，段 1 的淡线就压在了段 0 的加粗橙线上，把中间 10 个
+    设备像素冲成浅橙 —— 用户看到的是"橙色的地铁线很淡，几乎看不到"。
+    现在由 `flushLines()` 按 rank 从大到小排序来保证：选中段的当前方案
+    rank=0，排最后，画在最上面。
+    """
+    block = RM.split("function flushLines", 1)[1].split("function legPoints", 1)[0]
+    assert "b.rank - a.rank" in block, "rank 0 必须排在最后（最后画=在最上面）"
+    assert "st.active === i ? 0 : 2" in block, "选中段的线要排在其他段之后"
+    assert "rec.opt === activeOptOf(i) ? 0 : 1" in block, "段内当前方案要排在其他方案之后"
 
 
 def test_station_rings_only_for_the_selected_option():
@@ -829,13 +852,83 @@ def test_station_rings_only_for_the_selected_option():
 
 
 def test_active_segment_dims_other_options_not_hides_them():
-    """同段的其他方案压到 0.18：留着做对照，但不能和选中的抢。"""
-    block = RM.split("function applyActive", 1)[1].split("function segPointsOf", 1)[0]
-    assert "(rec.opt || 0) === act" in block
+    """同段的其他方案压到 0.3：留着做对照，但不能和选中的抢。
+
+    三档透明度在 `pushLine` 里定，不在画完后再改 —— 事后改样式实测改不动
+    （rec 和 geometry.styleId 都变了，画面还是基础宽度）。
+    """
+    block = RM.split("function pushLine", 1)[1].split("function flushLines", 1)[0]
+    assert "optNo === activeOptOf(i)" in block
     assert "opacity = DIM_OPT_OPACITY" in block
     assert "DIM_OPT_OPACITY = 0.3" in RM, "0.18 在浅色底图上几乎看不见"
     assert "opacity = DIM_SEG_OPACITY" in block, "整段不是重点时也要压淡"
     assert "DIM_SEG_OPACITY = 0.45" in RM, "0.2 时用户原话是\"几乎看不出路线\""
+
+
+def test_other_options_are_dimmed_even_before_any_segment_is_picked():
+    """**没点任何段**的时候也要分档，不能三条方案一起按原样式画。
+
+    打开「路线」页的第一眼就是这个状态：一段公交带回 2~3 套走法，全部按原样
+    叠上去，看起来就是"一根发灰的细线"（用户原话"这条线依然非常淡"）。
+    所以判据是"是不是本段当前方案"，而不是"有没有选中段"。
+    """
+    block = RM.split("function pushLine", 1)[1].split("function flushLines", 1)[0]
+    # 分档不能被包在 if (st.active >= 0) 里面 —— 那样默认态就没有第二档了
+    tier = block.split("var isAct = optNo === activeOptOf(i);", 1)[1]
+    tier = tier.split("var rec = {", 1)[0]
+    assert "else if (!isAct)" in tier
+    assert "weight = baseWeight + 3;" in tier, "当前方案默认就加粗，不用等用户点"
+
+
+def test_selected_segment_weight_is_decided_before_drawing():
+    """选中段加粗 3px 必须在构造 geometry 时就定好。
+
+    这里是用户报的「点第一段看不到线」的落点：当时靠 `applyActive()` 事后
+    换 styleId + `updateGeometries()`，数据全对、画面不动。现在 weight 在
+    `pushLine` 里就写进样式，图层拿到的第一版就是 8px。
+    """
+    block = RM.split("function pushLine", 1)[1].split("function flushLines", 1)[0]
+    assert "var selected = st.active === i;" in block
+    assert "weight = baseWeight + 3;" in block
+    assert "rec.styleId = lineStyleId(rec);" in block
+
+
+def test_lines_are_handed_to_the_layer_in_one_batch():
+    """一批线只在 `flushLines` 里 `setGeometries` 一次。
+
+    逐条 `add()` 实测会让先画的那一段整段不渲染（geometry 都在图层里、坐标也
+    投得出来，就是画不出），用户看到的就是「第一段没有线」。
+    """
+    push = RM.split("function pushLine", 1)[1].split("function flushLines", 1)[0]
+    assert ".add(" not in push, "pushLine 只登记，不自己塞图层"
+    flush = RM.split("function flushLines", 1)[1].split("function legPoints", 1)[0]
+    assert "setGeometries(all)" in flush
+    assert "setStyles(lineStyles)" in flush
+    # 样式表先落地、几何后设置：同一帧里连着调，部分线拿不到刚建的样式
+    assert flush.index("setStyles") < flush.index("setGeometries")
+
+
+def test_default_option_falls_back_to_the_first_real_number():
+    """后端 `variant` 用原始下标、空方案会被跳过，编号可能从 1 开始。
+
+    写死 0 时"默认选中那套"一根线也匹配不上，整段会被当成"其他方案"压到
+    0.3 —— 卡片显示得好好的，地图上那段却淡得像没画。
+    """
+    block = RM.split("function activeOptOf", 1)[1].split("function drawSegLine", 1)[0]
+    assert "return v == null ? 0 : v" not in block, "不能写死 0"
+    assert "list[0].variant" in block, "缺省应当取列表里第一个真实编号"
+
+
+def test_segment_switch_redraws_instead_of_patching_styles():
+    """切段整层重画，不走 `updateGeometries`。
+
+    `updateGeometries` 会把 geometry 重复塞进图层：清空后仍残留 25 条
+    （计划 28），多出来的就是它们。`applyActive` 因此整个删掉了。
+    """
+    assert "function applyActive" not in RM, "死代码留着会被再抄一次"
+    block = RM.split("function focusSegment", 1)[1].split("function ", 1)[0]
+    assert "drawAll();" in block
+    assert "applyActive" not in block
 
 
 def test_switching_option_redraws_because_markers_follow_it():
@@ -861,10 +954,81 @@ def test_variant_list_keeps_backward_compatibility():
     assert '[{ variant: 0, legs: entry.legs }]' in block
 
 
-def test_fit_all_covers_every_option():
-    """全览只框选中的那套，另外两套就到屏幕外了，看起来像"方案 2 不存在"。"""
+def test_fit_all_only_covers_the_current_option():
+    """全览只框**当前方案**，不是三套的并集。
+
+    2026-12-07 改口径（P7 的一部分）：三套方案方向差得远时，并集会把视野拉远到
+    整条线只有几像素高，"点一下更看不清"。切方案本来就会把视野跟过去
+    （``selectOption`` 自己 fit），所以全览没有理由替用户看另外两套。
+
+    编号对不上（老几何 / 后端跳号）时退回第一套，别让视野落空 —— 但那是
+    **同一套**的兜底，不是把三套都框进来。
+    """
     block = RM.split("function segPointsOf", 1)[1].split("function pathPoints", 1)[0]
-    assert "list.forEach" in block
+    assert "activeOptOf(i)" in block
+    assert "variantPoints(seg, v)" in block
+    assert "list.forEach" not in block
+    assert "variantPoints(seg, list[0].variant)" in block
+
+
+def test_step_points_matches_by_line_name_not_only_by_number():
+    """卡片明细与地图几何**可能是两次请求**，``step`` 编号会错开。
+
+    实测「P6 验收」会话：卡片写「地铁13号线」、图上画的是「地铁2号线」直达
+    （几何缓存按起终点存，两次规划共用一份）。只按编号匹配的话，点"13号线"
+    会把视野框到 2 号线那一段 —— 比不框更糟。所以编号之后还要按线路名兜底。
+    """
+    block = RM.split("function stepPointsOf", 1)[1].split("function focusStep", 1)[0]
+    assert "legFitsStep(legs[j], meta)" in block, "编号匹配后要校验线路名"
+    assert 'String(legs[m].line || "").trim() === want' in block, "编号错开时按名字找"
+    assert "walkOrdinalOf(seg, v, step)" in block, "步行段没名字，只能按第几个对"
+
+
+def test_step_points_returns_empty_instead_of_framing_a_wrong_step():
+    """对不上就返回空：卡片不高亮，用户看到的是"这一步没有图"。
+
+    以前会 `item = list[0]` / `leg = legs[Number(step)]` 硬取一条 —— 屏幕上
+    确实动了，但动到的是另一套方案/另一个步上。
+    """
+    block = RM.split("function stepPointsOf", 1)[1].split("function focusStep", 1)[0]
+    assert "if (!item) return [];" in block
+    assert "list[0]" not in block
+    assert "if (!leg) return [];" in block
+
+
+def test_step_kind_words_differ_between_card_and_geometry():
+    """卡片把乘车细分成 subway / bus / rail（``legKind``），几何只有 walk / ride。
+
+    拿 ``meta.kind === "ride"`` 比，乘车步一次都命中不了 —— 实测表现是
+    "步行步能框、地铁步点了没反应"，排查时很容易以为是几何缺数据。
+    """
+    fit = RM.split("function legFitsStep", 1)[1].split("function walkOrdinalOf", 1)[0]
+    assert 'var wantRide = meta.kind !== "walk";' in fit
+    assert 'meta.kind === "ride"' not in fit
+
+    block = RM.split("function stepPointsOf", 1)[1].split("function focusStep", 1)[0]
+    assert 'meta.kind !== "walk" && meta.line' in block
+    assert 'meta.kind === "walk"' in block
+
+
+def test_step_click_only_marks_when_the_map_actually_moved():
+    """高亮只在 ``focusStep`` 返回 true 之后才加。
+
+    这一步没有可用几何（腿被清洗丢了、两份数据错配）时显示成选中，等于告诉
+    用户"正在看这一步"，而他看的还是上一段的视野。
+    """
+    block = TABS.split("function focusStepIn", 1)[1].split("function routeStatus", 1)[0]
+    assert "window.RouteMap.focusStep(i, v, k)" in block
+    assert 'row.classList.add("on")' in block
+
+
+def test_step_click_does_not_toggle_the_card():
+    """点明细里的某一步时 ``stopPropagation``：否则外层卡片的"展开/收起"
+    会跟着跑一遍，刚框到的视野又被收回整段。"""
+    block = TABS.split('list.addEventListener("click"', 1)[1].split('list.addEventListener("keydown"', 1)[0]
+    assert 'closest(".seg-step")' in block
+    assert "ev.stopPropagation();" in block
+    assert "focusStepIn(row);" in block
 
 
 def test_option_state_resets_with_the_batch():
