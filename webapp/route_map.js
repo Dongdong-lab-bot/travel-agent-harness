@@ -1320,9 +1320,11 @@
     if (fit && fit.ok === false) {
       if (st.fitWarn[i]) return;
       st.fitWarn[i] = true;
+      // 说"卡片 / 地图"而不是"这一版"：抽屉顶上另有「第 N 版 / 共 M 版」，
+      // "这一版"会被读成会话版本，而这里讲的是**同一版里的一套方案**。
       emit(
         "info",
-        "这一版排的是 " + fit.card.join("、") + "，地图数据是 " + fit.map.join("、") +
+        "卡片排的是 " + fit.card.join("、") + "，地图画的是 " + fit.map.join("、") +
           "；按步骤定位可能对不上",
         key
       );
@@ -1478,13 +1480,29 @@
     return out;
   }
 
-  /** 某一套方案在**卡片侧**的步骤表（来自产物 payload）。 */
+  /** 某一套方案在**卡片侧**的步骤表（来自产物 payload）。
+   *
+   *  编号认 ``variant`` 字段，**认不出来就按下标** —— 卡片这套 opts 的顺序
+   *  本来就等于几何 ``options`` 的顺序（同一个 direction 响应，tabs 的
+   *  ``optList`` 依次编号），下标是一层合理的退路。
+   *
+   *  2026-12-07 的坑：``optList`` 当初漏了 ``variant``，于是
+   *  ``Number(opts[k].variant) === Number(v)`` 永远不成立，落到最后一行
+   *  **静默取第一套**的步骤。用户选了方案 2（13 号线→9 号线→12 号线）、
+   *  地图也画对了，可比对时拿方案 1（13 号线→2 号线）的名字去线里找 9 号线，
+   *  当然找不到 —— 界面上就成了"这一版排的是 13 号线、2 号线"这种自相矛盾的提示。
+   *
+   *  所以：**有 opts 就一定落在某一套上，落空返回 null，绝不悄悄退回第一套**。
+   *  退回第一套会让"找不到线"看起来像地图缺数据，实际是拿错了方案。
+   */
   function stepPoolOf(seg, v) {
     var opts = (seg && seg.opts) || [];
+    if (!opts.length) return (seg && seg.steps) || null;
     for (var k = 0; k < opts.length; k++) {
-      if (Number(opts[k].variant) === Number(v)) return opts[k].steps || null;
+      var ov = opts[k] && opts[k].variant != null ? Number(opts[k].variant) : k;
+      if (ov === Number(v)) return opts[k].steps || null;
     }
-    return (seg && seg.steps) || null;
+    return null;
   }
 
   /** 某一套方案在**地图侧**的腿（来自几何）。 */
@@ -1597,7 +1615,7 @@
     var list = variantList(seg);
     var item = null;
     for (var k = 0; k < list.length; k++) {
-      if (list[k].variant === v) { item = list[k]; break; }
+      if (Number(list[k].variant) === Number(v)) { item = list[k]; break; }
     }
     // 编号对不上就**不框**：以前退回第一套，会把视野框到另一个方案上。
     if (!item) return [];
@@ -1668,8 +1686,8 @@
       emit(
         "warn",
         miss && miss.ok === false
-          ? "这一步在图上找不到对应的线（这一版排的是 " + miss.card.join("、") +
-              "，地图数据是 " + miss.map.join("、") + "）"
+          ? "这一步在图上找不到对应的线（卡片排的是 " + miss.card.join("、") +
+              "，地图画的是 " + miss.map.join("、") + "）"
           : "这一步没有可用的路线几何，已跳过定位",
         "focus-" + i
       );

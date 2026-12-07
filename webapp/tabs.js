@@ -627,8 +627,14 @@
    *  只切地图不切明细，就是"点了方案 2、下面还是方案 1 的走法"。
    */
   function optList(p) {
-    function one(distance, duration, transfer, segments) {
+    function one(variant, distance, duration, transfer, segments) {
       return {
+        // 这套方案在地图侧的编号（几何 `options[].variant`）。**必须写死**：
+        // 地图按这个号挑折线、按这个号找"第几步"，缺了它两边的方案就对不上号，
+        // 只剩数组位置这一条暗约定 —— 而按步定位恰恰不认暗约定（见
+        // route_map.stepPoolOf）。少这个字段的后果是实测过的：方案 2 上点
+        // 「地铁 9 号线」，比对的是方案 1 的 2 号线，于是"找不到对应的线"。
+        variant: variant,
         // 与分段卡的 km 用同一个换算：米 -> 一位小数的公里
         km: distance ? Math.round(distance / 100) / 10 : null,
         minutes: duration != null ? Math.round(duration) : null,
@@ -637,10 +643,14 @@
         legs: legChain(segments)
       };
     }
-    var list = [one(p.distance_meters, p.duration_minutes, p.transfer_count, p.segments)];
+    var list = [one(0, p.distance_meters, p.duration_minutes, p.transfer_count, p.segments)];
     (p.alternatives || []).forEach(function (a) {
       if (!a) return;
-      list.push(one(a.distance_meters, a.duration_minutes, a.transfer_count, a.segments));
+      // 编号取列表长度而不是 `forEach` 的数组下标：哪个备选缺字段被跳过时，
+      // 编号要跟 chip 的顺序一致，不能留个洞。
+      list.push(
+        one(list.length, a.distance_meters, a.duration_minutes, a.transfer_count, a.segments)
+      );
     });
     return list.length > 1 ? list : null;
   }

@@ -1118,3 +1118,48 @@ def test_clicking_a_step_without_a_matching_leg_says_why():
     assert "cardMapFit(seg, opt)" in block
     assert "找不到对应的线" in block
     assert '"focus-" + i' in block
+    # 别说"这一版"：抽屉顶上就有「第 N 版 / 共 M 版」，会读串
+    assert "卡片排的是" in block and "地图画的是" in block
+    assert "这一版排的是" not in RM[RM.index("function noteFit") : RM.index("function drawSegLine")]
+
+
+# ----------------------------------------------------------------------
+# 方案编号：卡片这一套要能对上地图那一套（2026-12-07）
+# ----------------------------------------------------------------------
+#
+# 实测病案（会话 c_lho7nfz42k0j，深圳湾公园 -> 海上世界）：
+#   地图 option 1 = 13号线 -> 9号线 -> 12号线，卡片「方案2」显示的正是这一套，
+#   可提示写的是「这一版排的是 13号线、2号线」—— 那是**方案1**。
+#   于是点「地铁9号线」找不到线、不高亮，看着像地图缺数据。
+# 病根：optList 造方案对象时没写 variant，stepPoolOf 匹配不上就落到最后一行
+# 静默取 seg.steps（永远是第一套）。
+
+
+def test_card_options_carry_their_own_variant_number():
+    """每套方案都要带上地图侧的编号，别只靠数组下标这层暗约定。"""
+    block = TABS[TABS.index("function optList") : TABS.index("function interleaveCityCross")]
+    assert "function one(variant," in block, "one() 必须收编号"
+    assert "variant: variant," in block, "编号要写进方案对象"
+    assert "one(0, p.distance_meters" in block, "首套固定 0"
+    # 跳过备选时空号不能留洞，否则 chip 顺序和几何编号错位
+    assert "one(list.length, a.distance_meters" in block
+
+
+def test_step_pool_never_silently_falls_back_to_the_first_option():
+    """有 opts 就必须落在某一套上；落空给 null，**不许**悄悄换成第一套。
+
+    悄悄退回第一套是最坏的失败方式：提示里"这一版"和用户正看的那一套无关，
+    点步还会拿错线路名，最后表现为"地图上找不到这条线"。
+    """
+    block = RM[RM.index("function stepPoolOf") : RM.index("function variantLegs")]
+    assert "if (!opts.length) return (seg && seg.steps) || null;" in block
+    assert "return null;" in block
+    # 编号缺失时按下标兜底：老页面/老 opts 也能对上
+    assert "opts[k].variant != null ? Number(opts[k].variant) : k" in block
+
+
+def test_step_lookup_compares_variant_numerically():
+    """`data-opt` 从 DOM 读回来可能是字符串，编号比较不能靠 `===`。"""
+    block = RM[RM.index("function stepPointsOf") : RM.index("function focusStep")]
+    assert "Number(list[k].variant) === Number(v)" in block
+    assert "list[k].variant === v" not in RM
