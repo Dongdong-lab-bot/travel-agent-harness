@@ -810,3 +810,92 @@ def test_route_versions_skip_artifacts_without_a_message(appdb):
     _route_artifact(conv["id"], None)
 
     assert store.list_route_versions("u_demo", conv["id"]) == []
+
+
+# --------------------------------------------------------------------------- #
+# 几何的过期清理（P9）
+#
+# 规则只有一条真的重要：**被产物引用的一律不删**。那是"那次规划的地图"
+# 的唯一副本，删了用户回看历史就只能现取，卡片与折线重新错配。
+# 无指纹旧键另算一档（它只服务老卡片的现取显示），7 天没用就清。
+# --------------------------------------------------------------------------- #
+
+LEGACY_KEY = "transit|transit|22.504090,113.953110|22.478520,113.913370"
+FRESH_KEY = LEGACY_KEY + "|a463a6cb4bd8"
+
+
+def _put_transit(key, *, age_days=0.0, conv=""):
+    """落一条公交几何，并把"最后使用时间"推到 ``age_days`` 天前。"""
+    import time as _t
+
+    assert store.geometry_put(
+        key, kind="transit", mode="transit",
+        origin="22.504090,113.953110", destination="22.478520,113.913370",
+        payload={"ok": True, "mode": "transit", "legs": [], "options": []},
+        conversation_id=conv,
+    )
+    stamp = _t.time() - age_days * 86400
+    db.get_conn().execute(
+        "UPDATE route_geometry SET created_at = ?, used_at = ? WHERE key = ?",
+        (stamp, stamp, key),
+    )
+
+
+def _geom_keys():
+    return {row["key"] for row in db.get_conn().execute("SELECT key FROM route_geometry")}
+
+
+def test_only_transit_keys_count_as_legacy():
+    """``path|mode|起|终`` 也是四段，但那是驾/步/骑的正常通路，不是旧键。"""
+    assert store.is_legacy_geometry_key(LEGACY_KEY) is True
+    assert store.is_legacy_geometry_key(FRESH_KEY) is False
+    assert store.is_legacy_geometry_key(GKEY) is False
+
+
+def test_sweep_never_deletes_geometry_a_product_still_points_at(appdb):
+    conv = store.create_conversation("u_demo")
+    _put_transit(FRESH_KEY, age_days=365, conv=conv["id"])
+    store.add_artifact(conv["id"], None, "route", {"geometry_key": FRESH_KEY})
+
+    stats = store.geometry_sweep()
+
+    assert FRESH_KEY in _geom_keys()
+    assert stats["deleted_stale"] == 0
+    assert stats["referenced"] == 1
+
+
+def test_sweep_deletes_expired_and_unreferenced(appdb):
+    conv = store.create_conversation("u_demo")
+    _put_transit(FRESH_KEY, age_days=store.GEOMETRY_TTL_DAYS + 5, conv=conv["id"])
+
+    stats = store.geometry_sweep()
+
+    assert FRESH_KEY not in _geom_keys()
+    assert stats["deleted_stale"] == 1
+
+
+def test_sweep_keeps_fresh_geometry(appdb):
+    """90 天内用过的留着 —— 清理是"没人再要了"，不是"存久了"。"""
+    _put_transit(FRESH_KEY, age_days=3)
+
+    assert store.geometry_sweep()["deleted_stale"] == 0
+    assert FRESH_KEY in _geom_keys()
+
+
+def test_legacy_keys_expire_much_earlier(appdb):
+    """无指纹旧键只服务老卡片的现取显示：7 天没用就清，重看时再取一次。"""
+    _put_transit(LEGACY_KEY, age_days=store.GEOMETRY_LEGACY_TTL_DAYS + 1)
+
+    stats = store.geometry_sweep()
+
+    assert LEGACY_KEY not in _geom_keys()
+    assert stats["deleted_legacy"] == 1
+
+
+def test_path_geometry_is_not_swept_as_legacy(appdb):
+    """驾/步/骑的几何是正常通路，别被"旧键 7 天"这条规则误伤。"""
+    _put_geom()
+
+    store.geometry_sweep()
+
+    assert GKEY in _geom_keys()

@@ -31,6 +31,7 @@ from app import auth
 from app import home as app_home
 from app import intercity as app_intercity
 from app import mapview
+from app import project as app_project
 from app import store
 from app.config import AppConfig, ROOT
 from app.runs import Busy, manager
@@ -70,6 +71,21 @@ class AskBody(BaseModel):
 
 class RenameBody(BaseModel):
     title: str = Field(min_length=1, max_length=60)
+
+
+class ReplanBody(BaseModel):
+    """老路线卡片的「重新规划」（P9 第二步）。
+
+    地点名是主料（卡片上写的就是地名），``origin_point`` / ``destination_point``
+    是兜底：会话与画像都不知道城市时，按地名做地理编码会被腾讯以
+    "缺少城市名称"（status=348）拒掉，而坐标不需要城市。
+    """
+
+    origin: str = Field(min_length=1, max_length=80)
+    destination: str = Field(min_length=1, max_length=80)
+    mode: str = Field("transit", max_length=20)
+    origin_point: str = Field("", max_length=40)
+    destination_point: str = Field("", max_length=40)
 
 
 class ProfilePatch(BaseModel):
@@ -172,6 +188,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     # 产物自带的几何：``plan_route`` 落库、返回值只带键，前端按键取。
     # 这是"卡片与地图同源"的唯一保证 —— 明细和折线来自同一次上游响应。
     tool_map.bind_geometry_sink(_store_route_geometry)
+
+    # 启动时清一次"过期且没人用"的几何（P9）。**只在启动跑**：它对画图没有
+    # 任何帮助，放进请求路径只会为了一次删除去抢写锁。
+    # 被产物引用的一律豁免 —— 那是历史路线地图的唯一副本。
+    try:
+        store.geometry_sweep()
+    except Exception:  # noqa: BLE001 —— 清理失败不能拦住服务启动
+        pass
 
     manager.configure(cfg)
 
@@ -725,6 +749,96 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not item:
             raise HTTPException(status_code=404, detail="not_found")
         return item
+
+    @app.post("/api/conversations/{conversation_id}/replan")
+    async def replan(
+        conversation_id: str, body: ReplanBody, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        """按当前路况重新规划一段路线，**直接产出新一版**（P9 第二步）。
+
+        为什么单开一个接口、而不是让用户再发一句话：这里要的是"把这张旧卡片
+        换成同源的新版"，不需要模型参与 —— 多走一轮 LLM 只会多等十几秒、
+        多一条"好的，我来帮你查"的废话，而且模型有可能压根不调 ``plan_route``。
+
+        产物仍然挂在一条 assistant 消息上：版本表（``route_versions``）是按
+        ``message_id`` 分组的，没有消息就没有"第 N 版"。这条消息的正文是
+        **陈述既定事实**，不是模型的回答。
+        """
+        conv = store.get_conversation(uid, conversation_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail="not_found")
+        if manager.busy(conversation_id):
+            raise HTTPException(status_code=409, detail="busy")
+
+        origin = body.origin.strip()
+        destination = body.destination.strip()
+        mode = (body.mode or "transit").strip() or "transit"
+
+        # 城市：会话的 → 画像的常用城市 → 空。**空城市不能按地名查** ——
+        # 腾讯的地理编码会直接以 status=348「缺少城市名称」拒绝（实测），
+        # 所以这时改用卡片上的坐标（解析成"可读地名"照样能画、能算）。
+        city = str(conv.get("city") or "").strip()
+        if not city:
+            try:
+                city = str((store.get_profile(uid) or {}).get("home_city") or "").strip()
+            except Exception:  # noqa: BLE001 —— 画像读不到不影响重排
+                city = ""
+        origin_arg, destination_arg = origin, destination
+        if not city:
+            origin_arg = body.origin_point.strip() or origin
+            destination_arg = body.destination_point.strip() or destination
+
+        # 工具是同步的（requests + 配额），放线程里跑，别堵事件循环。
+        text = await asyncio.to_thread(
+            tool_map.plan_route, origin_arg, destination_arg, mode, city
+        )
+        try:
+            payload = json.loads(text)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            raise HTTPException(status_code=502, detail="replan_failed")
+        if not isinstance(payload, dict) or payload.get("error"):
+            # 工具的错误 JSON 里带着人话（"no map API key configured" 之类），
+            # 原样转述比"重新规划失败"有用得多。
+            reason = str(payload.get("error") or "") if isinstance(payload, dict) else ""
+            detail = f"replan_failed: {reason}" if reason else "replan_failed"
+            raise HTTPException(status_code=502, detail=detail)
+
+        art = app_project.artifact_from_tool("plan_route", text)
+        if not art:
+            raise HTTPException(status_code=502, detail="replan_failed")
+
+        mode_cn = {"transit": "公交", "driving": "驾车", "walking": "步行"}.get(mode, mode)
+        head = f"已按当前路况重新规划：{origin} → {destination}（{mode_cn}）"
+        facts: list[str] = []
+        distance = art["payload"].get("distance_meters")
+        duration = art["payload"].get("duration_minutes")
+        if distance:
+            facts.append(f"{distance / 1000:.1f} 公里")
+        if duration:
+            facts.append(f"约 {int(duration)} 分钟")
+        message = store.append_message(
+            conversation_id,
+            "assistant",
+            head + ("，" + "，".join(facts) if facts else "") + "。",
+            status="done",
+            meta={"replan": True, "mode": mode},
+        )
+        saved = store.add_artifact(
+            conversation_id,
+            message["id"],
+            "route",
+            art["payload"],
+            title=art.get("title") or "",
+        )
+        return {
+            "ok": True,
+            "message_id": message["id"],
+            "artifact_id": saved["id"],
+            # 前端据此判断"这一版是不是真的同源"（落库失败时仍会没有键）
+            "has_geometry": bool(
+                isinstance(art["payload"], dict) and art["payload"].get("geometry_key")
+            ),
+        }
 
     @app.get("/api/messages/{message_id}/citations")
     async def message_citations(

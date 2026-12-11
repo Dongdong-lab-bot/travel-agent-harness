@@ -566,6 +566,93 @@ def geometry_stats() -> dict[str, int]:
     return {"rows": int(row["n"]), "bytes": int(row["b"]), "hits": int(row["h"])}
 
 
+#: 几何留多久。**按"最后一次被使用"算，不按落库时间** —— 旧产物回看要的正是
+#: 当年那份折线；按 ``created_at`` 过期，会把还能打开的历史会话打回"现取 +
+#: 提示不同源"，比不清理更糟。
+GEOMETRY_TTL_DAYS = 90
+
+#: 无指纹旧键（P8 之前的 ``transit|transit|起|终``，共四段）只是老卡片的
+#: "临时显示缓存"：它本来就和卡片不同源，留着也只是占地方。7 天没被用过就清，
+#: 再打开那张老卡片会重新现取一次（行为不变，只是不再永久钉住一份旧几何）。
+GEOMETRY_LEGACY_TTL_DAYS = 7
+
+
+def is_legacy_geometry_key(key: str) -> bool:
+    """这个键是不是 P8 之前的形状（没有方案指纹）。
+
+    ``transit|transit|起|终`` 是四段；新的带指纹键是五段。
+    **``path|mode|起|终`` 也是四段，但那是驾车/步行/骑行的正常通路**
+    （这类本来就没有"产物自带几何"），不能按旧键清掉 —— 所以只看 transit。
+    """
+    parts = str(key).split("|")
+    return len(parts) == 4 and parts[0] == "transit"
+
+
+def geometry_sweep(*, now: float | None = None) -> dict[str, int]:
+    """清掉"过期且没人用"的几何，返回体检数字。
+
+    两条规则（**被产物引用的行永不删**）：
+
+    1. ``GEOMETRY_TTL_DAYS`` 天没被用过（``used_at``；从没命中过就看
+       ``created_at``）且没有产物引用 → 删；
+    2. 无指纹旧键：``GEOMETRY_LEGACY_TTL_DAYS`` 天没用过就删。
+
+    第 1 条之所以要"没人用"这个前提而不是"存得久"：一条 120 天前的路线只要
+    还有产物带着它的 ``geometry_key``，它就是"那次规划的地图"的唯一副本 ——
+    删了，用户回看那段历史就只能现取，卡片与折线重新错配。所以引用是豁免，
+    过期只是"没人再要了"的判据。
+
+    清理只在启动时跑一次：放进请求热路径会为了一次删除去抢写锁，而它对
+    画图没有任何帮助。
+    """
+    stamp = _now() if now is None else float(now)
+
+    referenced: set[str] = set()
+    for row in db.get_conn().execute(
+        "SELECT payload_json FROM artifacts WHERE kind = 'route'"
+    ).fetchall():
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (json.JSONDecodeError, ValueError, TypeError):
+            continue
+        if isinstance(payload, dict):
+            key = payload.get("geometry_key")
+            if isinstance(key, str) and key:
+                referenced.add(key)
+
+    rows = db.get_conn().execute(
+        "SELECT key, created_at, used_at FROM route_geometry"
+    ).fetchall()
+
+    stale: list[str] = []
+    legacy: list[str] = []
+    for row in rows:
+        key = str(row["key"])
+        if key in referenced:
+            continue
+        last = float(row["used_at"] or 0) or float(row["created_at"] or 0)
+        age_days = (stamp - last) / 86400.0
+        if is_legacy_geometry_key(key):
+            if age_days > GEOMETRY_LEGACY_TTL_DAYS:
+                legacy.append(key)
+        elif age_days > GEOMETRY_TTL_DAYS:
+            stale.append(key)
+
+    doomed = stale + legacy
+    if doomed:
+        with db.tx() as conn:
+            conn.executemany(
+                "DELETE FROM route_geometry WHERE key = ?", [(k,) for k in doomed]
+            )
+    return {
+        "rows": len(rows),
+        "referenced": len(referenced),
+        "deleted_stale": len(stale),
+        "deleted_legacy": len(legacy),
+        "kept": len(rows) - len(doomed),
+    }
+
+
 #: 「看过这张图」保留多久。超过就自然解封 —— 一周前看过的图不该永久封杀，
 #: 但同一张市民中心在两个会话里各出现一次，用户观感上和"重复"没区别。
 SHOWN_TTL_DAYS = 7

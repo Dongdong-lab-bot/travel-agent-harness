@@ -144,6 +144,14 @@ def artifact_from_tool(
             if isinstance(value, str) and value.strip():
                 title = value.strip()[:60]
                 break
+        # 公交路线本该带 ``geometry_key``（P8：折线随产物落库，地图按键取）。
+        # 没有就说明旁路没落成 —— payload 超过 1 MB、写库失败、或工具没接 sink。
+        # **只写进产物，不回传模型**：模型已经读过这份 JSON，多一个字段只会
+        # 让它照着念；而前端必须能区分"这次没存下"和"这是老产物"，
+        # 两者要给的提示不同（见 webapp/tabs.js 的 replanNote）。
+        if kind == "route" and payload.get("mode") == "transit":
+            if not payload.get("geometry_key"):
+                payload = dict(payload, geometry_missing=True)
     return {"kind": kind, "title": title, "payload": payload}
 
 

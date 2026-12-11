@@ -599,6 +599,12 @@
         // 同一次上游响应，不会再出现"卡片 9 号线、地图 13 号线"。
         // 老产物没有这个字段，地图照旧按起终点现取。
         geometryKey: String(p.geometry_key || ""),
+        // 这一版**本该**带几何却没有：旁路落库失败（数据过大 / 写库失败）。
+        // 与"老产物没这个字段"必须分开（见 replanNote）。
+        geomMissing: p.geometry_missing === true,
+        // 产物生成时间：老卡片的提示要说清"这是哪天排的"，否则用户会以为
+        // 地图画错了，而其实是他 12 天前问的那趟。
+        artAt: Number(art.created_at) || 0,
         // 公交段带上换乘链：卡片据此画出与地图逐段一致的色条（见 legChain 注释）
         legs: mode === "transit" ? legChain(p.segments) : null,
         // 逐步骤明细（P6）：**不能从 legs 反推** —— legChain 已经合并了相邻同类，
@@ -920,6 +926,7 @@
       "</div>" +
       '<div class="seg-path">' + esc(placeName(s.from)) + " → " + esc(placeName(s.to)) + "</div>" +
       '<div class="seg-meta">' + segMetaHtml(v, i) + "</div>" +
+      replanNote(s, i) +
       (expandable
         ? '<div class="seg-detail" hidden>' + optsHtml(opts) + optsStepsHtml(opts, v.steps) + "</div>"
         : "") +
@@ -1153,6 +1160,95 @@
     }
   }
 
+  /** 一段路线的说明横幅：只在"公交 + 没有产物几何"时出现。
+   *
+   *  两种原因必须分开说，否则用户永远分不清"系统坏了"还是"这是历史"：
+   *  - ``geomMissing``：这一版**本该**有几何，但落库失败（数据过大 / 写库失败）→
+   *    重排一次多半就好了；
+   *  - 两者都没有：P8 之前的老产物，当时折线根本没进库 → 只能按今天的路况重排。
+   *
+   *  为什么非要说：地图这时画的是"现取"的另一份折线，可能是另一条线。不说清，
+   *  用户只会看到"我点这一步，地图不动"，然后以为地图坏了。
+   */
+  function replanNote(s, i) {
+    if (s.mode !== "transit" || s.geometryKey) return "";
+    var why = s.geomMissing
+      ? "这一版没能保存地图轨迹（数据可能过大），"
+      : "这条路线生成于 " + shortDate(s.artAt) + "，当时没有保存地图轨迹；";
+    return '<div class="seg-replan">' +
+      '<span class="seg-replan-txt">' + esc(why) +
+        "地图按最新路况现取，可能与上面的换乘不一致。</span>" +
+      '<button type="button" class="seg-replan-btn" data-replan="' + i + '">重新规划</button>' +
+      "</div>";
+  }
+
+  /** ``2026-12-11``。秒级时间戳（服务端 ``_now()`` 就是秒）。
+   *
+   *  取不到就给"某天"—— 宁可含糊，也不要显示 1970 或 NaN。
+   */
+  function shortDate(ts) {
+    var t = Number(ts);
+    if (!isFinite(t) || t <= 0) return "某天";
+    var d = new Date(t * 1000);
+    if (isNaN(d.getTime())) return "某天";
+    var m = d.getMonth() + 1;
+    var day = d.getDate();
+    return d.getFullYear() + "-" + (m < 10 ? "0" + m : m) + "-" + (day < 10 ? "0" + day : day);
+  }
+
+  /** 「重新规划」：拿这张卡片上的**地名**重算一次，产出新一版。
+   *
+   *  为什么不用坐标：卡片写的是地名，用户认的也是地名；用坐标会绕过
+   *  "这个名字现在指哪儿"的判断，还可能把"深圳湾公园"解析成一个门牌号。
+   *
+   *  成功后就 ``load`` —— 它会回到**最新一版**（``viewMid = ""``），新版卡片
+   *  自带几何，横幅和按钮都不再出现。失败只提示，不动当前视图：
+   *  用户还在看旧版，突然清空比失败本身更糟。
+   */
+  var replanBusy = false;
+
+  function replanSeg(i) {
+    var s = lastSegs[i];
+    if (!s || !currentConv || replanBusy) return;
+    replanBusy = true;
+    var btn = document.querySelector(
+      '#route-overlay .seg-card[data-seg="' + i + '"] .seg-replan-btn'
+    );
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "重新规划中…";
+    }
+    api("/conversations/" + currentConv + "/replan", {
+      method: "POST",
+      body: {
+        origin: s.from.name,
+        destination: s.to.name,
+        mode: s.mode,
+        // 城市未知时的兜底：地名查不到城市，坐标不需要（腾讯 status=348）
+        origin_point: q5(s.from.lat) + "," + q5(s.from.lng),
+        destination_point: q5(s.to.lat) + "," + q5(s.to.lng)
+      }
+    })
+      .then(function (res) {
+        replanBusy = false;
+        if (window.App) {
+          window.App.toast(res && res.has_geometry ? "已重新规划，并切到最新一版" : "已重新规划，但这次仍没存下轨迹");
+        }
+        return load(currentConv);
+      })
+      .catch(function (e) {
+        replanBusy = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "重新规划";
+        }
+        if (window.App) {
+          window.App.toast((e && e.message) || "重新规划失败，稍后再试");
+        }
+      });
+  }
+
+
   function bindRouteOverlay() {
     // 事件委托到列表：``applyTrip`` 在班次到货时会重写卡片内部的 innerHTML，
     // 逐个节点绑定的话，重写一次之后点击就全失效了。列表本身只随整层重绘
@@ -1160,6 +1256,14 @@
     var list = $("#route-overlay .seg-list");
     if (list) {
       list.addEventListener("click", function (ev) {
+        // 「重新规划」：整张卡片的 click 是"展开/收起"，按钮不该触发它 ——
+        // 而且重排之后这一版会被替换掉，展开状态也跟着没意义了。
+        var replanBtn = ev.target.closest(".seg-replan-btn");
+        if (replanBtn) {
+          ev.stopPropagation();
+          replanSeg(Number(replanBtn.dataset.replan));
+          return;
+        }
         // 方案 chip：只换这一段的高亮和地图上的线，**不重绘抽屉** ——
         // 重绘会丢滚动位置，用户手指还停在卡片上，卡片却跳回顶部
         var chip = ev.target.closest(".seg-opt");

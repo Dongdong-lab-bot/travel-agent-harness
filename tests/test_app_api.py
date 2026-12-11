@@ -750,3 +750,92 @@ def test_create_app_binds_the_geometry_sink(client):
         params={"key": "transit|transit|22.504090,113.953110|22.478520,113.913370|bind000000001"},
     )
     assert got.json()["ok"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 老卡片的「重新规划」（P9 第二步）
+# --------------------------------------------------------------------------- #
+
+
+def _fake_replan_payload(key="transit|transit|22.504090,113.953110|22.478520,113.913370|abc123def456"):
+    body = {
+        "from": {"name": "深圳湾公园", "location": {"lat": 22.50409, "lng": 113.95311}},
+        "to": {"name": "海上世界", "location": {"lat": 22.47852, "lng": 113.91337}},
+        "mode": "transit",
+        "distance_meters": 6435,
+        "duration_minutes": 35,
+        "segments": [{"kind": "ride", "line": "地铁9号线", "stop_count": 1}],
+        "source": "tencent_lbs",
+    }
+    if key:
+        body["geometry_key"] = key
+    return json.dumps(body, ensure_ascii=False)
+
+
+def test_replan_creates_a_new_version_with_geometry(client, monkeypatch):
+    """点「重新规划」= 直接产出新一版，不走模型（省一轮十几秒的对话）。"""
+    from agent_harness.tools import map as tool_map
+
+    monkeypatch.setattr(tool_map, "plan_route", lambda *a, **k: _fake_replan_payload())
+    conv = _new_conv(client)
+
+    res = client.post(
+        f"/api/conversations/{conv['id']}/replan",
+        json={"origin": "深圳湾公园", "destination": "海上世界", "mode": "transit"},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["has_geometry"] is True
+
+    # 版本表按 message_id 分组：没有消息就没有"第 N 版"，所以必须落一条
+    versions = client.get(f"/api/conversations/{conv['id']}/route_versions").json()["items"]
+    assert [v["message_id"] for v in versions] == [data["message_id"]]
+
+    art = client.get(f"/api/artifacts/{data['artifact_id']}").json()
+    assert art["payload"]["mode"] == "transit"
+    assert art["payload"]["geometry_key"].endswith("abc123def456")
+
+
+def test_replan_reports_when_geometry_still_missing(client, monkeypatch):
+    """落库失败（没有键）时不能说"已重新规划"就完事 —— 前端要能提示仍不同源。"""
+    from agent_harness.tools import map as tool_map
+
+    monkeypatch.setattr(tool_map, "plan_route", lambda *a, **k: _fake_replan_payload(key=""))
+    conv = _new_conv(client)
+
+    data = client.post(
+        f"/api/conversations/{conv['id']}/replan",
+        json={"origin": "深圳湾公园", "destination": "海上世界"},
+    ).json()
+    assert data["has_geometry"] is False
+
+    art = client.get(f"/api/artifacts/{data['artifact_id']}").json()
+    assert art["payload"]["geometry_missing"] is True
+
+
+def test_replan_surfaces_the_tool_error(client, monkeypatch):
+    """地图侧失败（没 Key / 配额）要带上原因，不要一句"重新规划失败"。"""
+    from agent_harness.tools import map as tool_map
+
+    monkeypatch.setattr(
+        tool_map,
+        "plan_route",
+        lambda *a, **k: json.dumps({"error": "MapError: no map API key configured"}),
+    )
+    conv = _new_conv(client)
+
+    res = client.post(
+        f"/api/conversations/{conv['id']}/replan",
+        json={"origin": "A", "destination": "B"},
+    )
+    assert res.status_code == 502
+    assert "no map API key" in res.json()["detail"]
+
+
+def test_replan_is_scoped_to_the_owner(client):
+    """别人的会话一律 404（不返回 403 —— 那会泄露"这个 id 存在"）。"""
+    res = client.post(
+        "/api/conversations/c_not_mine/replan",
+        json={"origin": "A", "destination": "B"},
+    )
+    assert res.status_code == 404

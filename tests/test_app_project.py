@@ -100,6 +100,35 @@ def test_a_failed_tool_never_becomes_an_artifact():
     ) is None
 
 
+def test_transit_without_geometry_is_marked_in_the_artifact_only():
+    """几何落库失败要留下痕迹，但**只留在产物里**。
+
+    模型已经读过这份 JSON，多一个字段只会让它照着念；而前端必须能区分
+    "这次没存下"（可重试）与"老产物当时就没存"（只能重排）——两者提示不同。
+    """
+    art = project.artifact_from_tool(
+        "plan_route",
+        _content({"mode": "transit", "segments": [{"kind": "walk"}]}),
+    )
+    assert art["payload"]["geometry_missing"] is True
+
+
+def test_transit_with_geometry_is_not_marked():
+    art = project.artifact_from_tool(
+        "plan_route",
+        _content({"mode": "transit", "geometry_key": "transit|transit|a|b|deadbeef1234"}),
+    )
+    assert "geometry_missing" not in art["payload"]
+
+
+def test_driving_route_is_never_marked():
+    """驾车/步行本来就不带产物几何（走 ``/api/route_path``），不算缺失。"""
+    art = project.artifact_from_tool(
+        "plan_route", _content({"mode": "driving", "distance_meters": 1200})
+    )
+    assert "geometry_missing" not in art["payload"]
+
+
 # --------------------------------------------------------------------------- #
 # 一轮的用量
 # --------------------------------------------------------------------------- #

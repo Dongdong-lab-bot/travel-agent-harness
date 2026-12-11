@@ -542,3 +542,53 @@ def test_summary_follows_the_selected_option():
     assert "segView(s, i).km" in block
     sync = TABS.split("function syncOption(", 1)[1].split("function selectSeg(", 1)[0]
     assert "sumText(lastSegs)" in sync
+
+
+# ----------------------------------------------------------------------
+# 老路线卡片的「重新规划」（P9 第二步）
+#
+# 守的是三件事：横幅只在"公交且没有产物几何"时出现、两种原因分开说、
+# 按钮有自己的点击入口（否则会先触发卡片的展开/收起）。
+# ----------------------------------------------------------------------
+
+
+def test_replan_banner_only_for_transit_without_artifact_geometry():
+    """有 ``geometryKey`` 的段一条提示都不该有 —— 那正是 P8 之后同源的情况。"""
+    assert 'if (s.mode !== "transit" || s.geometryKey) return "";' in TABS
+
+
+def test_replan_banner_tells_the_two_causes_apart():
+    """``geomMissing``（这次没存下）与老产物（当时就没存）文案必须不同：
+    前者重试可能好，后者只能重排。混成一句会让用户永远在问"为什么又没存"。"""
+    assert "s.geomMissing" in TABS
+    assert "这一版没能保存地图轨迹" in TABS
+    assert "当时没有保存地图轨迹" in TABS
+    assert "shortDate(s.artAt)" in TABS
+
+
+def test_replan_button_does_not_toggle_the_card():
+    """按钮在卡片内部，若不 stopPropagation 会连带展开/收起一次。"""
+    assert 'ev.target.closest(".seg-replan-btn")' in TABS
+    assert "replanSeg(Number(replanBtn.dataset.replan))" in TABS
+
+
+def test_replan_calls_the_dedicated_endpoint_and_reloads():
+    assert '/replan"' in TABS
+    assert "origin: s.from.name" in TABS and "destination: s.to.name" in TABS
+    # 城市未知时地名查不动（腾讯 status=348），要有坐标兜底
+    assert "origin_point: q5(s.from.lat)" in TABS
+    assert "return load(currentConv);" in TABS
+
+
+def test_replan_banner_is_styled_and_not_red():
+    """它是"这张图不是那天那份"，不是路线算错 —— 红色会让人以为结果错了。"""
+    box = _rule(".seg-replan")
+    assert "background" in box and "border" in box
+    btn = _rule(".seg-replan-btn")
+    assert "cursor: pointer" in btn
+
+
+def test_route_segments_read_the_missing_marker_and_the_date():
+    """前端要能分清"这次没存下"与"老产物" —— 判据就是这两个字段。"""
+    assert "geomMissing: p.geometry_missing === true" in TABS
+    assert "artAt: Number(art.created_at) || 0" in TABS

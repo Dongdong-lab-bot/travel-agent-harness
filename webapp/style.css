@@ -790,6 +790,29 @@ body.lb-open { overflow: hidden; }
 .seg-step-empty { padding: 5px 2px; font-size: 12px; line-height: 1.45; color: var(--muted); }
 /* 色块取自地图同一份调色板（内联 background 由 tabs.js 写） */
 .swatch { flex: none; width: 4px; height: 13px; border-radius: 2px; align-self: center; }
+/* 老路线卡片的说明横幅（P9）：这一版没有随产物保存的折线，地图上画的是
+ * "按最新路况现取"的另一份 —— 可能是另一条线。
+ *
+ * 用暖黄而不是红：它不是故障，是"这张图不是当天那份"；红色会让人以为
+ * 路线本身算错了。右侧的按钮是唯一出路（重排一次，得到同源的新版）。
+ */
+/* 抽屉只有 300 出头，横幅若和按钮并排，正文会被挤成每行十来个字（实测
+   四行）。所以让正文独占一行（``flex-basis: 100%``），按钮折到第二行右对齐 */
+.seg-replan {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  margin-top: 8px; padding: 6px 8px; border-radius: 8px;
+  background: #fff8e6; border: 1px solid #f3e1b6;
+}
+.seg-replan-txt { flex: 1 1 100%; min-width: 0; font-size: 11.5px; line-height: 1.5; color: #7a5b12; }
+.seg-replan-btn {
+  flex: none; margin-left: auto; padding: 3px 9px; border-radius: 999px; cursor: pointer;
+  border: 1px solid #d9b45a; background: #fff; color: #7a5b12;
+  font: inherit; font-size: 11.5px; line-height: 1.6;
+}
+.seg-replan-btn:hover { background: #fdf1d4; }
+.seg-replan-btn:disabled { cursor: default; opacity: .6; }
+.seg-replan-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+
 /* 方案 chip：一段公交可能带回 2~3 套走法，选中的那套地图上是满色，
    其余压淡。chip 直接放在卡片里，点它不展开卡片（P6 才做逐步骤） */
 .seg-opts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
