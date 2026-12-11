@@ -387,12 +387,18 @@ def test_step_swatch_uses_the_shared_palette():
     assert "pal[st.kind]" in html
 
 
-def test_step_list_scrolls_inside_the_sheet():
-    """44% 高度时明细内部滚动，别把抽屉顶满；``contain`` 防止滚到底后把滚动
-    甩给外层 ``.seg-list``（会突然加速）。"""
+def test_step_list_does_not_open_a_second_scroller():
+    """明细**不许**自己开滚动：整个抽屉只留 ``.seg-list`` 一个滚动面。
+
+    2026-12-11 实测：明细当初有 ``max-height: 34vh; overflow-y: auto``，
+    内容没超出时它不是可滚容器，滚轮压在它上面既不滚自己也不交给外层，
+    于是展开一段明细后整块区域滚不动 —— 用户原话"想滚动看下面的路段，发现
+    滚动不了"。把 ``overscroll-behavior`` 改成 ``auto`` 也没能接力
+    （同页最小复现正常，说明是合成层把链掐断了），所以直接取消嵌套。
+    """
     rule = _rule(".seg-steps")
-    assert "max-height: 34vh" in rule
-    assert "overscroll-behavior: contain" in rule
+    assert "overflow" not in rule, "明细不能再有自己的滚动条"
+    assert "max-height" not in rule, "撑高由内容决定，滚由 .seg-list 负责"
 
 
 def test_expanding_scrolls_the_card_into_view():

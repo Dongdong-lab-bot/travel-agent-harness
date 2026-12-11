@@ -757,11 +757,20 @@ body.lb-open { overflow: hidden; }
    和第一行步骤会糊成一段，看不出哪句是路径哪句是走法 */
 .seg-detail { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
 .seg-detail .seg-opts { margin-top: 0; }
-/* 逐步骤：内部滚动，不让一张长卡片把抽屉顶满（44% 高度时地图仍要看得到）。
-   overscroll-behavior 防止滚到底后把滚动甩给外层 .seg-list —— 那会突然加速 */
+/* 逐步骤明细**不再自己滚**，跟卡片一起由 ``.seg-list`` 这个唯一滚动面负责。
+ *
+ * 曾经是 ``max-height: 34vh; overflow-y: auto``（想让长明细不顶满抽屉），
+ * 2026-12-11 用户实测点开一段后滚轮完全失灵：明细没超 34vh 时它不是可滚容器，
+ * 滚轮落在上面既不滚自己、也不交给外层；实测把 ``overscroll-behavior`` 从
+ * ``contain`` 改成 ``auto`` 也没能接力（同一个页面里另建一个最小复现却是正常的，
+ * 说明是这里的层层合成层把链条掐断了）。与其赌浏览器接力的边界，不如去掉嵌套：
+ * 抽屉高度本来固定，卡片再长也是 ``.seg-list`` 里滚。
+ *
+ * 代价：一段十几步的明细会把卡片撑得比较高，要滑一会儿才能看到下一段 ——
+ * 但这至少是"能滚"，而不是指针一压上去就没反应。
+ */
 .seg-steps {
   list-style: none; margin: 8px 0 0; padding: 0;
-  max-height: 34vh; overflow-y: auto; overscroll-behavior: contain;
 }
 .seg-step {
   display: flex; align-items: baseline; gap: 8px;
