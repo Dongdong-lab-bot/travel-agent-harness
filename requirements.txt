@@ -6,8 +6,16 @@ fastapi>=0.115
 uvicorn>=0.30
 pydantic>=2.7
 
+# 口令哈希（app/auth.py 直接 import bcrypt）
+# 2026-12-14 补：和 fastapi 同一类漏项 —— 本机早就装着，干净镜像里起不来。
+# 官方 wheel 是 abi3，python:3.12-slim + x86_64 不需要编译，含 Rust 也不用装工具链。
+bcrypt>=4.1
+
 # ===== 核心（必装） =====
 requests>=2.31
+# 直接 import urllib3（agent_harness/tools/_http.py）虽然会被 requests 带进来，
+# 但「直接 import 就显式声明」，免得哪天 requests 换底层
+urllib3>=2.0
 python-dotenv>=1.0
 rich>=13.7
 
