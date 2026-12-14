@@ -1,3 +1,11 @@
+# ===== Web 服务（app/ 下的 FastAPI 端点）=====
+# 2026-12-14 补：此前这三行一直没写进任何 requirements，
+# 干净机器上 pip install -r requirements.txt 之后 `python -m app.main`
+# 会直接 ModuleNotFoundError: fastapi。
+fastapi>=0.115
+uvicorn>=0.30
+pydantic>=2.7
+
 # ===== 核心（必装） =====
 requests>=2.31
 python-dotenv>=1.0

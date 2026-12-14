@@ -1,0 +1,48 @@
+# 旅小游 Web 服务 + Caddy 自动 HTTPS
+#
+#   cp .env.example .env   # 填 Key、DOMAIN、生产开关
+#   docker compose up -d --build
+#
+# 只用 Caddy 对外，app 不暴露端口 —— 8001 只在 compose 内网可见。
+services:
+  app:
+    build: .
+    image: travel-agent:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      APP_DB_PATH: /app/data/app.db
+    volumes:
+      # SQLite 库（含 -wal / -shm）：不挂卷，容器一重建全部对话归零
+      - ./data:/app/data
+      # 景点配图缓存：不挂卷，每次重建都要重新下载 50 张图
+      - ./webapp/assets/spots:/app/webapp/assets/spots
+    expose:
+      - "8001"
+    # 2 G 内存的机器：留 400 MB 给系统与 Caddy，超了优先杀这个容器
+    mem_limit: 1400m
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"   # HTTP/3，可有可无
+    environment:
+      # 从项目根目录的 .env 取（compose 会读同名 .env 做变量替换）
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # 证书与 ACME 账号：不持久化的话每次重建都要重新申请，容易撞 Let's Encrypt 频率限制
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 256m
+
+volumes:
+  caddy_data:
+  caddy_config:

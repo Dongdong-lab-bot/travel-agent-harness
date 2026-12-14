@@ -1,0 +1,36 @@
+# 构建上下文瘦身 + 防止密钥/数据进镜像
+.git
+.gitignore
+.gitattributes
+
+# 密钥：只通过 env_file 注入，永不进镜像
+.env
+
+# 运行期数据（本地 120 MB）—— 由 volumes 提供
+data
+sessions
+
+# 运行时下载的景点图（22 MB）—— 由 volumes 提供
+webapp/assets/spots
+
+# Python 缓存
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.pytest_tmp
+.tmp-pytest
+.venv
+venv
+
+# 测试与文档不进镜像
+tests
+docs
+*.md
+*.pdf
+
+# 编辑器 / 系统
+.vscode
+.idea
+.DS_Store
+Thumbs.db

@@ -1,0 +1,21 @@
+# 域名从 .env 的 DOMAIN 取（compose 已注入）。
+# 首次启动 Caddy 会自动向 Let's Encrypt 申请证书 —— 前提是：
+#   1) 域名 A 记录已指向这台机器的公网 IP；
+#   2) 服务器 80 / 443 已放行（轻量控制台的「防火墙」页，不是安全组）。
+{$DOMAIN} {
+	encode zstd gzip
+
+	# 日志落到 stdout，docker compose logs caddy 能看
+	log {
+		output stdout
+		format console
+	}
+
+	reverse_proxy app:8001 {
+		# **这一行是 SSE 的关键**：关掉响应缓冲。
+		# Caddy 默认会把短时间内的响应攒起来再发，流式回复会变成
+		# "等十几秒，然后整段文字一次性出现"。fastapi 侧的
+		# X-Accel-Buffering: no 只对 nginx 生效，Caddy 认这个参数。
+		flush_interval -1
+	}
+}
