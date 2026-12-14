@@ -10,6 +10,11 @@
 data
 sessions
 
+# 旧版前端目录：app/__init__.py 记录它（web/ + web_server.py）已于 2026-11-24
+# 整体移除，当前代码只用 webapp/。本地残留 82 MB 的 web/assets 且未进版本库，
+# 但它会被 COPY . . 带进构建上下文与镜像，白占 82 MB。
+web
+
 # 运行时下载的景点图（22 MB）—— 由 volumes 提供
 webapp/assets/spots
 
