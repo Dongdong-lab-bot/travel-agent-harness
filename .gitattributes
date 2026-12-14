@@ -1,6 +1,14 @@
 # 换行：交给 autocrlf 按平台转换，仓库内统一存 LF
 * text=auto
 
+# 部署文件由 Linux 解析，必须是 LF。
+# Dockerfile 带 CRLF 会报 "/bin/sh: 1: set: Illegal option"，且极难看出来
+# （编辑器里一切正常）。显式钉死，不依赖各人的 autocrlf 设置。
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+docker-compose.yml text eol=lf
+Caddyfile text eol=lf
+
 # Windows 批处理必须是 CRLF —— cmd 解析 LF 结尾的 .bat 会出错
 *.bat text eol=crlf
 *.cmd text eol=crlf
