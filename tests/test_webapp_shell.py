@@ -181,7 +181,35 @@ def test_route_versions_are_loaded_before_rendering_messages():
     第一次进会话、以及刷新页面之后，两个气泡下面都是空的。
     """
     open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
-    assert open_inner.index("loadRouteVer") < open_inner.index("renderMessages()")
+    assert open_inner.index("applyVersions") < open_inner.index("renderMessages()")
+    # 打开会话只发一个聚合请求：不再在 openInner 里串旧的多段请求
+    assert '"/opening"' in open_inner
+    assert "/artifacts" not in open_inner
+
+
+def test_opening_paints_photos_and_panel_from_the_same_bundle():
+    """photos 产物以前被聊天区和右侧面板各拉一遍；现在共用同一个包。"""
+    open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
+    assert "applyPhotos(" in open_inner and "pack.artifacts" in open_inner
+    assert "Tabs.load(convId, routeVers, pack.artifacts)" in open_inner
+
+    load_fn = _fn(TABS, "load(", "    var list;")
+    pf = load_fn.split("if (prefetched) {", 1)[1].split("    var versionsP", 1)[0]
+    assert "loaded.photos = prefetched.photos || []" in pf
+    assert "loaded.routes = prefetched.routes || []" in pf
+    assert "renderTab()" in pf
+    assert "api(" not in pf, "prefetched 分支不能再发请求"
+
+
+def test_reply_done_refreshes_with_one_bundle_request():
+    """回复结束后的刷新也不再分别 loadPhotos/loadRouteVer/Tabs.load 连发。"""
+    done = _fn(CHAT_SRC, "onDone", "  async function refreshTitle")
+    assert "refreshAfterRun(S.currentId)" in done
+    assert "loadPhotos" not in done and "loadRouteVer" not in done
+    refresh = _fn(CHAT_SRC, "refreshAfterRun", "  /** 产物里、但**正文没贴**的图")
+    assert '"/opening"' in refresh
+    assert "applyPhotos" in refresh and "applyVersions" in refresh
+    assert "Tabs.load(convId, vers, pack.artifacts)" in refresh
 
 
 def test_clicking_route_button_pushes_the_panel_before_switching():
@@ -256,16 +284,18 @@ def test_route_cta_and_version_bar_have_styles():
 
 
 def test_version_table_is_fetched_only_once_per_open():
-    """打开一个会话只该请求一次 ``/route_versions``。
+    """打开一个会话只该请求一次版本表 —— 现在版本表随聚合包一起回来。
 
-    ``chat.js`` 为了渲染气泡按钮必须先取一次；Tabs 再取一次的话，Network 里
-    就是两条一模一样的 GET。所以 chat 把结果（或 Promise）交给 ``Tabs.load`` 复用。
+    ``chat.js`` 为了渲染气泡按钮必须先拿到版本表；以前 Tabs 再取一次的话，
+    Network 里就是两条一模一样的 GET。现在 chat 把聚合包里的版本表交给
+    ``Tabs.load(convId, 表, prefetched)``，Tabs 直接复用不再请求。
     """
     open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
-    assert "Tabs.load(id, routeVers)" in open_inner
+    assert "Tabs.load(convId, routeVers, pack.artifacts)" in open_inner
 
     load_fn = _fn(TABS, "load(", "    var list;")
     assert "seed === undefined" in load_fn
+    assert "routeVersions = seed || []" in load_fn
 
 
 # ----------------------------------------------------------------------

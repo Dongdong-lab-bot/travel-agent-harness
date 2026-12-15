@@ -81,15 +81,22 @@
     S.currentId = id;
     window.App.markActiveConv();
 
-    var conv;
+    // **一个请求拿全**。以前这里串了 6~7 轮 GET（会话详情、图片列表、版本表、
+    // 图片产物、产物列表、最新各产物、路线产物），每轮至少一个 RTT；在跨境/
+    // 弱网线路上点开一个会话要等好几秒。服务端 /opening 一次返回聊天区和
+    // 右侧面板所需的全部数据（与旧接口同一套查询逻辑，旧接口保留给增量刷新）。
+    var pack;
     try {
-      conv = await api("/conversations/" + id);
+      pack = await api("/conversations/" + id + "/opening");
     } catch (e) {
       window.App.toast("这个对话打不开了");
       window.App.go("/");
       return;
     }
-
+    // 连点两个会话时先发的那条可能后到：晚到的包不能盖住当前会话
+    if (S.currentId !== id) return;
+    var conv = pack.conversation || {};
+    var convId = conv.id || id;
     S.convCity = conv.city || "";
 
     $("#chat-title").textContent = conv.title || "对话";
@@ -112,18 +119,16 @@
     }
 
     setState(S.running ? "回复中" : "已就绪", !S.running);
-    // 先取产物里的图再渲染，避免"先出文字、图带后补"造成的跳动。
-    // 取不到就静默 —— 图带是增强，不能连累消息本身。
-    // 版本表同理：气泡下的「查看路线」按钮是静态渲染的，晚一步就只剩正文。
-    // 取到的表顺手交给 Tabs：它本来也要这份数据，别再请求一遍。
-    var both = await Promise.all([loadPhotos(id), loadRouteVer(id)]);
-    var routeVers = both[1];
+    // 图带和版本表都在同一个包里：先灌进内存再渲染 —— 气泡下的「查看路线」
+    // 按钮与图集一次成型，不会先出文字后补按钮。
+    applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
+    var routeVers = applyVersions(pack.route_versions || []);
     renderMessages();
-    window.Tabs.reset(conv.id);
+    window.Tabs.reset(convId);
     scrollBottom(true);
 
     connectStream(id, S.running);
-    await window.Tabs.load(id, routeVers);
+    await window.Tabs.load(convId, routeVers, pack.artifacts);
   }
 
   /** 服务器消息 + 本会话尚未确认的本地气泡；同一 id 只留一条。 */
@@ -141,37 +146,25 @@
   }
 
   /**
-   * 拉本会话的配图产物，按 message_id 分组。
+   * 把本会话的配图产物按 message_id 分组，存进 ``photoByMsg``。
    *
    * 为什么要有这一层：正文里的图靠模型把工具给的 `markdown` 原样抄一遍，
    * 模型漏抄时用户就一张都看不到（2026-11-16 实测）。产物已经入库，这里
    * 按"哪个回答产生的图"补回去 —— 只补正文里没有的那几张。
+   *
+   * 数据来自 ``/opening`` 的 ``artifacts.photos``；**同一份数组也交给 Tabs
+   * 当相册数据**，聊天区和右侧面板不会各拉一遍（以前每次打开会话 photos
+   * 产物都会重复请求 2 遍）。
    */
-  async function loadPhotos(convId) {
+  function applyPhotos(arts) {
     photoByMsg = {};
-    if (!convId) return;
-    var list;
-    try {
-      list = await api("/conversations/" + convId + "/artifacts?kind=photos");
-    } catch (e) {
-      return;
-    }
-    var items = (list.items || []).slice(0, 12);
-    var full = await Promise.all(
-      items.map(function (a) {
-        return api("/artifacts/" + a.id)
-          .then(function (x) {
-            return { mid: a.message_id, photos: (x.payload && x.payload.photos) || [] };
-          })
-          .catch(function () { return null; });
-      })
-    );
-    full.forEach(function (row) {
-      if (!row || !row.mid) return;
-      var box = photoByMsg[row.mid] || (photoByMsg[row.mid] = []);
+    (arts || []).forEach(function (a) {
+      if (!a || !a.message_id) return;
+      var box = photoByMsg[a.message_id] || (photoByMsg[a.message_id] = []);
       var seen = {};
       box.forEach(function (p) { seen[p.url] = true; });
-      row.photos.forEach(function (p) {
+      var photos = (a.payload && a.payload.photos) || [];
+      photos.forEach(function (p) {
         if (!p || !p.url || p.url.indexOf("/assets/") !== 0 || seen[p.url]) return;
         seen[p.url] = true;
         box.push(p);
@@ -180,23 +173,42 @@
   }
 
   /**
-   * 拉这条会话的"规划过几次"，用来给气泡挂按钮。
+   * 灌版本表（"规划过几次"），用来给气泡挂「查看路线」按钮。
    *
    * **必须在 ``renderMessages()`` 之前**：按钮是静态渲染出来的，``message_done``
-   * 事件不会为历史消息回放。反过来说，只要产物已入库，刷新页面按钮也还在。
-   *
-   * 返回版本表本身（不只是往 ``routeVer`` 里灌一份拷贝）：调用方紧接着要
-   * ``Tabs.load(convId, 表)``，让它复用这一份，不要为同样的数据再发一次请求。
+   * 事件不会为历史消息回放。返回原数组，调用方紧接着要 ``Tabs.load(convId, 表, …)``，
+   * 让它复用这一份，不要为同样的数据再发一次请求。
    */
-  async function loadRouteVer(convId) {
+  function applyVersions(list) {
     routeVer = {};
-    if (!convId) return [];
-    var list = await window.Tabs.loadVersions(convId);
-    var total = (list || []).length;
-    (list || []).forEach(function (v) {
+    list = list || [];
+    var total = list.length;
+    list.forEach(function (v) {
       routeVer[v.message_id] = { no: v.no, total: total };
     });
-    return list || [];
+    return list;
+  }
+
+  /**
+   * 回复结束后刷新图带 / 版本表 / 右侧面板 —— 同样只发**一个** ``/opening``。
+   *
+   * 产物在 ``message_done`` 之前已经入库（``runs.py`` 的顺序），所以这里拿到
+   * 的一定包含这一轮新产生的路线和图片。刷新失败静默：不影响已经画出来的
+   * 正文，下次打开会话会再补齐。
+   */
+  async function refreshAfterRun(convId) {
+    if (!convId) return;
+    var pack;
+    try {
+      pack = await api("/conversations/" + convId + "/opening");
+    } catch (e) {
+      return;
+    }
+    if (S.currentId !== convId) return;
+    applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
+    var vers = applyVersions(pack.route_versions || []);
+    renderMessages();
+    await window.Tabs.load(convId, vers, pack.artifacts);
   }
 
   /** 产物里、但**正文没贴**的图，收进图集。贴过的不能再补一遍。 */
@@ -497,14 +509,9 @@
     refreshTitle();
     setState("已就绪", true);
     renderMessages();
-    // 产物在 message_done 之前已经入库（runs.py 的顺序）：补一次图带、顺手刷新
-    // 版本表再重渲染 —— 这一轮刚规划出来的路线，按钮得挂在它自己的气泡下面。
-    // 版本表用 Promise 递下去：这里等不到结果，硬等会让"回复完"的瞬间慢一拍。
-    var verP = loadRouteVer(S.currentId);
-    Promise.all([loadPhotos(S.currentId), verP]).then(function () {
-      renderMessages();
-    });
-    window.Tabs.load(S.currentId, verP);
+    // 产物在 message_done 之前已经入库（runs.py 的顺序）：用聚合接口补一次
+    // 图带、版本表和右侧面板 —— 一个请求，不再分别拉 photos / 版本表 / 产物列表。
+    refreshAfterRun(S.currentId);
     window.App.loadConvs();
     scrollBottom();
   }
@@ -540,7 +547,7 @@
           steps = [];
           removeRunningCard();
           renderMessages();
-          window.Tabs.load(id);
+          refreshAfterRun(id);
           window.App.loadConvs();
         }
       } catch (e) { /* 网络抖动，下次再来 */ }

@@ -925,3 +925,84 @@ def test_ask_survives_reverse_geocode_failure(client, monkeypatch):
     assert res.status_code == 202
     assert seen["location"]["label"] == ""
     assert seen["location"]["lat"] == 22.53
+
+
+# --------------------------------------------------------------------------- #
+# 打开会话聚合接口 /opening（2026-12-15）
+# --------------------------------------------------------------------------- #
+#
+# 为什么要有它：点开一个会话原来要串 6~7 轮 GET（每轮一个 RTT，跨境线路上
+# 就是好几秒），而且 photos 产物被聊天区和右侧面板各拉了一遍。这里守两件事：
+# 一次请求数据齐全、与旧接口同语义（最新一条各类、全部照片、最新一批路线）。
+
+
+def test_opening_returns_everything_in_one_request(client):
+    conv = _new_conv(client, "打开一次")
+    msg = store.append_message(conv["id"], "user", "深圳怎么玩")
+    store.add_artifact(
+        conv["id"], msg["id"], "photos", {"photos": [{"url": "/assets/spots/a.jpg"}]}
+    )
+    store.add_artifact(conv["id"], msg["id"], "itinerary", {"itinerary": [{"day": 1}]})
+    store.add_artifact(conv["id"], msg["id"], "route", {"from": {"name": "A"}, "segments": []})
+    store.add_artifact(conv["id"], msg["id"], "route", {"from": {"name": "B"}, "segments": []})
+
+    res = client.get(f"/api/conversations/{conv['id']}/opening")
+    assert res.status_code == 200
+    body = res.json()
+
+    assert body["conversation"]["id"] == conv["id"]
+    assert body["conversation"]["running"] is False
+    assert [m["content"] for m in body["conversation"]["messages"]] == ["深圳怎么玩"]
+
+    arts = body["artifacts"]
+    assert len(arts["list"]) == 4
+    assert "payload" not in arts["list"][0], "元数据列表不能带 payload"
+    assert "photos" not in arts["latest"] and "route" not in arts["latest"]
+    assert arts["latest"]["itinerary"]["payload"]["itinerary"][0]["day"] == 1
+    assert arts["photos"][0]["payload"]["photos"][0]["url"] == "/assets/spots/a.jpg"
+    # 同一条消息里的两段路线按工具调用顺序带回来
+    assert [r["payload"]["from"]["name"] for r in arts["routes"]] == ["A", "B"]
+
+    assert body["route_versions"][0]["message_id"] == msg["id"]
+    assert body["route_versions"][0]["seg_count"] == 2
+
+
+def test_opening_only_carries_the_latest_route_batch(client):
+    """同一会话里先问 A 再问 B：只带最新那条回复的路线，别把两条拼成假线。"""
+    conv = _new_conv(client)
+    m1 = store.append_message(conv["id"], "user", "第一问")
+    store.add_artifact(conv["id"], m1["id"], "route", {"from": {"name": "旧"}, "segments": []})
+    m2 = store.append_message(conv["id"], "user", "第二问")
+    store.add_artifact(conv["id"], m2["id"], "route", {"from": {"name": "新1"}, "segments": []})
+    store.add_artifact(conv["id"], m2["id"], "route", {"from": {"name": "新2"}, "segments": []})
+
+    arts = client.get(f"/api/conversations/{conv['id']}/opening").json()["artifacts"]
+    assert [r["payload"]["from"]["name"] for r in arts["routes"]] == ["新1", "新2"]
+
+
+def test_opening_limits_photos_to_twelve_latest(client):
+    conv = _new_conv(client)
+    for i in range(14):
+        store.add_artifact(conv["id"], None, "photos", {"photos": [{"url": f"/assets/spots/{i}.jpg"}]})
+
+    arts = client.get(f"/api/conversations/{conv['id']}/opening").json()["artifacts"]
+    assert len(arts["photos"]) == 12
+
+
+def test_opening_404_for_unknown_conversation(client):
+    assert client.get("/api/conversations/c_nope/opening").status_code == 404
+
+
+def test_get_artifacts_many_is_scoped_to_the_user(client):
+    """批量取产物同样按 owner 过滤：别人的会话产物取不到。"""
+    from app import auth
+
+    other, _ = auth.register("other@example.com", "password123", "Other")
+    conv = store.create_conversation(other["id"])
+    art = store.add_artifact(conv["id"], None, "budget", {"total": 1})
+
+    assert store.get_artifacts_many("u_demo", [art["id"]]) == {}
+    got = store.get_artifacts_many(other["id"], [art["id"], "a_missing"])
+    assert list(got) == [art["id"]]
+    assert got[art["id"]]["payload"]["total"] == 1
+    assert store.get_artifacts_many(other["id"], []) == {}

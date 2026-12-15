@@ -43,6 +43,12 @@ from agent_harness.tools import map as tool_map
 
 __all__ = ["create_app"]
 
+#: 聚合接口 ``/opening`` 里"最新一批路线"最多带几条、图片产物最多带几条。
+#: 必须与前端 ``tabs.js`` 的 ``MAX_ROUTE_ARTS`` / 图片上限（12）一致 ——
+#: 前端拿到 pre-fetched 数据后不再截断，服务端多给或少给都会和旧路径不一致。
+_OPENING_MAX_ROUTE_ARTS = 12
+_OPENING_MAX_PHOTOS = 12
+
 
 # --------------------------------------------------------------------------- #
 # 入参模型
@@ -629,6 +635,81 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conv["messages"] = messages
         conv["running"] = manager.busy(conversation_id)
         return conv
+
+    @app.get("/api/conversations/{conversation_id}/opening")
+    async def get_conversation_opening(
+        conversation_id: str,
+        limit: int = Query(30, ge=1, le=200),
+        uid: str = Depends(user_id),
+    ) -> dict[str, Any]:
+        """打开会话所需的一切，**一次请求**返回。
+
+        以前前端点开一个会话要串 6~7 轮 GET（会话详情 → 图片列表/版本表 →
+        图片产物 → 产物列表 → 最新各产物 → 路线列表 → 路线产物）。每轮至少
+        一个 RTT，在跨境/弱网线路上就是"点开要等好几秒"，而且 photos 产物
+        被聊天区与右侧面板各拉了一遍。这里按同一份数据一次组装：
+
+        - ``conversation``：同 ``GET /api/conversations/{id}``（含 messages、running）；
+        - ``route_versions``：同 ``/route_versions`` 的 items；
+        - ``artifacts.list``：元数据列表（右侧"有内容"的小圆点用）；
+        - ``artifacts.latest``：非 route/photos 的各 kind 最新一条完整产物；
+        - ``artifacts.photos``：最多 12 条 photos 完整产物（聊天区图带 + 相册共用）；
+        - ``artifacts.routes``：最新一批路线完整产物（按消息分组、按调用顺序）。
+
+        旧接口一个都不删：切换版本、重新规划、发完消息后的刷新仍走它们。
+        """
+        conv = store.get_conversation(uid, conversation_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail="not_found")
+        messages = store.list_messages(uid, conversation_id, limit=limit)
+        messages.reverse()  # 库是倒序取的，返回给前端统一正序
+        conv["messages"] = messages
+        conv["running"] = manager.busy(conversation_id)
+
+        versions = store.list_route_versions(uid, conversation_id)
+
+        items = store.list_artifacts(uid, conversation_id)
+        # 每种只取最新一条的完整内容：一堆历史行程全拉下来既慢又没用
+        latest_meta: dict[str, dict[str, Any]] = {}
+        for a in items:
+            kind = a.get("kind")
+            if kind and kind not in ("route", "photos") and kind not in latest_meta:
+                latest_meta[kind] = a
+
+        photo_meta = store.list_artifacts(uid, conversation_id, kind="photos")[
+            :_OPENING_MAX_PHOTOS
+        ]
+
+        # 路线单独按 kind 查（默认 limit=50 所有 kind 共用，图多了会把路线挤出去）
+        route_meta = store.list_artifacts(uid, conversation_id, kind="route")
+        routes_meta: list[dict[str, Any]] = []
+        if route_meta:
+            mid = route_meta[0].get("message_id") or ""
+            group = [a for a in route_meta if (a.get("message_id") or "") == mid]
+            # 列表是 created_at DESC；取最后 N 条（=最早的那几段）再反转成调用顺序
+            routes_meta = group[-_OPENING_MAX_ROUTE_ARTS:][::-1]
+
+        wanted = (
+            [a["id"] for a in latest_meta.values()]
+            + [a["id"] for a in photo_meta]
+            + [a["id"] for a in routes_meta]
+        )
+        full = store.get_artifacts_many(uid, wanted)
+
+        return {
+            "conversation": conv,
+            "route_versions": versions,
+            "artifacts": {
+                "list": items,
+                "latest": {
+                    kind: full[a["id"]]
+                    for kind, a in latest_meta.items()
+                    if a["id"] in full
+                },
+                "photos": [full[a["id"]] for a in photo_meta if a["id"] in full],
+                "routes": [full[a["id"]] for a in routes_meta if a["id"] in full],
+            },
+        }
 
     @app.patch("/api/conversations/{conversation_id}")
     async def rename_conversation(

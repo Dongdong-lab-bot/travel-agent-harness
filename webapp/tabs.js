@@ -270,15 +270,35 @@
   /**
    * ``seed``：调用方**刚刚取过**的版本表（``chat.js`` 渲染气泡按钮时必取一次）。
    * 传进来就不再请求一遍 —— 打开一个会话连发两次同样的 GET，Network 面板里
-   * 看着就像功能坏了。接受数组或 Promise：``message_done`` 那条路拿不到结果，
-   * 只能把 Promise 递进来。
+   * 看着就像功能坏了。接受数组或 Promise：旧路径里 ``message_done`` 那条路
+   * 拿不到结果，只能把 Promise 递进来。
+   *
+   * ``prefetched``：``/opening`` 聚合接口返回的 ``artifacts`` 块
+   * （``{list, latest, photos, routes}``）。有它就**直接组装、不发任何请求**
+   * —— 打开会话与回复结束后的刷新都走这条；没有（重新规划后的 ``load(convId)``
+   * 旧调用）才走下面的逐条拉取。传了 ``prefetched`` 时 ``seed`` 必须是数组。
    */
-  async function load(convId, seed) {
+  async function load(convId, seed, prefetched) {
     if (!convId) return;
     currentConv = convId;
     var seq = ++loadSeq;
     // 打开会话 / 新一轮跑完 → 回到最新一版（回看旧版只是临时视图，不是状态）
     viewMid = "";
+
+    if (prefetched) {
+      routeVersions = seed || [];
+      loaded = {};
+      var latestFull = prefetched.latest || {};
+      Object.keys(latestFull).forEach(function (kind) {
+        loaded[kind] = latestFull[kind];
+      });
+      loaded.photos = prefetched.photos || [];
+      loaded.routes = prefetched.routes || [];
+      updateDots(prefetched.list || []);
+      renderTab();
+      return;
+    }
+
     var versionsP = Promise.resolve(seed === undefined ? loadVersions(convId) : seed)
       .then(function (items) {
         items = items || [];

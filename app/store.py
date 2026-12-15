@@ -406,7 +406,10 @@ def list_artifacts(
     if kind:
         sql += " AND a.kind = ?"
         args.append(kind)
-    sql += " ORDER BY a.created_at DESC LIMIT ?"
+    # 同一毫秒（Windows time.time 只有 ~16ms 粒度）里连着记的两段路线 created_at
+    # 会相等；按 rowid 倒序兜底，后写入的才算"更新"。否则打开会话时
+    # routes 的 `slice(-N).reverse()` 会把同一条回复里的路段顺序颠倒。
+    sql += " ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?"
     args.append(int(limit))
     return [dict(row) for row in db.get_conn().execute(sql, args).fetchall()]
 
@@ -432,6 +435,45 @@ def get_artifact(user_id: str, artifact_id: str) -> dict[str, Any] | None:
         "payload": payload,
         "created_at": row["created_at"],
     }
+
+
+def get_artifacts_many(
+    user_id: str, artifact_ids: list[str]
+) -> dict[str, dict[str, Any]]:
+    """按 id 批量取完整产物（含 payload），返回 ``{artifact_id: 产物}``。
+
+    打开会话的聚合接口一次要取十几条产物（photos / routes / 最新各类），
+    循环调 ``get_artifact`` 是 N 次查询 + N 次 JSON 解析；这里一条 ``IN (...)``
+    查完。查不到、或不属于当前用户的 id 直接缺席（与单条接口一律 404 同语义）。
+    """
+    ids = [str(i) for i in artifact_ids if i]
+    if not ids:
+        return {}
+    # SQLite 默认绑定变量上限 999；调用方最多几十条，仍按 400 分块兜底
+    out: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(ids), 400):
+        chunk = ids[start : start + 400]
+        marks = ",".join("?" * len(chunk))
+        rows = db.get_conn().execute(
+            "SELECT a.* FROM artifacts a JOIN conversations c ON c.id = a.conversation_id"
+            f" WHERE c.user_id = ? AND a.id IN ({marks})",
+            (user_id, *chunk),
+        ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except (json.JSONDecodeError, ValueError):
+                payload = {}
+            out[row["id"]] = {
+                "id": row["id"],
+                "conversation_id": row["conversation_id"],
+                "message_id": row["message_id"],
+                "kind": row["kind"],
+                "title": row["title"],
+                "payload": payload,
+                "created_at": row["created_at"],
+            }
+    return out
 
 
 def list_route_versions(user_id: str, conversation_id: str) -> list[dict[str, Any]]:
