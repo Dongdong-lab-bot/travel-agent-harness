@@ -70,6 +70,19 @@ SHRINK_MAX_BYTES = 32 * 1024 * 1024
 SHRINK_SIDE = 1920
 SHRINK_QUALITY = 85
 
+#: 落盘前的统一瘦身阈值（2026-12-15）。
+#:
+#: 景点图是给网页相册看的：卡片缩略图 400px 左右、点开大图也就一屏宽，
+#: 长边 1600 已超过 2 倍图。但百科/高德常给 2000~4000px 的原图，单张
+#: 1~3MB —— 线上 62 张 26MB、最大 2.9MB，弱网线路上打开一个带图会话要
+#: 等十几秒。超阈值/超大边统一重编码成 JPEG(q80)，一般落到 100~300KB。
+PHOTO_MAX_SIDE = 1600
+PHOTO_QUALITY = 80
+PHOTO_COMPRESS_THRESHOLD = 150 * 1024
+
+#: 允许走瘦身重编码的输入格式。GIF 在 ``localize`` 里已被拒收，不在此列。
+_PHOTO_RECOMPRESSIBLE = (".jpg", ".png", ".webp")
+
 #: 只认这两个图床（百度百科 / 高德 POI 图片）。
 ALLOWED_HOSTS: tuple[str, ...] = (
     "bkimg.cdn.bcebos.com",
@@ -239,6 +252,50 @@ def _shrink(data: bytes) -> tuple[bytes | None, str]:
     return shrunk, ""
 
 
+def _optimize_photo(data: bytes, ext: str) -> bytes:
+    """落盘前统一瘦身：长边 > 1600 或体积 > 150KB 就缩成 JPEG(q80)。
+
+    只返回字节；**失败 / 不划算一律原样返回** —— 压缩是优化，不能把一张
+    本来能用的图搞丢。透明 PNG 压平成白底（景点实拍不需要 alpha），所以
+    输出扩展名可能从 ``.png`` 变成 ``.jpg``，由调用方重新 ``sniff_ext``。
+    """
+    if ext not in _PHOTO_RECOMPRESSIBLE:
+        return data
+    try:
+        from PIL import Image, ImageOps
+    except Exception:  # noqa: BLE001 —— Pillow 是可选依赖
+        return data
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img = ImageOps.exif_transpose(img)
+            if max(img.size) <= PHOTO_MAX_SIDE and len(data) <= PHOTO_COMPRESS_THRESHOLD:
+                return data
+            if max(img.size) > PHOTO_MAX_SIDE:
+                img.thumbnail((PHOTO_MAX_SIDE, PHOTO_MAX_SIDE))
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+                canvas.paste(rgba, mask=rgba.split()[-1])
+                img = canvas
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            out = io.BytesIO()
+            img.save(
+                out,
+                format="JPEG",
+                quality=PHOTO_QUALITY,
+                optimize=True,
+                progressive=True,
+            )
+            result = out.getvalue()
+    except Exception:  # noqa: BLE001 —— 解码/编码失败就当没缩
+        return data
+    return result if result and len(result) < len(data) else data
+
+
 def localize(
     url: str,
     *,
@@ -343,6 +400,9 @@ def localize(
             return None, f"ImageError: too large ({len(data)} bytes); {shrink_error}"
         data = shrunk
 
+    # 落盘前统一瘦身：原图 2000~4000px / 1~3MB 的压到 1600px / 100~300KB。
+    # 文件名仍是 URL 哈希（扩展名按实际内容重判，可能是 .png → .jpg）。
+    data = _optimize_photo(bytes(data), sniff_ext(bytes(data)) or raw_ext)
     ext = sniff_ext(bytes(data))
     if ext is None:
         return None, "ImageError: not a recognised image"

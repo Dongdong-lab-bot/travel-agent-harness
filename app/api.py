@@ -1012,10 +1012,24 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     assets.mkdir(parents=True, exist_ok=True)
     from fastapi.staticfiles import StaticFiles
 
-    app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
+    class _AssetsStaticFiles(StaticFiles):
+        """``/assets`` 下的文件（景点图等）：给浏览器长缓存。
+
+        文件名是源地址的哈希（稳定不变），第二次看同一张图不该再回源 ——
+        在 400ms RTT 的线路上这就是"图片第二次秒出"和"每次都等一秒"的区别。
+        ETag/Last-Modified 仍由父类带上，万一文件被换了也能条件请求命中。
+        """
+
+        async def get_response(self, path: str, scope: Any) -> Response:
+            resp = await super().get_response(path, scope)
+            if resp.status_code in (200, 304):
+                resp.headers.setdefault("Cache-Control", _ASSETS_CACHE_CONTROL)
+            return resp
+
+    app.mount("/assets", _AssetsStaticFiles(directory=str(assets)), name="assets")
 
     @app.get("/{full_path:path}")
-    async def spa(full_path: str) -> Response:
+    async def spa(full_path: str, request: Request) -> Response:
         """History API 单页：能命中静态文件就发文件，否则发 shell。
 
         **缓存这条线踩过两次坑，所以做了三层**：
@@ -1030,23 +1044,32 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         3. ``index.html`` 里的 ``?v=__VER__`` 在发出前换成前端文件的
            **最新 mtime**：文件一改 URL 就变，浏览器不可能复用旧内容。
 
-        2026-11-26 用户就是因为"旧 HTML + 旧 JS"，把已经修好的
-        "底栏不透地图"看成"地图文字又透上来"，白排查了一轮。
+        第四层（2026-12-15）：**带当前版本号的 js/css 允许永久缓存**
+        （``immutable``）。URL 本身随文件变，浏览器下次连验证都不用发；
+        不带 ``?v=`` 或带旧版本号的请求仍回 ``no-cache`` —— 旧外壳引用的旧
+        地址必须能拿到当前文件内容，不能被"永久缓存"固化。
+
+        ``/brand/*`` 保持 ``no-cache``：用户会直接覆盖 logo 文件，刷新就得换图。
         """
         webapp = cfg.webapp_dir.resolve()
+        ver = _asset_version(webapp)
         if full_path:
             target = (webapp / full_path).resolve()
             if target.is_file() and str(target).startswith(str(webapp)):
+                headers = _NO_CACHE
+                if (
+                    target.suffix.lower() in _FRONTEND_SUFFIXES
+                    and request.query_params.get("v") == ver
+                ):
+                    headers = _IMMUTABLE
                 return FileResponse(
-                    target, media_type=_media_type(target), headers=_NO_CACHE
+                    target, media_type=_media_type(target), headers=headers
                 )
         index = webapp / "index.html"
         if not index.exists():
             raise HTTPException(status_code=503, detail="webapp_not_built")
         html = index.read_text(encoding="utf-8")
-        return HTMLResponse(
-            html.replace("__VER__", _asset_version(webapp)), headers=_NO_CACHE
-        )
+        return HTMLResponse(html.replace("__VER__", ver), headers=_NO_CACHE)
 
     return app
 
@@ -1099,6 +1122,14 @@ _ASSET_TYPES: dict[str, str] = {
 #: 而不是"不缓存"。前端没有构建步骤、文件名不带内容哈希，一旦允许浏览器
 #: 启发式复用，改完代码刷新看不到效果 —— 见 ``spa`` 的 docstring。
 _NO_CACHE = {"Cache-Control": "no-cache"}
+
+#: 带**当前**版本号的 js/css：URL 随文件内容变（``index.html`` 里的 ?v= 是
+#: 最新 mtime），可以放心让浏览器一年内不再回来验证。旧版本号/无版本号仍走
+#: ``_NO_CACHE``，避免旧外壳把旧地址固化。
+_IMMUTABLE = {"Cache-Control": "public, max-age=31536000, immutable"}
+
+#: ``/assets`` 下的文件（景点图）：文件名是源地址哈希，内容稳定，缓存 30 天。
+_ASSETS_CACHE_CONTROL = "public, max-age=2592000"
 
 #: 前端源码后缀。``index.html`` 里给它们挂 ``?v=__VER__``，发出前换成下面算的
 #: 版本号 —— 只要其中任一文件被改过，URL 就变了，浏览器只能重新下载。
