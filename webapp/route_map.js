@@ -1934,6 +1934,15 @@
     fitVisible(pts);
   }
 
+  /** 退出选中：全部段按常规样式同时显示，并把整条路线框回视野。
+   *  对应抽屉摘要行的「查看全程」——和 show() 刚画完那批数据时的状态一致。 */
+  function showAll() {
+    if (!map) return;
+    st.active = -1;
+    drawAll();
+    fitAll();
+  }
+
   function focusSegment(i) {
     var seg = st.segs[i];
     if (!map || !seg) return;
@@ -2369,6 +2378,7 @@
     focusSegment: focusSegment,
     focusStep: focusStep,
     selectOption: selectOption,
+    showAll: showAll,
     fitAll: fitAll,
 
     locate: function () {

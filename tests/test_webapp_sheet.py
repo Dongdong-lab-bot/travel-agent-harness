@@ -223,3 +223,52 @@ def test_overlay_chrome_keeps_its_order_inside_overlay():
     assert _z("#route-sheet") < _z(".route-status")
     assert _z(".route-status") < _z("#route-overlay .route-bar")
     assert _z("#route-overlay .route-bar") < _z("#route-overlay .pick-layer")
+
+# ----------------------------------------------------------------------
+# 摘要行「查看全程」：一键回到全部路段同时显示、卡片无选中
+# ----------------------------------------------------------------------
+
+
+def test_summary_has_show_all_button_for_multi_segment():
+    """「2 段」右边要有个按钮，作用等于聊天里那个查看路线的入口。
+
+    点任一卡片后只聚焦这一段（另一段压淡），想回头同时看两段的时候，
+    聊天区的「查看路线」不在眼前 —— 就地给一个。只有多段才画。
+    """
+    assert "data-show-all" in TABS
+    assert "查看全程" in TABS
+    assert "segs.length > 1" in TABS.split("var allBtn", 1)[1][:120]
+    # 必须画在非空态的摘要行里、紧跟段数 <b> 之后
+    ret = TABS.split("var allBtn", 1)[1].split("function sumText", 1)[0]
+    row = ret.split('route-sum"><b>', 1)[1]
+    assert "allBtn" in row.split("</b>", 1)[1].split("span", 1)[0]
+
+
+def test_show_all_button_clears_cards_and_map_selection():
+    """点了之后：卡片去 on、收起明细、步骤条清掉，地图回到全段同显。"""
+    block = TABS.split("function showAllSegs", 1)[1][:600]
+    assert "setOpen(c, false)" in block
+    assert 'classList.remove("on")' in block
+    assert "clearStepMarks()" in block
+    assert "RouteMap.showAll()" in block
+    # 绑定挂在重绘后的按钮上
+    assert '$("#route-overlay .seg-all")' in TABS
+    assert 'addEventListener("click", showAllSegs)' in TABS
+    # 地图侧：清 active、重画样式、框全段
+    assert "showAll: showAll" in RM
+    map_block = RM.split("function showAll()", 1)[1][:400]
+    assert "st.active = -1" in map_block
+    assert "drawAll()" in map_block
+    assert "fitAll()" in map_block
+
+
+def test_summary_button_is_not_a_drag_handle():
+    """摘要行整体是拖拽把手；按钮按下要是被当成拖拽，click 就没了。"""
+    block = TABS.split('handle.addEventListener("pointerdown"', 1)[1][:500]
+    assert 'e.target.closest("button")' in block
+
+
+def test_show_all_button_has_styles():
+    assert "#route-sheet .route-sum .seg-all" in CSS
+    assert "#route-sheet .route-sum .seg-all:hover" in CSS
+

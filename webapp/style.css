@@ -743,12 +743,28 @@ body.lb-open { overflow: hidden; }
 /* 摘要那一行也能拖 —— 20px 的把手太窄，实测很难一次抓住 */
 #route-sheet .route-sum {
   flex: 0 0 auto; padding: 0 14px 8px;
-  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  display: flex; align-items: center; justify-content: flex-start; gap: 8px;
   cursor: grab; touch-action: none; user-select: none;
 }
 #route-sheet.dragging .route-sum { cursor: grabbing; }
 #route-sheet .route-sum b { font-size: 14px; }
-#route-sheet .route-sum span { font-size: 11.5px; color: var(--muted); }
+/* 右侧摘要自己吃掉剩余宽度：多了「查看全程」按钮后，窄屏上先省略号截断它 */
+#route-sheet .route-sum span {
+  font-size: 11.5px; color: var(--muted);
+  margin-left: auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 摘要行里「查看全程」的胶囊按钮：和卡片里「重新规划」同一副轻量样式，
+   不抢「N 段」的层级，但一眼看得出能点。 */
+#route-sheet .route-sum .seg-all {
+  flex: none; height: 22px; padding: 0 10px; border-radius: 11px;
+  border: 1px solid var(--line); background: #fff; color: var(--ink-2);
+  font: inherit; font-size: 11.5px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; white-space: nowrap;
+}
+#route-sheet .route-sum .seg-all:hover {
+  border-color: var(--brand); color: var(--brand);
+}
 /* 空态：抽屉里的占位也必须是灰的。
    标题在有条目时是加粗的"路线摘要"，没有条目时它只是占位 —— 跟六个 tab 的
    `.empty-tab` 一样用 --muted，否则同一个"什么都没有"在抽屉里像个标题、

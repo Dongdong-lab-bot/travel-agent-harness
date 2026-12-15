@@ -869,9 +869,17 @@
 
     var cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
 
+    // 多段时在「N 段」旁给一个「查看全程」：点任一卡片会选中它、只框这一段
+    // （其余压淡），侧栏里那个「查看路线」入口在聊天区，用户不一定知道
+    // 还能点它把全程叫回来。这个按钮就地做同一件事。
+    var allBtn = segs.length > 1
+      ? '<button type="button" class="seg-all" data-show-all ' +
+        'title="同时显示全部路段并取消选中">查看全程</button>'
+      : "";
+
     return bar +
       '<div id="route-sheet" data-snap="half"><div class="grab"></div>' + verBarHtml() +
-      '<div class="route-sum"><b>' + esc(segs.length + " 段") + "</b>" +
+      '<div class="route-sum"><b>' + esc(segs.length + " 段") + "</b>" + allBtn +
       "<span>" + esc(detail) + "</span></div>" +
       '<div class="seg-list">' + cards + "</div></div>" +
       status;
@@ -1301,6 +1309,8 @@
         toggleSeg(Number(card.dataset.seg));
       });
     }
+    var allSegsBtn = $("#route-overlay .seg-all");
+    if (allSegsBtn) allSegsBtn.addEventListener("click", showAllSegs);
     $$("#route-overlay [data-act]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         if (!window.RouteMap) return;
@@ -1428,6 +1438,20 @@
     markCardOn(i);
     clearStepMarks();
     if (window.RouteMap) window.RouteMap.focusSegment(i);
+  }
+
+  /** 「查看全程」：全部段同时显示，所有卡片退出选中/展开态。
+   *
+   *  落地状态和刚点完聊天区「查看路线」一致（那一版本来就没有选中的段）：
+   *  地图 ``st.active=-1``、整条路线重新框进视野、卡片去高亮并收起明细。
+   */
+  function showAllSegs() {
+    $$("#route-overlay .seg-card").forEach(function (c) {
+      setOpen(c, false);
+      c.classList.remove("on");
+    });
+    clearStepMarks();
+    if (window.RouteMap) window.RouteMap.showAll();
   }
 
   /** 点明细里的某一步：卡片进入选中态 + 地图框到那一步。
@@ -1589,6 +1613,8 @@
     handles.forEach(function (handle) {
       handle.addEventListener("pointerdown", function (e) {
         if (e.button != null && e.button !== 0) return;   // 只认左键，右键菜单不拖
+        // 摘要行里的「查看全程」是按钮：按下不该启动抽屉拖拽（否则 click 被吞）
+        if (e.target.closest("button")) return;
         e.preventDefault();
         e.stopPropagation();
         dragging = true;
