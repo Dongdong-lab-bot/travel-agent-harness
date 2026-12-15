@@ -184,3 +184,42 @@ def test_composer_height_survives_a_reload():
     assert "localStorage.getItem(KEY" in APP
     # 双击把手 = 回到自动高度，给一条后悔的路
     assert 'grab.addEventListener("dblclick"' in APP
+
+
+# ----------------------------------------------------------------------
+# 层内顺序：地图标记（蓝点/序号/地名）不能画到抽屉卡片上
+# ----------------------------------------------------------------------
+
+
+def _block(sel: str) -> str:
+    return CSS.split(sel + " {", 1)[1].split("}", 1)[0]
+
+
+def _z(sel: str) -> int:
+    m = re.search(r"z-index:\s*(\d+)", _block(sel))
+    assert m, f"{sel} 必须给出具体 z-index，不能靠 DOM 顺序"
+    return int(m.group(1))
+
+
+def test_map_markers_stay_under_the_sheet():
+    """拖动地图时蓝点、途经点、地名标签不能盖在底栏卡片上。
+
+    2026-12-15 现场：抽屉与标记都在 ``#route-overlay``（自身 z-index:1200 建了
+    层叠上下文）里。蓝点有 ``z-index: 6``、pin 有 ``z-index: 4``，而抽屉是
+    ``auto`` —— 标记又是后 append 进 overlay 的，于是拖动地图时点直接画在
+    白色卡片上（截图里那个悬在空卡片里的蓝点）。抽屉必须给出比 6 更大的值。
+    """
+    sheet_z = _z("#route-sheet")
+    dot_z = _z(".me-dot")
+    pin_z = _z(".route-pin")
+    assert sheet_z > max(dot_z, pin_z), (
+        f"抽屉 z-index={sheet_z} 压不过蓝点({dot_z})/标记({pin_z})，拖动地图时会透到卡片上"
+    )
+
+
+def test_overlay_chrome_keeps_its_order_inside_overlay():
+    """overlay 内部的浮层顺序：标记 < 抽屉 < 状态条 < 工具条 < 选点层。"""
+    assert _z(".route-pin") < _z("#route-sheet")
+    assert _z("#route-sheet") < _z(".route-status")
+    assert _z(".route-status") < _z("#route-overlay .route-bar")
+    assert _z("#route-overlay .route-bar") < _z("#route-overlay .pick-layer")

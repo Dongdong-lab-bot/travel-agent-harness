@@ -623,7 +623,7 @@ body.lb-open { overflow: hidden; }
   overflow: hidden;
 }
 #route-overlay .route-bar {
-  position: absolute; top: 10px; left: 10px;
+  position: absolute; top: 10px; left: 10px; z-index: 30;
   display: flex; gap: 8px; pointer-events: auto;
 }
 #route-overlay .route-bar button {
@@ -638,7 +638,7 @@ body.lb-open { overflow: hidden; }
 /* ---- 手动选点 ----
    图钉钉在容器正中央，拖动地图时它天然不动（不需要监听移动去重算像素）。
    这就是微信「发送位置」的交互：手指停在空白处，边拖边看，松手落位。 */
-#route-overlay .pick-layer { position: absolute; inset: 0; pointer-events: none; }
+#route-overlay .pick-layer { position: absolute; inset: 0; z-index: 40; pointer-events: none; }
 #route-overlay .pick-layer[hidden] { display: none; }
 /* 极淡的暗层：把注意力收到图钉上，同时暗示"这块地图可以拖" */
 #route-overlay .pick-layer::before {
@@ -698,6 +698,11 @@ body.lb-open { overflow: hidden; }
      浏览器把它当地图之上的普通层处理，稳。 */
   transform: translateZ(0);
   isolation: isolate;
+  /* 抽屉与地图标记同处覆盖层的层叠上下文里。蓝点、序号、地名标签都是后挂
+     进来的 DOM，各自带了 4 或 6 的层级 —— 只靠"抽屉先写进 innerHTML"的
+     DOM 顺序压不住，拖动地图时点会直接画在卡片上（2026-12-15 实测）。
+     这里必须给出比它们更大的具体层级。 */
+  z-index: 10;
   /* 滚到底/顶时不要把滚动链丢给后面的地图（否则又变成"滚轮缩放地图"） */
   overscroll-behavior: contain;
 }
@@ -885,7 +890,7 @@ body.lb-open { overflow: hidden; }
 .seg-meta .leg { display: block; }
 
 .route-status {
-  position: absolute; top: 56px; left: 12px; right: 12px;
+  position: absolute; top: 56px; left: 12px; right: 12px; z-index: 25;
   background: rgba(23, 32, 46, .86); color: #fff;
   font-size: 12px; line-height: 1.5; padding: 7px 10px; border-radius: 9px;
 }
