@@ -551,6 +551,80 @@
     if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
   }
 
+  // ------------------------------------------------------------ 附带位置
+
+  /* 「用当前位置」：用户点了才随下一条消息发出去，发完即清。
+     - 定位失败（没授权 / 非 HTTPS）→ toast 说明，**不退回 IP 城市**（那是"在哪座城"）；
+     - 逆地址解析把坐标翻成「南山区科技中一路」这种能读的地名，让用户核对再发；
+     - 服务端只把它拼进发给模型的那句话，不落库、不改气泡显示（见 app/runs.py）。 */
+  var locAttach = null;
+  var locBusy = false;
+  var LOC_BTNS = [["#loc-btn", "#loc-chip"], ["#hero-loc-btn", "#hero-loc-chip"]];
+
+  function locChipText() {
+    if (!locAttach) return "";
+    var name = locAttach.label ||
+      (Number(locAttach.lat).toFixed(4) + ", " + Number(locAttach.lng).toFixed(4));
+    var acc = Math.round(Number(locAttach.accuracy) || 0);
+    return "已附带位置：" + name + (acc > 0 ? "（误差约 " + acc + " 米）" : "");
+  }
+
+  function renderLoc() {
+    LOC_BTNS.forEach(function (pair) {
+      var btn = $(pair[0]);
+      var chip = $(pair[1]);
+      if (btn) {
+        btn.classList.toggle("on", !!locAttach);
+        btn.textContent = locBusy ? "定位中…" : (locAttach ? "已用当前位置" : "用当前位置");
+        btn.disabled = locBusy;
+      }
+      if (!chip) return;
+      chip.hidden = !locAttach;
+      chip.textContent = "";
+      if (!locAttach) return;
+      chip.appendChild(document.createTextNode(locChipText()));
+      var x = document.createElement("button");
+      x.type = "button";
+      x.className = "loc-x";
+      x.title = "去掉位置";
+      x.setAttribute("aria-label", "去掉位置");
+      x.textContent = "×";
+      x.addEventListener("click", function () { locAttach = null; renderLoc(); });
+      chip.appendChild(x);
+    });
+  }
+
+  async function attachLoc() {
+    if (locBusy) return;
+    if (locAttach) { locAttach = null; renderLoc(); return; }  // 再点一次 = 取消
+    locBusy = true;
+    renderLoc();
+    try {
+      var pos = null;
+      if (window.RouteMap && window.RouteMap.ensurePos) pos = await window.RouteMap.ensurePos();
+      if (!pos) {
+        window.App.toast("拿不到定位：请在浏览器里允许位置权限（需要 HTTPS 或本机 localhost）");
+        return;
+      }
+      locAttach = {
+        lat: Number(pos.lat),
+        lng: Number(pos.lng),
+        accuracy: Number(pos.accuracy) || 0,
+        label: String(pos.label || "")
+      };
+      if (!locAttach.label) {
+        try {
+          var r = await api("/reverse_geocode?lat=" + locAttach.lat.toFixed(6) +
+            "&lng=" + locAttach.lng.toFixed(6));
+          if (r && r.ok) locAttach.label = String(r.label || r.district || r.city || "");
+        } catch (e) { /* 逆地理失败就只显示坐标，照样能发 */ }
+      }
+    } finally {
+      locBusy = false;
+      renderLoc();
+    }
+  }
+
   // ------------------------------------------------------------ 发送
 
   async function send(text) {
@@ -569,10 +643,20 @@
     scrollBottom(true);
 
     try {
+      var payload = { text: text };
+      if (locAttach) {
+        payload.location = {
+          lat: locAttach.lat,
+          lng: locAttach.lng,
+          accuracy: locAttach.accuracy || 0
+        };
+      }
       var res = await api("/conversations/" + S.currentId + "/messages", {
         method: "POST",
-        body: { text: text },
+        body: payload,
       });
+      // 位置只跟这一条走：服务端收下就清掉，别让下一句又被自动带上
+      if (locAttach) { locAttach = null; renderLoc(); }
       // **把本地气泡换成服务器的消息**：服务端已经落库了这一条，占位气泡留着
       // 就会和 GET / 轮询回来的同一句话叠成两条（用户看到自己的问题出现了两次）。
       adoptLocal(localId, res.user_message_id);
@@ -677,6 +761,13 @@
     });
     $("#chat-stop").addEventListener("click", stop);
 
+    // 首页与对话输入区各有一个「用当前位置」，共用同一份 locAttach
+    LOC_BTNS.forEach(function (pair) {
+      var b = $(pair[0]);
+      if (b) b.addEventListener("click", attachLoc);
+    });
+    renderLoc();
+
     $("#messages").addEventListener("scroll", function () {
       var box = $("#messages");
       stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
@@ -703,6 +794,7 @@
     stop: stop,
     renderMessages: renderMessages,
     scrollBottom: scrollBottom,
+    attachLoc: attachLoc,
   };
 
   document.addEventListener("DOMContentLoaded", init);

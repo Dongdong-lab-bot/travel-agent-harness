@@ -39,6 +39,10 @@
           <h1 class="home-hello" id="home-hello">你好呀</h1>
           <p class="home-sub" id="home-sub">想去哪儿？说一句就行。</p>
 
+          <div class="loc-bar">
+            <button class="loc-btn" id="hero-loc-btn" type="button">用当前位置</button>
+            <span class="loc-chip" id="hero-loc-chip" hidden></span>
+          </div>
           <div class="hero-composer">
             <textarea id="hero-input" rows="1" placeholder="例如：深圳周末两天，带爸妈，预算 2000"></textarea>
             <button class="btn-send" id="hero-send">出发</button>
@@ -78,6 +82,10 @@
 
         <div id="composer">
           <div class="composer-grab" id="composer-grab" title="拖动调整输入框高度（双击恢复自动高度）" aria-hidden="true"></div>
+          <div class="loc-bar">
+            <button class="loc-btn" id="loc-btn" type="button">用当前位置</button>
+            <span class="loc-chip" id="loc-chip" hidden></span>
+          </div>
           <div class="composer-inner">
             <textarea id="chat-input" rows="1" placeholder="说一句，比如「这个湖多给几个角度」"></textarea>
             <button class="btn-stop" id="chat-stop" title="停止本轮">停止</button>

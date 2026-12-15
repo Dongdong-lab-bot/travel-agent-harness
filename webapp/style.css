@@ -504,6 +504,33 @@ body.lb-open { overflow: hidden; }
 .btn-stop:hover { border-color: var(--danger); color: var(--danger); }
 .hint-line { max-width: 760px; margin: 6px auto 0; font-size: 11.5px; color: var(--muted); }
 
+/* 「用当前位置」：按钮 + 已附带位置的胶囊（首页与对话输入区共用）。
+   胶囊里的 × 去掉位置；默认 hidden，.loc-chip[hidden] 必须显式 display:none，
+   否则 inline-flex 会盖掉浏览器的 [hidden] 规则，一进页面就露出空胶囊。 */
+.loc-bar {
+  max-width: 760px; margin: 0 auto 8px; display: flex; flex-wrap: wrap;
+  align-items: center; gap: 8px;
+}
+.loc-btn {
+  border: 1px solid var(--line); background: var(--panel); border-radius: 999px;
+  padding: 4px 12px; font-size: 12.5px; color: var(--ink-2); cursor: pointer;
+}
+.loc-btn:hover { border-color: var(--brand); color: var(--brand); }
+.loc-btn.on { background: var(--brand-soft); border-color: var(--brand); color: var(--brand); }
+.loc-btn:disabled { opacity: .6; cursor: default; }
+.loc-chip {
+  display: inline-flex; align-items: center; gap: 2px; max-width: 100%;
+  background: var(--brand-soft); color: var(--brand); border-radius: 999px;
+  padding: 3px 4px 3px 11px; font-size: 12px; line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.loc-chip[hidden] { display: none; }
+.loc-chip .loc-x {
+  border: 0; background: transparent; color: inherit; cursor: pointer;
+  font-size: 15px; line-height: 1; padding: 0 5px;
+}
+.loc-chip .loc-x:hover { color: var(--danger); }
+
 /* ---------------- 选项卡面板 ---------------- */
 
 #panel {

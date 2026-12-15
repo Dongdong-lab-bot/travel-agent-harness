@@ -903,6 +903,57 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* 「用当前位置」按钮                                                   */
+  /* ------------------------------------------------------------------ */
+
+  /** 只问浏览器要一次定位 —— 不依赖地图实例（首页还没有地图也能用）。
+   *  失败 / 拒绝授权 / 非 HTTPS（此时浏览器直接走 error）一律 resolve(null)：
+   *  **绝不退回 IP 或城市中心**，那是"你在哪座城"，不是"你在哪"。 */
+  function geoOnly() {
+    if (!navigator.geolocation) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      navigator.geolocation.getCurrentPosition(
+        function (pos) {
+          var g = wgs84ToGcj02(pos.coords.longitude, pos.coords.latitude);
+          resolve({
+            lat: g.lat,
+            lng: g.lng,
+            accuracy: pos.coords.accuracy || 0,
+            source: "gps",
+            label: ""
+          });
+        },
+        function () { resolve(null); },
+        { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+      );
+    });
+  }
+
+  /** 现在**确定**知道的位置：手动选的点，或真正成功过的浏览器定位。
+   *  IP / 城市中心兜底的 me.bd 不算 —— 那种精度几十公里，当"我在哪"会误导。 */
+  function currentPos() {
+    if (!me.bd) return null;
+    if (me.manual) {
+      return { lat: me.bd.lat, lng: me.bd.lng, accuracy: 0, source: "manual", label: me.label || "" };
+    }
+    if (me.precise) {
+      return { lat: me.bd.lat, lng: me.bd.lng, accuracy: me.accuracy || 0, source: "gps", label: "" };
+    }
+    return null;
+  }
+
+  /** 给对话里的「用当前位置」按钮用：返回真实位置；拿不到返回 null。
+   *  地图已就绪就走 locate()（顺手把蓝点也画上）；还没建地图（首页）就直接问浏览器。 */
+  function ensurePos() {
+    var known = currentPos();
+    if (known) return Promise.resolve(known);
+    if (map) {
+      return locate(true).then(function () { return currentPos(); });
+    }
+    return geoOnly();
+  }
+
+  /* ------------------------------------------------------------------ */
   /* 绘制                                                                */
   /* ------------------------------------------------------------------ */
 
@@ -2341,6 +2392,9 @@
         ? { lat: me.bd.lat, lng: me.bd.lng, label: me.label || "" }
         : null;
     },
+
+    /** 「用当前位置」按钮：拿到真实位置（浏览器定位或手动选点）才返回，拿不到 null。 */
+    ensurePos: ensurePos,
 
     /** 抽屉高度变化：只改视野留白，不动容器尺寸（resize 会造成抖动） */
     setBottomInset: function (px) {

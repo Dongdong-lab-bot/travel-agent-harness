@@ -65,8 +65,23 @@ class LoginBody(BaseModel):
     password: str = Field(min_length=1, max_length=200)
 
 
+class AskLocation(BaseModel):
+    """用户点「用当前位置」时随消息带上来的浏览器定位（GCJ-02）。
+
+    是可选的：不点按钮就不带，后端完全按旧行为处理。坐标范围在模型层校验，
+    越界直接 422 —— 别让一条脏数据流到逆地理和提示词里。
+    """
+
+    lat: float = Field(ge=-90.0, le=90.0)
+    lng: float = Field(ge=-180.0, le=180.0)
+    #: 定位精度（米）。0 表示前端不知道；浏览器给的半径，只用来让模型说"大约"。
+    accuracy: float = Field(0.0, ge=0.0, le=100000.0)
+
+
 class AskBody(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
+    #: 可选：本轮附带的当前位置。**只影响发给模型的那句话，不进库、不改消息显示**。
+    location: AskLocation | None = None
 
 
 class RenameBody(BaseModel):
@@ -650,7 +665,30 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if conv["title"] in ("新对话", "", None):
             store.rename_conversation(uid, conversation_id, store.title_from_text(text))
 
-        result = manager.start(uid, conversation_id, text)
+        # 「用当前位置」：把坐标翻成能读的地名再交给模型。逆地理走 geocoder 池
+        # （6000/日，按 4 位小数缓存），失败就不带地名 —— 坐标本身仍然有用。
+        location = None
+        if body.location is not None:
+            lat, lng = body.location.lat, body.location.lng
+            try:
+                rev = await asyncio.to_thread(mapview.reverse_point, lat, lng)
+            except Exception:  # noqa: BLE001 —— 逆地理失败不能挡住对话
+                rev = {}
+            label = ""
+            if isinstance(rev, dict) and rev.get("ok"):
+                label = str(rev.get("label") or "").strip()
+                if not label:
+                    label = "".join(
+                        str(rev.get(k) or "").strip() for k in ("province", "city", "district")
+                    )
+            location = {
+                "lat": lat,
+                "lng": lng,
+                "accuracy": body.location.accuracy,
+                "label": label,
+            }
+
+        result = manager.start(uid, conversation_id, text, location=location)
         return {"ok": True, **result}
 
     @app.post("/api/conversations/{conversation_id}/stop")

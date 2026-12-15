@@ -55,6 +55,49 @@ class Busy(Exception):
     """同一会话已有 run 在跑。"""
 
 
+def _location_note(location: dict[str, Any] | None) -> str:
+    """把前端带上来的定位翻成一句**只给模型看**的附言。
+
+    2026-12-15 加：用户点「用当前位置」后，浏览器定位随消息 POST 上来。
+    这里不直接改库里的消息，也不改界面显示 —— 位置是"此刻"的信息：
+    刷新后这条消息还是用户原话，下一轮不带就自然失效，不会被当成长久记忆。
+    坐标已在前端转成 GCJ-02（与腾讯地图同源），逆地址解析在 api 层做过。
+    """
+    if not location:
+        return ""
+    try:
+        lat = float(location.get("lat"))
+        lng = float(location.get("lng"))
+    except (TypeError, ValueError):
+        return ""
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return ""
+    try:
+        acc = int(round(float(location.get("accuracy") or 0)))
+    except (TypeError, ValueError):
+        acc = 0
+    # 地名来自逆地理接口，可能夹换行或超长；压成一行并截断，别把提示词撑歪
+    label = " ".join(str(location.get("label") or "").split())[:80]
+
+    bits = [f"纬度 {lat:.5f}、经度 {lng:.5f}（GCJ-02，与腾讯地图同源）"]
+    if label:
+        bits.append(f"逆地址解析为「{label}」")
+    if acc > 0:
+        bits.append(f"定位误差约 {acc} 米")
+    return (
+        "\n\n[本条消息附带位置] 用户点了「用当前位置」，把浏览器定位随这条消息带上了："
+        + "；".join(bits)
+        + "。用户问「我在哪 / 从我这出发 / 附近有什么 / 怎么过去」时，"
+          "请把它当作他的当前位置并结合地名确认；用户另外说了出发地时，以用户说的为准。"
+          "不要原样念出经纬度。"
+    )
+
+
+def _with_location(text: str, location: dict[str, Any] | None) -> str:
+    """发给模型的用户消息 = 用户原话 + 位置附言（没有位置就原样）。"""
+    return text + _location_note(location)
+
+
 @dataclass
 class Run:
     run_id: str
@@ -150,8 +193,18 @@ class RunManager:
     # 启动 / 停止
     # ------------------------------------------------------------------ #
 
-    def start(self, user_id: str, conversation_id: str, text: str) -> dict[str, Any]:
-        """写两条消息、起一个线程，立刻返回。真正的答案靠 SSE 送。"""
+    def start(
+        self,
+        user_id: str,
+        conversation_id: str,
+        text: str,
+        location: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """写两条消息、起一个线程，立刻返回。真正的答案靠 SSE 送。
+
+        ``location``：本轮可选的位置（见 ``_location_note``）。**只拼进发给
+        模型的那句话**；入库与界面仍然是用户原话，记忆抽取也只读原话。
+        """
         if not self.ready:
             raise RuntimeError("RunManager 未初始化：先调用 configure()")
 
@@ -199,7 +252,7 @@ class RunManager:
 
         threading.Thread(
             target=self._worker,
-            args=(run, harness, text),
+            args=(run, harness, _with_location(text, location), text),
             name=f"run-{run.run_id}",
             daemon=True,
         ).start()
@@ -248,7 +301,8 @@ class RunManager:
     # 内部：跑
     # ------------------------------------------------------------------ #
 
-    def _worker(self, run: Run, harness: AgentHarness, text: str) -> None:
+    def _worker(self, run: Run, harness: AgentHarness, prompt: str, text: str) -> None:
+        """``prompt`` = 发给模型的消息（可能带位置附言）；``text`` = 用户原话。"""
         bus = EventBus()
         bus.subscribe(self._make_handler(run))
         harness.bus = bus
@@ -258,7 +312,7 @@ class RunManager:
         answer = ""
         error = ""
         try:
-            answer = harness.run(text)
+            answer = harness.run(prompt)
         except Exception as exc:  # noqa: BLE001 —— 绝不能让线程静默死掉
             error = f"{type(exc).__name__}: {exc}"
         finally:

@@ -839,3 +839,89 @@ def test_replan_is_scoped_to_the_owner(client):
         json={"origin": "A", "destination": "B"},
     )
     assert res.status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# 「用当前位置」：随消息带上的可选定位
+# --------------------------------------------------------------------------- #
+
+
+def test_ask_forwards_location_with_reverse_geocoded_label(client, monkeypatch):
+    """点「用当前位置」发的那条消息：坐标翻成地名后交给 run，正文仍是原话。"""
+    from app import mapview
+
+    seen = {}
+    monkeypatch.setattr(
+        mapview,
+        "reverse_point",
+        lambda lat, lng: {"ok": True, "label": "南山区科技中一路"},
+    )
+
+    def fake_start(user_id, conversation_id, text, location=None):
+        seen.update(text=text, location=location)
+        return {"run_id": "r_loc", "user_message_id": "m_u", "assistant_message_id": "m_a"}
+
+    monkeypatch.setattr(manager, "start", fake_start)
+    conv = _new_conv(client)
+
+    res = client.post(
+        f"/api/conversations/{conv['id']}/messages",
+        json={"text": "我在哪", "location": {"lat": 22.5345, "lng": 113.9381, "accuracy": 35}},
+    )
+    assert res.status_code == 202
+    assert seen["text"] == "我在哪"
+    assert seen["location"] == {
+        "lat": 22.5345,
+        "lng": 113.9381,
+        "accuracy": 35.0,
+        "label": "南山区科技中一路",
+    }
+
+
+def test_ask_without_location_passes_none(client, monkeypatch):
+    """不点按钮 = 旧行为，location 是 None。"""
+    seen = {}
+
+    def fake_start(user_id, conversation_id, text, location=None):
+        seen.update(location=location)
+        return {"run_id": "r_no", "user_message_id": "m_u", "assistant_message_id": "m_a"}
+
+    monkeypatch.setattr(manager, "start", fake_start)
+    conv = _new_conv(client)
+
+    res = client.post(f"/api/conversations/{conv['id']}/messages", json={"text": "你好"})
+    assert res.status_code == 202
+    assert seen["location"] is None
+
+
+def test_ask_rejects_out_of_range_location(client):
+    """脏坐标不流到逆地理和提示词里：模型层直接 422。"""
+    conv = _new_conv(client)
+    res = client.post(
+        f"/api/conversations/{conv['id']}/messages",
+        json={"text": "我在哪", "location": {"lat": 999, "lng": 113.9}},
+    )
+    assert res.status_code == 422
+
+
+def test_ask_survives_reverse_geocode_failure(client, monkeypatch):
+    """逆地理挂了也不能挡住消息：没地名就只带坐标。"""
+    from app import mapview
+
+    monkeypatch.setattr(mapview, "reverse_point", lambda lat, lng: {"ok": False, "reason": "no_key"})
+    seen = {}
+
+    def fake_start(user_id, conversation_id, text, location=None):
+        seen.update(location=location)
+        return {"run_id": "r_rev", "user_message_id": "m_u", "assistant_message_id": "m_a"}
+
+    monkeypatch.setattr(manager, "start", fake_start)
+    conv = _new_conv(client)
+
+    res = client.post(
+        f"/api/conversations/{conv['id']}/messages",
+        json={"text": "附近有什么", "location": {"lat": 22.53, "lng": 113.94}},
+    )
+    assert res.status_code == 202
+    assert seen["location"]["label"] == ""
+    assert seen["location"]["lat"] == 22.53
