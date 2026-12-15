@@ -272,3 +272,14 @@ def test_show_all_button_has_styles():
     assert "#route-sheet .route-sum .seg-all" in CSS
     assert "#route-sheet .route-sum .seg-all:hover" in CSS
 
+
+
+# ----------------------------------------------------------------------
+# 来源页不递归触发自身（2026-12-15 浏览器实测：一次点击刷出 240+ 请求）
+# ----------------------------------------------------------------------
+
+
+def test_sources_tab_does_not_retrigger_itself():
+    """renderSourcesTab -> showSources -> setTab("sources") -> renderTab 是死循环。"""
+    show = TABS.split("async function showSources", 1)[1].split("function renderSourcesTab", 1)[0]
+    assert 'if (S.tab !== "sources") setTab("sources")' in show

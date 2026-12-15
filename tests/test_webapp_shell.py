@@ -203,9 +203,10 @@ def test_opening_paints_photos_and_panel_from_the_same_bundle():
 
 def test_reply_done_refreshes_with_one_bundle_request():
     """回复结束后的刷新也不再分别 loadPhotos/loadRouteVer/Tabs.load 连发。"""
-    done = _fn(CHAT_SRC, "onDone", "  async function refreshTitle")
+    done = _fn(CHAT_SRC, "onDone", "  // ------------------------------------------------------------ 轮询兜底")
     assert "refreshAfterRun(S.currentId)" in done
     assert "loadPhotos" not in done and "loadRouteVer" not in done
+    assert "refreshTitle" not in done
     refresh = _fn(CHAT_SRC, "refreshAfterRun", "  /** 产物里、但**正文没贴**的图")
     assert '"/opening"' in refresh
     assert "applyPhotos" in refresh and "applyVersions" in refresh
@@ -622,3 +623,38 @@ def test_route_segments_read_the_missing_marker_and_the_date():
     """前端要能分清"这次没存下"与"老产物" —— 判据就是这两个字段。"""
     assert "geomMissing: p.geometry_missing === true" in TABS
     assert "artAt: Number(art.created_at) || 0" in TABS
+
+
+# ----------------------------------------------------------------------
+# 点击即时反馈（2026-12-15）
+# ----------------------------------------------------------------------
+
+
+def test_open_paints_placeholder_before_awaiting_the_bundle():
+    """点击会话到接口返回之间，旧面板不能还挂在那儿。
+
+    顺序必须是：先 reset 面板 + 放骨架 → 再 await /opening。反过来（等数据回来
+    才清屏）在 400ms RTT 线路上就是"点了没反应"。
+    """
+    open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
+    fetch_at = open_inner.index('api("/conversations/" + id + "/opening")')
+    reset_at = open_inner.index("Tabs.reset(id)")
+    skel_at = open_inner.index("openingSkeleton()")
+    assert reset_at < fetch_at and skel_at < fetch_at
+    # 早期清理后，数据到达时不再 reset 一次（那会把刚渲染的占位/面板状态清掉）
+    assert open_inner.count("Tabs.reset(") == 1
+    # 标题先用侧栏里已知的，不必等接口
+    assert "earlyTitle" in open_inner
+    # 面板也有加载提示，不会一闪"还没有行程"
+    assert "正在加载…" in open_inner
+
+
+def test_late_open_response_cannot_overwrite_the_newer_conversation():
+    open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
+    assert open_inner.count("S.currentId !== id") >= 1
+
+
+def test_loading_skeleton_is_styled():
+    assert ".open-skeleton" in CSS
+    assert "@keyframes sk-shimmer" in CSS
+    assert "prefers-reduced-motion" in CSS

@@ -558,6 +558,21 @@ body.lb-open { overflow: hidden; }
 #panel-body.map-mode #tab-body { display: none; }
 .empty-tab { color: var(--muted); font-size: 13.5px; text-align: center; padding: 40px 10px; }
 
+/* 打开会话的占位骨架（2026-12-15）：点击瞬间出现，聚合接口回来后被整块替换 */
+.open-skeleton { max-width: 760px; margin: 26px auto 0; padding: 0 6px; }
+.open-skeleton i {
+  display: block; height: 13px; border-radius: 7px; margin-bottom: 14px;
+  background: linear-gradient(90deg, var(--line) 25%, #f3f6fa 37%, var(--line) 63%);
+  background-size: 400% 100%;
+  animation: sk-shimmer 1.3s ease infinite;
+}
+.open-skeleton i:nth-child(1) { width: 42%; height: 18px; margin-bottom: 20px; }
+.open-skeleton i:nth-child(2) { width: 88%; }
+.open-skeleton i:nth-child(3) { width: 72%; }
+.open-skeleton i:nth-child(4) { width: 80%; }
+@keyframes sk-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) { .open-skeleton i { animation: none; } }
+
 .itin-day { margin-bottom: 18px; }
 .itin-day h4 { margin: 0 0 8px; font-size: 13.5px; }
 .itin-slot { display: flex; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--line); }

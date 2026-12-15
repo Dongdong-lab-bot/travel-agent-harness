@@ -81,6 +81,21 @@
     S.currentId = id;
     window.App.markActiveConv();
 
+    // 点击瞬间就先切过去：清掉右侧面板/地图/抽屉，标题先用侧栏里的，消息区放
+    // 骨架。否则请求在路上这几百毫秒里，右边还挂着上一条会话的路线、消息还是
+    // 旧的，观感就是"点了没反应"。数据回来后整块替换；失败仍 toast + 回首页。
+    window.Tabs.reset(id);
+    var earlyConv = null;
+    (S.convs || []).forEach(function (c) {
+      if (c.id === id) earlyConv = c;
+    });
+    var earlyTitle = (earlyConv && earlyConv.title) || "对话";
+    if ($("#chat-title")) $("#chat-title").textContent = earlyTitle;
+    document.title = earlyTitle + " · 旅小游";
+    if ($("#messages")) $("#messages").innerHTML = openingSkeleton();
+    if ($("#tab-body")) $("#tab-body").innerHTML = '<div class="empty-tab">正在加载…</div>';
+    setState("加载中", false);
+
     // **一个请求拿全**。以前这里串了 6~7 轮 GET（会话详情、图片列表、版本表、
     // 图片产物、产物列表、最新各产物、路线产物），每轮至少一个 RTT；在跨境/
     // 弱网线路上点开一个会话要等好几秒。服务端 /opening 一次返回聊天区和
@@ -124,7 +139,6 @@
     applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
     var routeVers = applyVersions(pack.route_versions || []);
     renderMessages();
-    window.Tabs.reset(convId);
     scrollBottom(true);
 
     connectStream(id, S.running);
@@ -205,10 +219,28 @@
       return;
     }
     if (S.currentId !== convId) return;
+    var conv = pack.conversation || {};
+    if (conv.title) {
+      var el = $("#chat-title");
+      if (el) el.textContent = conv.title;
+      document.title = conv.title + " · 旅小游";
+      (S.convs || []).forEach(function (c) {
+        if (c.id === conv.id) c.title = conv.title;
+      });
+      window.App.markActiveConv();
+    }
     applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
     var vers = applyVersions(pack.route_versions || []);
     renderMessages();
     await window.Tabs.load(convId, vers, pack.artifacts);
+  }
+
+  /** 点击会话后、聚合接口返回前的占位：让"点了"立刻有反馈（见 style.css .open-skeleton）。 */
+  function openingSkeleton() {
+    return (
+      '<div class="open-skeleton" id="open-loading" aria-hidden="true">' +
+      "<i></i><i></i><i></i><i></i></div>"
+    );
   }
 
   /** 产物里、但**正文没贴**的图，收进图集。贴过的不能再补一遍。 */
@@ -506,29 +538,14 @@
       });
     }
     steps = [];
-    refreshTitle();
     setState("已就绪", true);
     renderMessages();
     // 产物在 message_done 之前已经入库（runs.py 的顺序）：用聚合接口补一次
-    // 图带、版本表和右侧面板 —— 一个请求，不再分别拉 photos / 版本表 / 产物列表。
+    // 图带、版本表、标题和右侧面板 —— 一个请求，不再分别拉 photos / 版本表 /
+    // 产物列表 / 会话标题。
     refreshAfterRun(S.currentId);
     window.App.loadConvs();
     scrollBottom();
-  }
-
-  async function refreshTitle() {
-    if (!S.currentId) return;
-    try {
-      var conv = await api("/conversations/" + S.currentId);
-      var title = conv.title || "对话";
-      var el = $("#chat-title");
-      if (el) el.textContent = title;
-      document.title = title + " · 旅小游";
-      window.App.S.convs.forEach(function (c) {
-        if (c.id === conv.id) c.title = title;
-      });
-      window.App.markActiveConv();
-    } catch (e) { /* 标题同步失败不重要 */ }
   }
 
   // ------------------------------------------------------------ 轮询兜底

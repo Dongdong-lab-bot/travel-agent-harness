@@ -1822,7 +1822,10 @@
   }
 
   async function showSources(messageId) {
-    setTab("sources");
+    // 已经在"来源"页就不要再 setTab：setTab → renderTab → renderSourcesTab，
+    // 而 currentSources 还没回来时 renderSourcesTab 又会调 showSources ——
+    // 会同步递归、刷出几百个 citations 请求（2026-12-15 浏览器实测）。
+    if (S.tab !== "sources") setTab("sources");
     var mid = messageId || (latestAssistantMessage() || {}).id;
     if (!mid) {
       $("#tab-body").innerHTML = empty("这一段对话还没有可查的来源。");
