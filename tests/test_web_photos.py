@@ -31,6 +31,7 @@ PHOTO_TAGS = {
 #: conftest 的 autouse 夹具会把 ``find_photos`` 换成空实现（防联网）。
 #: 这里留一份原函数，给"要验证真实逻辑"的用例装回去。
 _REAL_FIND_PHOTOS = _webimg.find_photos
+_REAL_STATIC_PAGE_IMAGES = _webimg._static_page_images
 
 
 @pytest.fixture
@@ -1346,3 +1347,94 @@ def test_a_library_homepage_is_kept_when_its_title_is_the_scene(monkeypatch):
         roots=["sztu.edu.cn"],
     )
     assert pages == ["https://lib.sztu.edu.cn/"]
+
+
+# --------------------------------------------------------------------------- #
+# 2026-12-16：静态抓图往下探正文图；标题/锚点认地名变体
+# --------------------------------------------------------------------------- #
+
+
+def test_template_images_are_skipped_but_normal_article_images_are_kept():
+    assert _webimg._skipped_url("http://cgj.sz.gov.cn/images/index20230710_1.png")
+    assert _webimg._skipped_url("https://x.gov.cn/static/index_2.jpg")
+    assert not _webimg._skipped_url("https://x.gov.cn/upload/index_photo_1.jpg")
+    assert not _webimg._skipped_url("https://x.gov.cn/upload/photo_1.jpg")
+
+
+def test_static_page_images_probe_past_icons_and_template_to_reach_body(monkeypatch):
+    """前 6 张全是小图标与站点模板图时，正文图仍要被探到（最多探 24 个）。"""
+    icons = "".join(f'<img src="/static/tiny{i}.png">' for i in range(8))
+    template = '<img src="/images/index20230710_1.png">'
+    body = "".join(f'<img src="/upload/photo{i}.jpg">' for i in range(1, 9))
+    html = f"<html><body>{icons}{template}{body}</body></html>"
+
+    class _Resp:
+        status_code = 200
+        apparent_encoding = "utf-8"
+        text = html
+
+    class _Session:
+        def get(self, url, timeout=None):
+            return _Resp()
+
+    probed: list[str] = []
+
+    def fake_probe(http, url):
+        probed.append(url)
+        if "tiny" in url:
+            return 32, 32
+        if "index20230710" in url:
+            return 1920, 1021
+        return 1600, 900
+
+    monkeypatch.setattr(_webimg, "build_session", lambda: _Session())
+    monkeypatch.setattr(_webimg, "_probe_image_size", fake_probe)
+    monkeypatch.setattr(_webimg, "_static_page_images", _REAL_STATIC_PAGE_IMAGES)
+
+    images, error = _webimg._static_page_images("https://cgj.sz.gov.cn/x/sm.html")
+    assert error == ""
+    srcs = [item["src"] for item in images]
+    assert "https://cgj.sz.gov.cn/upload/photo1.jpg" in srcs
+    assert len(images) == _webimg._STATIC_PHOTO_TARGET
+    assert all("tiny" not in src and "index20230710" not in src for src in srcs)
+    assert not any("index20230710" in url for url in probed), "模板图在解析阶段就该被跳过"
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "expected"),
+    [
+        ("漫步坪山河湿地", "坪山河湿地公园", True),
+        ("坪山河公园游记", "坪山河湿地公园", True),
+        ("坪山河湿地", "坪山河公园", True),
+        ("深圳湾骑行攻略", "深圳湾公园", True),
+        ("聚龙山徒步路线", "聚龙山生态公园", True),
+        ("深圳自由行旅游攻略", "深圳大学图书馆", False),
+        ("别处的公园", "坪山河湿地公园", False),
+    ],
+)
+def test_relevant_accepts_stripped_place_variants(text, name, expected):
+    assert _webimg._relevant(text, name) is expected
+
+
+def test_city_anchor_can_be_satisfied_by_the_place_stem():
+    assert _webimg._anchor_ok("漫步坪山河湿地", ["深圳"], name="坪山河湿地公园")
+    assert not _webimg._anchor_ok("漫步别处湿地", ["深圳"], name="坪山河湿地公园")
+    # 未剥通名的普通名称不放宽：断桥残雪仍要带杭州
+    assert not _webimg._anchor_ok("断桥残雪", ["杭州"], name="断桥残雪")
+
+
+def test_page_matches_and_pick_accept_variant_title_without_city():
+    assert _webimg._page_matches(
+        "漫步坪山河湿地 实拍图", "坪山河湿地公园", anchor=["深圳"]
+    )
+    items = [
+        {
+            "src": "https://cdn.example.com/psh.jpg",
+            "title": "漫步坪山河湿地 实拍图",
+            "page": "https://news.example.com/psh",
+        }
+    ]
+    picked = _webimg.pick_search_results(
+        items, "坪山河湿地公园", "深圳", anchor=["深圳"]
+    )
+    assert [item["src"] for item in picked] == ["https://cdn.example.com/psh.jpg"]

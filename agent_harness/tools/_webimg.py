@@ -36,6 +36,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -199,6 +200,24 @@ _HARD_SKIP_HOSTS = (
 #: 给链接是另一件事（见 ``_page_kind``）。
 _SKIP_HOST_HINTS = _NO_FETCH_HOSTS + _HARD_SKIP_HOSTS
 
+#: 站点**版式模板图**（2026-12-16 实测）：政务/门户站的 ``/images/index20230710_1.png``
+#: 是页面装饰，1920×1021 过得了尺寸闸，却会挤占正文图名额、还要白跑一次视觉判定。
+#: 只认"放在静态资源目录里、文件名以 index 开头且带编号"的图片，不碰正文图片。
+_TEMPLATE_IMAGE_DIRS = ("images", "img", "static", "skin", "templets", "templates", "tpl")
+_TEMPLATE_IMAGE_PATH = re.compile(
+    r"^index[0-9a-z_-]*\d+\.(?:png|jpe?g|webp|gif)$", re.IGNORECASE
+)
+
+
+def _template_image_url(url: str) -> bool:
+    path = (urlsplit(url).path or "").lower()
+    if not path:
+        return False
+    parts = [part for part in path.split("/") if part]
+    if len(parts) < 2 or parts[-2] not in _TEMPLATE_IMAGE_DIRS:
+        return False
+    return bool(_TEMPLATE_IMAGE_PATH.match(parts[-1]))
+
 
 def _host(url: str) -> str:
     try:
@@ -228,6 +247,8 @@ def _skipped_url(url: str) -> bool:
     if any(hint in low for hint in _SKIP_URL_HINTS):
         return True
     if _gif_url(low):
+        return True
+    if _template_image_url(low):
         return True
     host = _host(url)
     return any(host == h or host.endswith("." + h) or h in host for h in _SKIP_HOST_HINTS)
@@ -318,15 +339,84 @@ def _name_hits(text: str, name: str) -> int:
     return best
 
 
+def _place_stem(name: str) -> str:
+    """剥掉通名后的「地名主干」：``坪山河湿地公园`` → ``坪山河``。
+
+    2026-12-16 用户反馈：同一片地方在标题里写法不一（坪山河公园 / 坪山河湿地公园 /
+    坪山河湿地），硬要求 4 字连续命中会把它们互相判成"不沾边"。只剥**结尾的通名**
+    （公园/湿地/生态/森林/景区…），不碰中间的专名；剥到 2 字以内就停 ——
+    2 字主干（深圳/南山）太泛，宁可收紧。
+    """
+    text = _norm_name(name)
+    changed = True
+    while changed and len(text) > 2:
+        changed = False
+        for word in _PLACE_GENERIC_SUFFIXES:
+            if text.endswith(word) and len(text) > len(word):
+                text = text[: -len(word)]
+                changed = True
+                break
+    return text
+
+
+#: 结尾可剥的通名。只用于**网页标题/正文的相关性判据**（``_relevant`` /
+#: ``_page_matches`` / 锚点），不用于高德 POI 的硬校验 ``name_matches`` ——
+#: 那条仍坚持"湿地 ≠ 生态"，因为换错 POI 会直接发成另一处的照片。
+_PLACE_GENERIC_SUFFIXES: tuple[str, ...] = tuple(
+    sorted(
+        (
+            "生态",
+            "国家",
+            "级",
+            "风景",
+            "名胜",
+            "旅游",
+            "度假",
+            "自然",
+            "保护",
+            "示范",
+            "城市",
+            "主题",
+            "文化",
+            "湿地",
+            "森林",
+            "公园",
+            "景区",
+            "风景区",
+            "旅游区",
+            "度假区",
+            "保护区",
+            "示范区",
+            "游览区",
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def _stem_in(text: str, name: str) -> bool:
+    """``text`` 里有没有出现 ``name`` 的**变体主干**（必须真的剥掉了词、且 ≥3 字）。"""
+    stem = _place_stem(name)
+    if len(stem) < 3 or stem == _norm_name(name):
+        return False
+    return stem in _norm_name(text)
+
+
 def _relevant(text: str, name: str) -> bool:
     """标题/页面地址是不是**说人话地**提到了这个地点。
 
     门槛取 ``min(4, len(name))``：名字够长要求 4 字连上，短名字（``陆佑堂``）
     要求整串。够严才挡得住"只要沾上城市名就算数"的泛泛结果。
+
+    2026-12-16 起补一条**变体主干**：带通名的名字先剥掉尾部的公园/湿地/生态/
+    森林/景区等，主干 ≥3 字且出现就算沾边（坪山河公园 / 坪山河湿地公园互认）。
     """
     if not name:
         return True
-    return _name_hits(text, name) >= min(4, len(name))
+    if _name_hits(text, name) >= min(4, len(name)):
+        return True
+    return _stem_in(text, name)
 
 
 #: 比对名字时要先去掉的标点。高德 POI 名里括号、中点是常态：
@@ -396,7 +486,7 @@ def name_matches(text: str, name: str) -> bool:
     说没找到"，也不能再出一张错图。
 
     第三条通道（2026-12-16 补）：**同点位简写**。名称/POI 里常多写或少写
-    "生态/国家/级/风景/名胜"这类修饰词（「聚龙山生态公园」↔「聚龙山公园」），
+    "生态/国家/级/风景/名胜"这类修饰词（「聚龙山生态公园」/「聚龙山公园」），
     去掉这些词后两边完全相同、且剩余 ≥3 字，就当作同一个点位。只剥固定白名单，
     不做任意子序列匹配 —— 否则「聚龙山湿地公园」会被错认成「聚龙山生态公园」。
     """
@@ -501,7 +591,7 @@ def pick_search_results(
         # 父锚点与城市不同：城市是"加分"，锚点是"**采纳资格**"。同名观光点
         # （断桥、观景台、玻璃栈道）在别的城市一样有图，标题里没有父景点名就
         # 根本分不出是哪一个 —— 那种图宁可不要。
-        in_anchor = 1 if (anchor and _anchor_ok(text, anchor)) else 0
+        in_anchor = 1 if (anchor and _anchor_ok(text, anchor, name)) else 0
         scored.append((-in_anchor, -in_city, -hits, -density, order, item))
 
     if anchor:
@@ -920,7 +1010,7 @@ def _anchor_parts(anchor: Any) -> list[str]:
     return parts
 
 
-def _anchor_ok(text: str, anchor: Any) -> bool:
+def _anchor_ok(text: str, anchor: Any, name: str = "") -> bool:
     """锚点（城市 / 上级景区）是否**全部**出现在这段文字里。
 
     2026-11-12 用户定的规矩：「查找图片时必须要带上必要地名信息，即帖子、官网
@@ -932,11 +1022,21 @@ def _anchor_ok(text: str, anchor: Any) -> bool:
 
     ``anchor`` 为空时恒真（调用方确实判断不出城市的情况不收紧）；传列表时
     **每一个**都要命中，任一缺失即否决。
+
+    ``name`` 给出时放宽一档（2026-12-16）：标题写全了地点本身（「漫步坪山河
+    湿地」）却没写城市（深圳），地名主干已经在文里，不该再把这条当"没提地名"。
+    只有"其余锚点都成立、且文里出现变体主干"才放行；主干判据见 ``_stem_in``。
     """
     parts = _anchor_parts(anchor)
     if not parts:
         return True
-    return all(_anchor_one_ok(text, part) for part in parts)
+    if all(_anchor_one_ok(text, part) for part in parts):
+        return True
+    if name and _stem_in(text, name) and all(
+        _anchor_one_ok(text, part) for part in parts[1:]
+    ):
+        return True
+    return False
 
 
 def _anchor_one_ok(text: str, anchor: str) -> bool:
@@ -975,7 +1075,7 @@ def _page_matches(
     if not text or not name:
         return False
     # 父锚点先判：它比"对象词"更便宜、也更硬 —— 地名都对不上，后面几档没有意义。
-    if not _anchor_ok(text, anchor):
+    if not _anchor_ok(text, anchor, name):
         return False
     org, obj = _split_place(name)
     if not obj:
@@ -986,6 +1086,10 @@ def _page_matches(
     if not org_ok and org and not _org_in(text, org):
         return False
     if obj in text:
+        return True
+    # 变体写法（「坪山河湿地」对「坪山河湿地公园」）先剥通名比主干；
+    # 放在通名档之前：标题连"园"字都没写全，但主干已经在，就是它。
+    if _stem_in(text, name):
         return True
     noun = obj[-1:]
     if noun not in _HEAD_NOUNS or noun not in text:
@@ -1134,7 +1238,7 @@ def _page_text_has(url: str, name: str, *, anchor: str = "") -> bool:
         _PAGE_TEXT[url] = text
     if not text:
         return False
-    if anchor and not _anchor_ok(text, anchor):
+    if anchor and not _anchor_ok(text, anchor, name):
         return False
     return _relevant(text, name)
 
@@ -1831,9 +1935,23 @@ def image_size(head: bytes) -> tuple[int, int]:
     return 0, 0
 
 
-#: 静态 HTML 里最多给几张图探尺寸。探一次是"读前 256KB"，便宜的代价也不能乘 30。
-_STATIC_IMAGE_PROBES = 6
+#: 静态 HTML 里每页最多探多少个 ``<img>``。2026-12-16 实测：政府页前 6 张是
+#: 5 个 30px 图标 + 1 张站点模板图，真正的正文图排在第 10~13 张 —— 只看前 6 个
+#: 等于永远看不见正文图。上限提到 24，按批探、探够就停。
+_STATIC_IMAGE_PROBES = 24
+#: 探到这么多张"像正文配图"的大图就停，别把页脚/推荐位也探完。
+_STATIC_PHOTO_TARGET = 8
+#: 每批并发探几个（保持 4 路左右，够快也不至于把目标站打爆）。
+_STATIC_PROBE_BATCH = 6
 _SIZE_PROBE_BYTES = 256 * 1024
+
+
+def _static_photo_size_ok(width: int, height: int) -> bool:
+    """探到的尺寸够不够当正文配图（用区域那档高度，静态图同时供区域图集用）。"""
+    if width < MIN_WIDTH or height < _REGION_MIN_HEIGHT:
+        return False
+    ratio = width / height if height else 0
+    return MIN_RATIO <= ratio <= MAX_RATIO
 
 
 def _probe_image_size(http: Any, url: str) -> tuple[int, int]:
@@ -1910,14 +2028,19 @@ def _static_page_images(url: str) -> tuple[list[dict[str, Any]], str]:
     if not sources:
         return [], "NoImages"
 
-    probes = sources[:_STATIC_IMAGE_PROBES]
+    # 分批往下探，直到攒够 ``_STATIC_PHOTO_TARGET`` 张"像正文配图"的大图。
+    # 图标/站标虽然探得出尺寸，但不占名额 —— 否则它们又把正文图挤出前 6 个。
+    limit = min(len(sources), _STATIC_IMAGE_PROBES)
+    images: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=4) as pool:
-        sizes = list(pool.map(lambda item: _probe_image_size(http, item), probes))
-    images = [
-        {"src": src, "w": width, "h": height}
-        for src, (width, height) in zip(probes, sizes)
-        if width and height
-    ]
+        cursor = 0
+        while cursor < limit and len(images) < _STATIC_PHOTO_TARGET:
+            batch = sources[cursor : min(cursor + _STATIC_PROBE_BATCH, limit)]
+            cursor += len(batch)
+            sizes = list(pool.map(lambda item: _probe_image_size(http, item), batch))
+            for src, (width, height) in zip(batch, sizes):
+                if width and height and _static_photo_size_ok(width, height):
+                    images.append({"src": src, "w": width, "h": height})
     return images, "" if images else "NoImages"
 
 
