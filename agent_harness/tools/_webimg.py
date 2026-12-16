@@ -344,6 +344,36 @@ def _norm_name(text: str) -> str:
     return "".join(ch for ch in (text or "") if ch not in _NAME_PUNCT)
 
 
+#: 景点通名里**可有可无的修饰词**。2026-12-16 实测：用户问「聚龙山生态公园」，
+#: 高德 POI 叫「聚龙山公园」（3 张实拍），旧判据要求尾 3 字「态公园」连续命中，
+#: 直接误杀，于是这一层等于没有。这类词不改变"是不是同一个地方"（「XX生态公园」
+#: 和「XX公园」在导航里就是同一个 POI），去掉后再比对才算公平。
+#:
+#: **刻意不收**「湿地 / 森林 / 文化 / 主题 / 古城」这些：它们常被用来**区分**
+#: 相邻的两个景点 ——「聚龙山湿地公园」和「聚龙山生态公园」是两处，收进来就会
+#: 把湿地照当成生态公园发出去。宁可少匹配，也不能再出一次错图。
+_GENERIC_PLACE_WORDS: tuple[str, ...] = (
+    "生态",
+    "国家",
+    "级",
+    "风景",
+    "名胜",
+    "旅游",
+    "度假",
+    "自然",
+    "保护",
+    "示范",
+)
+
+
+def _strip_generic(name: str) -> str:
+    """去掉通名里的修饰词并归一标点，用来判"同点位简写"。"""
+    text = _norm_name(name)
+    for word in _GENERIC_PLACE_WORDS:
+        text = text.replace(word, "")
+    return text
+
+
 def name_matches(text: str, name: str) -> bool:
     """``text``（高德 POI 名）说的是不是用户要的那 ``name`` —— **硬校验**。
 
@@ -363,15 +393,21 @@ def name_matches(text: str, name: str) -> bool:
 
     代价（已知、刻意接受）：简称与繁体/英文名会被拒 —— ``深大图书馆`` 对不上
     ``深圳大学图书馆``，``West Lake`` 对不上 ``西湖``。宁可退化成"给链接 /
-    说没找到"，也不能再出一张错图。提示词里已要求模型写全称。
+    说没找到"，也不能再出一张错图。
+
+    第三条通道（2026-12-16 补）：**同点位简写**。名称/POI 里常多写或少写
+    "生态/国家/级/风景/名胜"这类修饰词（「聚龙山生态公园」↔「聚龙山公园」），
+    去掉这些词后两边完全相同、且剩余 ≥3 字，就当作同一个点位。只剥固定白名单，
+    不做任意子序列匹配 —— 否则「聚龙山湿地公园」会被错认成「聚龙山生态公园」。
     """
     t, n = _norm_name(text), _norm_name(name)
     if not t or not n:
         return False
     tail = n[-min(3, len(n)) :]
-    if tail not in t:
-        return False
-    return len(n) <= 3 or _name_hits(t, n) >= 4
+    if tail in t and (len(n) <= 3 or _name_hits(t, n) >= 4):
+        return True
+    short_t, short_n = _strip_generic(t), _strip_generic(n)
+    return len(short_n) >= 3 and short_t == short_n
 
 
 # --------------------------------------------------------------------------- #

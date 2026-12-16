@@ -380,6 +380,13 @@ def test_localize_rejects_private_hosts_even_with_allow_any(url):
         ("陆佑堂", "陆佑堂", True),
         ("深圳大学图书馆", "深大图书馆", False),  # 简称对不上全称，宁可退化成没图
         ("香港大学本部大楼", "香港大学(本部)", True),  # 先去标点才对得上
+        # 2026-12-16：高德对「聚龙山生态公园」返回「聚龙山公园」，尾 3 字「态公园」
+        # 对不上被误杀 —— 去掉「生态」后同名，应放行；「湿地公园」是另一处，仍拒。
+        ("聚龙山公园", "聚龙山生态公园", True),
+        ("聚龙山生态公园", "聚龙山公园", True),
+        ("聚龙山湿地公园", "聚龙山生态公园", False),
+        ("南山森林公园", "南山国家森林公园", True),
+        ("聚龙山城市公园", "聚龙山生态公园", False),
     ],
 )
 def test_name_matches_is_strict_about_poi_names(title, name, expected):
