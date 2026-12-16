@@ -1517,3 +1517,126 @@ def test_city_name_with_admin_suffix_is_normalized_before_conflict_check():
     assert _webimg._norm_city("深圳市") == "深圳"
     assert _webimg._norm_city("内蒙古自治区") == "内蒙古"
     assert _webimg._place_conflict("丹东凤凰山", "凤凰山", "深圳市") is True
+
+
+# --------------------------------------------------------------------------- #
+# 2026-12-16：第 3/4 条 —— 百家号放行、候选页新闻查询与媒体页
+# --------------------------------------------------------------------------- #
+
+
+def test_baijiahao_article_and_feed_images_are_allowed_but_other_baidu_stays_blocked():
+    assert _webimg._page_kind("https://baijiahao.baidu.com/s?id=1") == "fetch"
+    assert not _webimg._skipped_url(
+        "https://pics1.baidu.com/feed/abc.jpg@f_auto?token=x"
+    )
+    # 百度搜索/图片搜索/文库/贴吧/知道仍是硬拦；百度图床缩略图也不放
+    for url in (
+        "https://www.baidu.com/s?wd=x",
+        "https://image.baidu.com/search/index",
+        "https://wenku.baidu.com/view/1.html",
+        "https://tieba.baidu.com/p/1",
+        "https://zhidao.baidu.com/question/1",
+    ):
+        assert _webimg._page_kind(url) == "drop"
+    assert _webimg._skipped_url("https://img0.baidu.com/it/u=1,2&fm=253")
+    items = [
+        {
+            "src": "https://pics1.baidu.com/feed/abc.jpg@f_auto?token=x",
+            "title": "深圳坪山河：一条河的重生",
+            "page": "https://baijiahao.baidu.com/s?id=1",
+        },
+        {
+            "src": "https://img0.baidu.com/it/u=1,2&fm=253",
+            "title": "深圳坪山河 图片",
+            "page": "https://baijiahao.baidu.com/s?id=2",
+        },
+    ]
+    picked = _webimg.pick_search_results(
+        items, "坪山河湿地公园", "深圳", anchor="深圳"
+    )
+    assert [item["src"] for item in picked] == [
+        "https://pics1.baidu.com/feed/abc.jpg@f_auto?token=x"
+    ]
+
+
+def test_bing_image_media_page_is_collected_ahead_of_text_search(monkeypatch):
+    queries: list[str] = []
+    monkeypatch.setattr(_webimg, "_official_pages", lambda *a, **k: [])
+    monkeypatch.setattr(
+        _webimg,
+        "_bing_images",
+        lambda q: [
+            {
+                "src": "https://cdn.example.com/1.jpg",
+                "title": "夏日坪山漫游记_深圳新闻网",
+                "page": "https://www.sznews.com/news/content/2025-07/18/content_31633766.htm",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "_search_items",
+        lambda q, **k: queries.append(q)
+        or [
+            {
+                "title": "深圳坪山河湿地公园 游记 图片",
+                "url": "https://www.sohu.com/a/123",
+            }
+        ],
+    )
+    pages = _webimg._candidate_pages(
+        "深圳坪山河湿地公园", "坪山河湿地公园", limit=1, anchor="深圳"
+    )
+    assert pages[0].startswith("https://www.sznews.com/")
+    assert queries == [], "图搜的媒体页已补齐候选，不该再跑文本搜索"
+
+
+def test_candidate_pages_tries_news_query_and_collects_media_page(monkeypatch):
+    queries: list[str] = []
+
+    def fake_search(q, max_results=8):
+        queries.append(q)
+        if "新闻 实拍" in q:
+            return [
+                {
+                    "title": "深圳坪山河湿地公园风光如画 - 读特新闻",
+                    "url": "https://www.dutenews.com/p/123456.html",
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(_webimg, "_official_pages", lambda *a, **k: [])
+    monkeypatch.setattr(_webimg, "_bing_images", lambda q: [])
+    monkeypatch.setattr(_webimg, "_search_items", fake_search)
+
+    pages = _webimg._candidate_pages(
+        "深圳坪山河湿地公园",
+        "坪山河湿地公园",
+        limit=2,
+        anchor=["深圳", "坪山河湿地公园"],
+    )
+    assert "https://www.dutenews.com/p/123456.html" in pages
+    assert any("新闻 实拍" in q for q in queries)
+
+
+def test_media_page_match_needs_city_anchor_and_stem():
+    assert _webimg._media_page_matches(
+        "夏日坪山漫游记_深圳新闻网 https://www.sznews.com/x",
+        "https://www.sznews.com/x",
+        "坪山河湿地公园",
+        "深圳",
+    )
+    # 错城否决仍在
+    assert not _webimg._media_page_matches(
+        "丹东凤凰山森林公园攻略 https://www.sznews.com/y",
+        "https://www.sznews.com/y",
+        "凤凰山森林公园",
+        "深圳",
+    )
+    # 非媒体站点不走这条放宽
+    assert not _webimg._media_page_matches(
+        "夏日坪山漫游记 https://example.com/x",
+        "https://example.com/x",
+        "坪山河湿地公园",
+        "深圳",
+    )

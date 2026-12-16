@@ -78,6 +78,11 @@ _BING_IMG_HOSTS = ("https://cn.bing.com", "https://www.bing.com")
 #: 一次拿多少条候选。Bing 一页给 35 条，取前 N 条足够 —— 再多只是多几次下载。
 _SEARCH_LIMIT = 12
 
+#: 「更多图片 / 多机位」那一路的候选池（2026-12-16）：12 条里常有图库预览与
+#: 上一轮给过的图，``skip`` 一滤就没剩几张。扩到 24 条让"再来些"能继续往下
+#: 换帖 —— 每页仍只取 2 张，放大的是候选面，不是单页张数。
+_MORE_SEARCH_LIMIT = 24
+
 #: 图搜**原始**候选要抓多少条。``_SEARCH_LIMIT`` 是"挑完给几张"的上限，
 #: 但页面里前十几条常常全是图库站的素材预览（搜「深圳大学文山湖」时，前 12 条
 #: 有 9 条来自文秘苑/昵图）。只解析 12 条等于把后面的搜狐图集全丢了 ——
@@ -200,6 +205,33 @@ _HARD_SKIP_HOSTS = (
 #: 给链接是另一件事（见 ``_page_kind``）。
 _SKIP_HOST_HINTS = _NO_FETCH_HOSTS + _HARD_SKIP_HOSTS
 
+#: 2026-12-16：「百家号」是媒体稿的主阵地（「深圳坪山河：一条河的重生」这类
+#: 稿件只发在那里），之前被 ``_HARD_SKIP_HOSTS`` 里的 ``baidu.com`` 整域连坐，
+#: 页面与正文图一起被丢。现在只放行百家号文章页与它的 ``/feed/`` 图片 CDN；
+#: 百度搜索/图片搜索/文库/贴吧/知道仍是硬拦（检索页、付费预览、文档）。
+_BAIDU_ARTICLE_HOSTS = ("baijiahao.baidu.com",)
+
+#: 候选页的文本搜索词（2026-12-16）：旧链路只问「游记 图片」，读特/深圳新闻网/
+#: 新浪/搜狐/奥一网的报道标题常是「夏日坪山漫游记」这类，不会出现在那一组里。
+#: 加一组「新闻 实拍」，命中即停，不会多花一轮。
+_PAGE_QUERY_SUFFIXES = ("新闻 实拍", "游记 图片")
+
+#: 媒体稿站点：Bing 图搜返回的页面凡是落在这几家，直接收进候选优先打开
+#: （正文配图多、静态可读）；其它站点仍按标题相关性判定。
+_MEDIA_HOSTS = (
+    "dutenews.com",  # 读特
+    "sznews.com",  # 深圳新闻网
+    "sina.com.cn",
+    "sina.cn",
+    "sohu.com",
+    "oeeee.com",  # 奥一网
+    "thepaper.cn",
+    "toutiao.com",
+    "qq.com",
+    "163.com",
+    "ifeng.com",
+)
+
 #: 站点**版式模板图**（2026-12-16 实测）：政务/门户站的 ``/images/index20230710_1.png``
 #: 是页面装饰，1920×1021 过得了尺寸闸，却会挤占正文图名额、还要白跑一次视觉判定。
 #: 只认"放在静态资源目录里、文件名以 index 开头且带编号"的图片，不碰正文图片。
@@ -251,7 +283,11 @@ def _skipped_url(url: str) -> bool:
     if _template_image_url(low):
         return True
     host = _host(url)
-    return any(host == h or host.endswith("." + h) or h in host for h in _SKIP_HOST_HINTS)
+    if not host:
+        return False
+    if _host_in(url, _NO_FETCH_HOSTS):
+        return True
+    return _hard_skip_url(url)
 
 
 def _host_in(url: str, hosts: tuple[str, ...]) -> bool:
@@ -260,6 +296,32 @@ def _host_in(url: str, hosts: tuple[str, ...]) -> bool:
     if not host:
         return False
     return any(host == h or host.endswith("." + h) or h in host for h in hosts)
+
+
+def _baidu_allowed(url: str) -> bool:
+    """百度系域名里两类放行：百家号文章页、正文图 CDN ``*.baidu.com/feed/...``。
+
+    百家号图片实际落在 ``pics1.baidu.com/feed/xxx.jpg@f_auto?token=...``；只按
+    ``/feed/`` 路径 + ``.baidu.com`` 域放行，百度图片搜索的缩略图
+    （``img*.baidu.com/it/u=...``）与其它百度页面不受影响。
+    """
+    host = _host(url)
+    if not host:
+        return False
+    if any(
+        host == h or host.endswith("." + h) for h in _BAIDU_ARTICLE_HOSTS
+    ):
+        return True
+    return host.endswith(".baidu.com") and (urlsplit(url).path or "").lower().startswith(
+        "/feed/"
+    )
+
+
+def _hard_skip_url(url: str) -> bool:
+    """``url`` 是否被 ``_HARD_SKIP_HOSTS`` 拦掉（百家号文章与它的正文图除外）。"""
+    if not _host_in(url, _HARD_SKIP_HOSTS):
+        return False
+    return not _baidu_allowed(url)
 
 
 def _is_index_page(url: str) -> bool:
@@ -298,7 +360,7 @@ def _page_kind(url: str) -> str:
     """
     if not url.startswith(("http://", "https://")):
         return "drop"
-    if _host_in(url, _HARD_SKIP_HOSTS):
+    if _hard_skip_url(url):
         return "drop"
     if url.lower().endswith((".pdf", ".mp4", ".zip")):
         # 能下载，但取不出「一张实拍图」；页面本身仍值得交给用户。
@@ -754,7 +816,7 @@ def pick_search_results(
         # （``img.wenmiyuan.com``），域名看着干净，但页面是"素材预览"。
         # 真正能说明"这张图是谁拍的、讲的是哪"的是它所在的页面，不是图床。
         page = str(item.get("page") or "").strip()
-        if page and _host_in(page, _HARD_SKIP_HOSTS):
+        if page and _hard_skip_url(page):
             continue
         title = str(item.get("title") or "")
         text = f"{title} {item.get('page') or ''}"
@@ -1620,6 +1682,25 @@ def _official_pages(
     return pages[:limit]
 
 
+def _media_page_matches(text: str, url: str, name: str, anchor: Any) -> bool:
+    """Bing 图搜命中的媒体页：标题只写到「坪山」这一级也认（2026-12-16）。
+
+    为什么松这一档：图搜是按「深圳坪山河湿地公园」召回的，``page`` 就是那张图
+    所在的那篇报道；而「夏日坪山漫游记」这类媒体标题只写片区名，要求复述全名
+    会把读特/深圳新闻网/新浪/搜狐/奥一网的图文报道全挡在门外。代价控制：仍
+    要求城市锚点、仍走错城否决，且至少命中地名主干前 2 字（``坪山``）。
+    """
+    if not _host_in(url, _MEDIA_HOSTS):
+        return False
+    if _place_conflict(text, name, _anchor_city(anchor)):
+        return False
+    if not _anchor_ok(text, anchor, name):
+        return False
+    stem = _place_stem(name)
+    need = min(2, len(stem))
+    return need > 0 and _name_hits(text, stem) >= need
+
+
 def _candidate_pages(
     query: str,
     name: str = "",
@@ -1630,8 +1711,8 @@ def _candidate_pages(
     """搜索候选页，挑出值得开浏览器看的几个。
 
     **官网排在前面**：官方站点讲的是这个地方本身，不是"顺手拍到的旅游照"；
-    游记类站点留给官网没结果时兜底。给了 ``name`` 就要求标题沾边才进候选 ——
-    抓页面这一步最怕"打开一篇完全不相干的稿子"，而标题是开浏览器之前唯一的信号。
+    游记/媒体类站点留给官网没结果时兜底。给了 ``name`` 就要求标题沾边才进候选
+    —— 抓页面这一步最怕"打开一篇完全不相干的稿子"，而标题是开浏览器之前唯一的信号。
 
     ``link_pool`` 收"打不开但确实讲这件事"的页面：知乎、小红书的图文攻略是
     这一类的主要来源（登录墙/反爬），用户自己点开能看，我们抓不到。
@@ -1639,40 +1720,60 @@ def _candidate_pages(
     pages: list[str] = _official_pages(
         query, name, limit=limit, link_pool=link_pool, anchor=anchor
     )
+    if len(pages) >= limit:
+        return pages[:limit]
 
-    for url in _collect_pages(
-        _search_items(f"{query} 游记 图片"),
-        name,
-        official_only=False,
-        link_pool=link_pool,
-        anchor=anchor,
-    ):
-        if url not in pages:
-            pages.append(url)
-        if len(pages) >= limit:
-            break
-
-    if len(pages) < limit:
-        # **向图搜借召回**（2026-11-13）：文本搜索对「机构 + 小地名」这类组合
-        # 会跑偏 —— 实测「深圳技术大学 湖畔 校园」回的是深圳政府在线和东野圭吾
-        # 的小说《湖畔》，而同一批词的**图片搜索**是通的，每条结果还自带
-        # ``page``（图所在的那篇文章）。于是那条官网新闻（标题只写"投放锦鲤"、
-        # 正文和配图都是校内湖）就有机会被捞回来，再由 ``body_probe`` 核正文。
-        for item in _bing_images(query):
-            url = str(item.get("page") or "").strip()
-            title = str(item.get("title") or "")
-            if not url or url in pages or _page_kind(url) != "fetch":
-                continue
-            if _host_in(url, _HARD_SKIP_HOSTS):
-                continue
-            if not _page_matches(
-                f"{title} {url}", name, title=title, anchor=anchor
-            ):
-                continue
-            _remember_title(url, title)
-            pages.append(url)
+    def _extend(found: list[str]) -> bool:
+        for url in found:
+            if url not in pages:
+                pages.append(url)
             if len(pages) >= limit:
-                break
+                return True
+        return False
+
+    # **向图搜借召回**（2026-11-13）：文本搜索对「机构 + 小地名」这类组合
+    # 会跑偏 —— 实测「深圳技术大学 湖畔 校园」回的是深圳政府在线和东野圭吾
+    # 的小说《湖畔》，而同一批词的**图片搜索**是通的，每条结果还自带
+    # ``page``（图所在的那篇文章）。于是那条官网新闻（标题只写"投放锦鲤"、
+    # 正文和配图都是校内湖）就有机会被捞回来，再由 ``body_probe`` 核正文。
+    #
+    # 2026-12-16：大站媒体页排到文本搜索之前 —— 读特/深圳新闻网/新浪/搜狐/
+    # 奥一网的图文报道正文常有大图，却不一定出现在"游记 图片"的文本结果里。
+    media_pages: list[str] = []
+    image_pages: list[str] = []
+    for item in _bing_images(query):
+        url = str(item.get("page") or "").strip()
+        title = str(item.get("title") or "")
+        if not url or url in pages or _page_kind(url) != "fetch":
+            continue
+        if _hard_skip_url(url):
+            continue
+        text = f"{title} {url}"
+        if not (
+            _page_matches(text, name, title=title, anchor=anchor)
+            or _media_page_matches(text, url, name, anchor)
+        ):
+            continue
+        _remember_title(url, title)
+        bucket = media_pages if _host_in(url, _MEDIA_HOSTS) else image_pages
+        if url not in bucket:
+            bucket.append(url)
+
+    if _extend(media_pages):
+        return pages[:limit]
+
+    for suffix in _PAGE_QUERY_SUFFIXES:
+        found = _collect_pages(
+            _search_items(f"{query} {suffix}"),
+            name,
+            official_only=False,
+            link_pool=link_pool,
+            anchor=anchor,
+        )
+        if _extend(found):
+            return pages[:limit]
+
+    _extend(image_pages)
     return pages[:limit]
 
 
@@ -2915,6 +3016,9 @@ def _from_search_many(
     # 一搜一大把（2026-11-13 实测：前者 0 张，后者 4 张）。所以不能"有结果就
     # 停"，得按"有没有可用照片"来判断要不要换下一个查询。
     queries = [base] if base == name else [base, name]
+    # 候选池比单图搜索宽一倍（2026-12-16）：12 条里常有已看过的图和图库预览，
+    # 每页仍只取 2 张；放宽的是"还能往下翻几个帖子"，让"更多图片"真的换一批。
+    limit = _MORE_SEARCH_LIMIT
     prefer_browser = _looks_institutional(name, city)
     picked: list[dict[str, str]] = []
     for query in queries:
@@ -2922,18 +3026,18 @@ def _from_search_many(
         if not items:
             continue
         picked = _pick_with_tiers(
-            items, name, city, limit=_SEARCH_LIMIT, anchor=anchor
+            items, name, city, limit=limit, anchor=anchor
         )
         if not picked and not prefer_browser and browser_images_available():
             alt = _browser_images(query)
             if alt:
                 picked = _pick_with_tiers(
-                    alt, name, city, limit=_SEARCH_LIMIT, anchor=anchor
+                    alt, name, city, limit=limit, anchor=anchor
                 )
         if picked:
             break
     for page, group in group_by_page(picked):
-        if not page or _host_in(page, _HARD_SKIP_HOSTS):
+        if not page or _hard_skip_url(page):
             continue
         for photo in _photos_from_many(
             group, name, page, demand, _MAX_PER_REGION_PAGE, skip=seen

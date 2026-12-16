@@ -272,6 +272,43 @@ def test_find_more_photos_takes_two_per_page_and_four_in_total(monkeypatch):
     assert note == "" and link is None
 
 
+def test_find_more_photos_widens_candidate_pool_beyond_twelve(monkeypatch):
+    """「更多图片」候选池 24 条：跳过前 13 张已看过的，还能拿到后面帖子那张。"""
+    items = [
+        {
+            "src": f"https://cdn.example.com/p{i}.jpg",
+            "title": "深圳湾公园",
+            "page": f"https://news.example.com/p{i}",
+        }
+        for i in range(14)
+    ]
+    seen_limits: list[int] = []
+
+    def fake_pick(items_arg, name, city, *, limit, anchor):
+        seen_limits.append(limit)
+        return items_arg[:limit]
+
+    def fake_many(group, name, page, demand, limit, skip=None):
+        for item in group:
+            src = str(item.get("src") or "")
+            if skip and src in skip:
+                continue
+            return [dict(_photo(src), page=page)]
+        return []
+
+    monkeypatch.setattr(_webimg, "_image_items", lambda q, **k: items)
+    monkeypatch.setattr(_webimg, "_pick_with_tiers", fake_pick)
+    monkeypatch.setattr(_webimg, "_photos_from_many", fake_many)
+    skip = {f"https://cdn.example.com/p{i}.jpg" for i in range(13)}
+
+    photos = _webimg._from_search_many(
+        "深圳湾公园", "深圳湾公园", "深圳", want=1, skip=skip
+    )
+
+    assert seen_limits == [_webimg._MORE_SEARCH_LIMIT]
+    assert [photo["url"] for photo in photos] == ["/assets/spots/p13.jpg"]
+
+
 def test_find_more_photos_falls_back_to_the_blocked_link(monkeypatch):
     """网页层一张都拿不到时，仍然走"打不开的链接"这一档，不静默返回空。"""
     monkeypatch.setattr(_webimg, "find_more_photos", _REAL_FIND_MORE)
