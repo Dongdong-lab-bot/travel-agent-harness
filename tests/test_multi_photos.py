@@ -114,29 +114,32 @@ def test_point_with_count_goes_through_the_multi_shot_path(monkeypatch):
 
 
 def test_multi_shot_keeps_the_first_picture_and_tops_up(monkeypatch):
-    """首图来自原链路，网页先补、高德再补 —— 五张齐了。
+    """首图来自原链路，高德先补、网页再补 —— 五张齐了。
 
-    2026-11-13 起补图顺序是**网页图搜在前、高德在后**（用户要的是浏览器里
-    那些图），所以网页这一层拿走的是"剩下的 4 张"，高德补最后 2 张。
+    2026-12-16 用户定：补图顺序是**高德 POI 在前、网页图搜在后**（与旧版
+    2026-11-13 的网页优先对调）。所以高德先拿走它的 2 张，网页只补剩下的 2 张。
     """
+    order: list[str] = []
     monkeypatch.setattr(
         travel,
         "_spot_photo_ex",
         lambda *a, **k: (_photo("https://baike/1.jpg", "百度百科"), "", None),
     )
-    monkeypatch.setattr(
-        travel,
-        "_amap_more_photos",
-        lambda *a, **k: [
+
+    def _amap(*a, **k):
+        order.append("amap")
+        return [
             _photo("https://amap/1.jpg"),
             _photo("https://amap/2.jpg"),
-        ],
-    )
+        ]
+
+    monkeypatch.setattr(travel, "_amap_more_photos", _amap)
     seen_want: list[int] = []
 
     def _more(
         name, city="", *, want=2, demand=None, official_first=False, anchor="", skip=None
     ):
+        order.append("web")
         seen_want.append(want)
         return [_photo("https://web/1.jpg", "网页"), _photo("https://web/2.jpg", "网页")], "", None
 
@@ -147,10 +150,18 @@ def test_multi_shot_keeps_the_first_picture_and_tops_up(monkeypatch):
     )
 
     assert len(photos) == 5
+    assert order == ["amap", "web"], "高德先补，网页后补"
+    assert [p["source"] for p in photos] == [
+        "百度百科",
+        "高德地图",
+        "高德地图",
+        "网页",
+        "网页",
+    ]
     assert photos[0]["source"] == "百度百科", "首图必须还是原链路那张"
     assert note == "" and link is None
-    # 网页这一层要的是剩下的 4 张，不是整批 5 张
-    assert seen_want == [4]
+    # 网页这一层只补剩下的 2 张，不是整批 5 张
+    assert seen_want == [2]
 
 
 def test_amap_does_not_take_more_than_two_shots(monkeypatch):

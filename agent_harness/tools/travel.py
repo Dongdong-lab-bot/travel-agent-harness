@@ -1619,9 +1619,9 @@ def _spot_photos_at_point(
     """**一个地点**要多张（多机位）：先用原链路拿首图，再补同一主体的其他角度。
 
     顺序刻意如此：首图来自 ``_spot_photo_ex`` —— 百科/官网/图搜那整套判据都走过，
-    是"这个地点本身"最可靠的一张；补图只为"多看几个角度"，2026-11-13 起**先走
-    网页图搜**（用户要的是"Edge 里那些图"），高德实拍退成补位，每层最多
-    ``_MAX_PHOTOS_PER_SOURCE`` 张。
+    是"这个地点本身"最可靠的一张；补图先走**高德同一 POI 的 photos[]**，
+    不够再走**网页图搜**（2026-12-16 用户定：高德 POI 与网页图搜调换），
+    每层最多 ``_MAX_PHOTOS_PER_SOURCE`` 张。
 
     与原链路的**结论**不冲突：原链路判出"帖里多图分不清"或"页面打不开"时，
     直接交链接 —— "用户要多几张"不能把"分不清"变成"随便挑几张凑数"。
@@ -1683,10 +1683,31 @@ def _spot_photos_at_point(
         elif not photos:
             web_note = official_note or "官网里没有可用的大图"
 
+    # 补图顺序（2026-12-16 用户定：高德 POI 与网页图搜调换）：
+    # **高德同一 POI 的 photos[] 先补** —— 一次检索拿回、同点位实拍最稳、最快；
+    # 不够再走网页图搜（Bing 图搜 + 抓页内图，慢且偶尔跑偏）。
+    # 高德每点位最多 ``_MAX_PHOTOS_PER_SOURCE`` 张（首图算在其中），网页侧上限
+    # 在 ``find_more_photos`` 里（每页 2、累计 4）。
+    if len(photos) < want:
+        # 首图本身就来自高德时，这一层已经用掉一个名额
+        used = 0
+        if photos and photos[0].get("source") == "高德地图":
+            used = 1
+        quota = max(0, _MAX_PHOTOS_PER_SOURCE - used)
+        if quota:
+            for photo in _amap_more_photos(
+                subject,
+                city,
+                demand,
+                limit=min(quota, want - len(photos)),
+                skip=seen,
+                parent=parent,
+            ):
+                photos.append(photo)
+                seen.add(str(photo.get("origin") or ""))
+
     if len(photos) < want and not official_only:
-        # **网页图搜排在补图第一位**（2026-11-13 用户定的）：他要的是"Edge 里
-        # 那些图"。高德一层只有 POI 评论区那几张，馆/湖这类点位常常 0 张；
-        # 图搜一次能给出同一地点不同角度的好几张。高德退成补位。
+        # 高德补过之后仍不够才走网页图搜（Bing 图搜 + 抓页内图，慢且偶尔跑偏）。
         try:
             found, web_note, web_link = _webimg.find_more_photos(
                 subject,
@@ -1712,24 +1733,6 @@ def _spot_photos_at_point(
                 seen.add(origin)
         if not photos and isinstance(web_link, dict):
             return [], web_note or note, web_link
-
-    if len(photos) < want:
-        # 首图本身就来自高德时，这一层已经用掉一个名额
-        used = 0
-        if photos and photos[0].get("source") == "高德地图":
-            used = 1
-        quota = max(0, _MAX_PHOTOS_PER_SOURCE - used)
-        if quota:
-            for photo in _amap_more_photos(
-                subject,
-                city,
-                demand,
-                limit=min(quota, want - len(photos)),
-                skip=seen,
-                parent=parent,
-            ):
-                photos.append(photo)
-                seen.add(str(photo.get("origin") or ""))
 
     if photos:
         # 少给了就明说。模型会照抄这句话，凑不满时不许写成"都在这儿了"。
