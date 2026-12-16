@@ -434,6 +434,180 @@ def _norm_name(text: str) -> str:
     return "".join(ch for ch in (text or "") if ch not in _NAME_PUNCT)
 
 
+#: 省级行政区 → 地级行政区（**短名**，不带「省/市/自治区」后缀）。
+#: 只作**错城否决**用：2026-12-16 放宽"标题不写城市也能按地名主干匹配"之后，
+#: 像「丹东凤凰山攻略」这种*别的城市的同名景点*会借主干进来；这份表用来在
+#: 文本里认出"写的是另一座城市/省份"并一票否决。拿不到城市或不在表里就跳过
+#: （宁可保持宽松，也不误杀小地名）。
+_PROVINCE_CITIES: dict[str, str] = {
+    "北京": "北京",
+    "天津": "天津",
+    "上海": "上海",
+    "重庆": "重庆",
+    "河北": "石家庄 唐山 秦皇岛 邯郸 邢台 保定 张家口 承德 沧州 廊坊 衡水",
+    "山西": "太原 大同 阳泉 长治 晋城 朔州 晋中 运城 忻州 临汾 吕梁",
+    "内蒙古": (
+        "呼和浩特 包头 乌海 赤峰 通辽 鄂尔多斯 呼伦贝尔 巴彦淖尔 乌兰察布 "
+        "兴安 锡林郭勒 阿拉善"
+    ),
+    "辽宁": "沈阳 大连 鞍山 抚顺 本溪 丹东 锦州 营口 阜新 辽阳 盘锦 铁岭 朝阳 葫芦岛",
+    "吉林": "长春 吉林 四平 辽源 通化 白山 松原 白城 延边",
+    "黑龙江": (
+        "哈尔滨 齐齐哈尔 鸡西 鹤岗 双鸭山 大庆 伊春 佳木斯 七台河 牡丹江 "
+        "黑河 绥化 大兴安岭"
+    ),
+    "江苏": "南京 无锡 徐州 常州 苏州 南通 连云港 淮安 盐城 扬州 镇江 泰州 宿迁",
+    "浙江": "杭州 宁波 温州 嘉兴 湖州 绍兴 金华 衢州 舟山 台州 丽水",
+    "安徽": (
+        "合肥 芜湖 蚌埠 淮南 马鞍山 淮北 铜陵 安庆 黄山 滁州 阜阳 宿州 六安 "
+        "亳州 池州 宣城"
+    ),
+    "福建": "福州 厦门 莆田 三明 泉州 漳州 南平 龙岩 宁德",
+    "江西": "南昌 景德镇 萍乡 九江 新余 鹰潭 赣州 吉安 宜春 抚州 上饶",
+    "山东": (
+        "济南 青岛 淄博 枣庄 东营 烟台 潍坊 济宁 泰安 威海 日照 临沂 德州 "
+        "聊城 滨州 菏泽"
+    ),
+    "河南": (
+        "郑州 开封 洛阳 平顶山 安阳 鹤壁 新乡 焦作 濮阳 许昌 漯河 三门峡 南阳 "
+        "商丘 信阳 周口 驻马店 济源"
+    ),
+    "湖北": (
+        "武汉 黄石 十堰 宜昌 襄阳 鄂州 荆门 孝感 荆州 黄冈 咸宁 随州 恩施 "
+        "仙桃 潜江 天门 神农架"
+    ),
+    "湖南": "长沙 株洲 湘潭 衡阳 邵阳 岳阳 常德 张家界 益阳 郴州 永州 怀化 娄底 湘西",
+    "广东": (
+        "广州 韶关 深圳 珠海 汕头 佛山 江门 湛江 茂名 肇庆 惠州 梅州 汕尾 河源 "
+        "阳江 清远 东莞 中山 潮州 揭阳 云浮"
+    ),
+    "广西": "南宁 柳州 桂林 梧州 北海 防城港 钦州 贵港 玉林 百色 贺州 河池 来宾 崇左",
+    "海南": "海口 三亚 三沙 儋州 五指山 文昌 琼海 万宁 东方",
+    "四川": (
+        "成都 自贡 攀枝花 泸州 德阳 绵阳 广元 遂宁 内江 乐山 南充 眉山 宜宾 "
+        "广安 达州 雅安 巴中 资阳 阿坝 甘孜 凉山"
+    ),
+    "贵州": "贵阳 六盘水 遵义 安顺 毕节 铜仁 黔西南 黔东南 黔南",
+    "云南": (
+        "昆明 曲靖 玉溪 保山 昭通 丽江 普洱 临沧 楚雄 红河 文山 西双版纳 大理 "
+        "德宏 怒江 迪庆"
+    ),
+    "西藏": "拉萨 日喀则 昌都 林芝 山南 那曲 阿里",
+    "陕西": "西安 铜川 宝鸡 咸阳 渭南 延安 汉中 榆林 安康 商洛",
+    "甘肃": "兰州 嘉峪关 金昌 白银 天水 武威 张掖 平凉 酒泉 庆阳 定西 陇南 临夏 甘南",
+    "青海": "西宁 海东 海北 黄南 果洛 玉树 海西",
+    "宁夏": "银川 石嘴山 吴忠 固原 中卫",
+    "新疆": (
+        "乌鲁木齐 克拉玛依 吐鲁番 哈密 昌吉 博尔塔拉 巴音郭楞 阿克苏 克孜勒苏 "
+        "喀什 和田 伊犁 塔城 阿勒泰 石河子 阿拉尔 图木舒克 五家渠"
+    ),
+    "香港": "香港",
+    "澳门": "澳门",
+    "台湾": "台北 高雄 台中 台南 新北 桃园 基隆 新竹 嘉义",
+}
+
+#: 短名 → 所属省级名（省本身也指向自己；「吉林」市/省同名，值一致）。反向表
+#: 用来判断"文本里写的这座城是不是目标城市 / 目标城市的省"。
+_PLACE_PROVINCE: dict[str, str] = {}
+for _prov, _cities_text in _PROVINCE_CITIES.items():
+    _PLACE_PROVINCE[_prov] = _prov
+    for _one_city in _cities_text.split():
+        _PLACE_PROVINCE.setdefault(_one_city, _prov)
+del _prov, _cities_text, _one_city
+
+#: 一次扫出文本里所有省/市短名（长的优先：「乌鲁木齐」不能被拆成「木齐」之类）。
+_PLACE_NAME_RE = re.compile(
+    "|".join(
+        re.escape(_name)
+        for _name in sorted(_PLACE_PROVINCE, key=len, reverse=True)
+    )
+)
+
+#: 跟在省/市短名后的行政后缀。带后缀的写法（「丹东市」「辽宁省」）不论出现在
+#: 句子哪里都算明确的城市归属；不带后缀时只看它是不是贴在景点名前面。
+_ADMIN_SUFFIXES = ("特别行政区", "自治区", "自治州", "省", "市", "盟", "地区")
+
+#: 紧贴在景点名前面、且其末字是这些字的"别的城市"才算错城前缀
+#: （「到丹东凤凰山」算；「长白山天池」的「白山」前面是「长」，不算，避免误杀）。
+_BOUNDARY_CHARS = set("在去到访游逛探看拍登赏爬走行经至从往赴来玩过入离出城的与和及之了着")
+
+
+def _norm_city(city: str) -> str:
+    """城市名去掉行政后缀并归一标点：``深圳市`` → ``深圳``；``内蒙古自治区`` → ``内蒙古``。"""
+    text = _norm_name(city)
+    for suffix in _ADMIN_SUFFIXES:
+        if text.endswith(suffix) and len(text) > len(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def _place_conflict(text: str, name: str, city: str) -> bool:
+    """``text`` 写的是不是**另一座城市**的同名景点 —— 错城一票否决。
+
+    2026-12-16 放宽主干匹配后（``_place_stem`` / ``_stem_in``）新增的护栏：
+    「凤凰山森林公园」的标题只写「丹东凤凰山攻略」也能靠主干命中，若不拦就会
+    把丹东的凤凰山当成深圳凤凰山发出去。判据三条，只在**能确定目标城市**
+    且文本**没写目标城市/省份**时生效：
+
+    1. 文本里带行政后缀的省/市名（``丹东市`` / ``辽宁省`` / ``延边州``）与目标不符；
+    2. 景点名（或主干）**紧贴的前缀**是另一座城市（``丹东凤凰山`` / ``到鞍山莲花山``）；
+    3. 目标城市或目标省份本身出现在文本里 → 视为归属正确，不否决。
+
+    判不出就返回 False（保持宽松）。县/区级重名（「番禺莲花山」vs「深圳莲花山」）
+    不在表内，是已知边界。
+    """
+    c = _norm_city(city)
+    if not text or not name or not c or c not in _PLACE_PROVINCE:
+        return False
+    t = _norm_name(text)
+    if not t:
+        return False
+    province = _PLACE_PROVINCE.get(c, "")
+    own = {c, province} - {""}
+    if any(token in t for token in own):
+        return False
+
+    # 1) 带行政后缀的明确地名（"凤凰山森林公园位于丹东市" / "辽宁省凤凰山"）
+    for match in _PLACE_NAME_RE.finditer(t):
+        place = match.group(0)
+        if place in own:
+            continue
+        rest = t[match.end() :]
+        if rest.startswith(_ADMIN_SUFFIXES):
+            return True
+
+    # 2) 紧贴景点名/主干前面的错城前缀（"丹东凤凰山攻略"）
+    norm = _norm_name(name)
+    targets = [norm] if norm else []
+    stem = _place_stem(name)
+    if stem and stem != norm:
+        targets.append(stem)
+    for target in targets:
+        start = 0
+        while True:
+            idx = t.find(target, start)
+            if idx < 0:
+                break
+            prefix = t[:idx]
+            for span in range(min(4, len(prefix)), 1, -1):
+                cand = prefix[-span:]
+                if cand in own:
+                    break
+                if cand in _PLACE_PROVINCE:
+                    before = prefix[: -span]
+                    if not before or before[-1] in _BOUNDARY_CHARS:
+                        return True
+                    break
+            start = idx + 1
+    return False
+
+
+def _anchor_city(anchor: Any) -> str:
+    """锚点里的第一段当城市用（``[城市, 父景点]`` / ``"城市"``）；空锚点返回空串。"""
+    parts = _anchor_parts(anchor)
+    return parts[0] if parts else ""
+
+
 #: 景点通名里**可有可无的修饰词**。2026-12-16 实测：用户问「聚龙山生态公园」，
 #: 高德 POI 叫「聚龙山公园」（3 张实拍），旧判据要求尾 3 字「态公园」连续命中，
 #: 直接误杀，于是这一层等于没有。这类词不改变"是不是同一个地方"（「XX生态公园」
@@ -571,6 +745,7 @@ def pick_search_results(
     都整串命中，只有一条提到"香港"—— 这一分必须给。
     """
     scored: list[tuple[int, int, int, float, int, dict[str, str]]] = []
+    eff_city = _norm_city(city) or _norm_city(_anchor_city(anchor))
     for order, item in enumerate(items):
         src = str(item.get("src") or "").strip()
         if not src.startswith(("http://", "https://")) or _skipped_url(src):
@@ -583,11 +758,15 @@ def pick_search_results(
             continue
         title = str(item.get("title") or "")
         text = f"{title} {item.get('page') or ''}"
+        # 错城否决（2026-12-16）：放宽主干匹配后，「丹东凤凰山攻略」也会靠"凤凰山"
+        # 进候选；文本明写别的地名而没写目标城市 → 直接丢，不进排序。
+        if eff_city and _place_conflict(text, name, eff_city):
+            continue
         if not _relevant(text, name):
             continue
         hits = _name_hits(text, name)
         density = _name_hits(title, name) / max(len(title), 8)
-        in_city = 1 if (city and city in text) else 0
+        in_city = 1 if (eff_city and eff_city in _norm_name(text)) else 0
         # 父锚点与城市不同：城市是"加分"，锚点是"**采纳资格**"。同名观光点
         # （断桥、观景台、玻璃栈道）在别的城市一样有图，标题里没有父景点名就
         # 根本分不出是哪一个 —— 那种图宁可不要。
@@ -1032,8 +1211,11 @@ def _anchor_ok(text: str, anchor: Any, name: str = "") -> bool:
         return True
     if all(_anchor_one_ok(text, part) for part in parts):
         return True
-    if name and _stem_in(text, name) and all(
-        _anchor_one_ok(text, part) for part in parts[1:]
+    if (
+        name
+        and _stem_in(text, name)
+        and not _place_conflict(text, name, parts[0])
+        and all(_anchor_one_ok(text, part) for part in parts[1:])
     ):
         return True
     return False
@@ -1073,6 +1255,10 @@ def _page_matches(
     URL 部分）—— 学校和场馆命名景物，"湖"几乎总在末尾。
     """
     if not text or not name:
+        return False
+    # 错城否决（2026-12-16）：锚点第一段是城市时，文本明写别的城市（"丹东凤凰山"）
+    # 就不管它有没有靠主干对上——「同名景点在别的城市」正是要防的事故。
+    if _place_conflict(text, name, _anchor_city(anchor)):
         return False
     # 父锚点先判：它比"对象词"更便宜、也更硬 —— 地名都对不上，后面几档没有意义。
     if not _anchor_ok(text, anchor, name):
@@ -1237,6 +1423,8 @@ def _page_text_has(url: str, name: str, *, anchor: str = "") -> bool:
             _PAGE_TEXT.clear()
         _PAGE_TEXT[url] = text
     if not text:
+        return False
+    if _place_conflict(text, name, _anchor_city(anchor)):
         return False
     if anchor and not _anchor_ok(text, anchor, name):
         return False

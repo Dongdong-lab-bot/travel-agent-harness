@@ -1438,3 +1438,82 @@ def test_page_matches_and_pick_accept_variant_title_without_city():
         items, "坪山河湿地公园", "深圳", anchor=["深圳"]
     )
     assert [item["src"] for item in picked] == ["https://cdn.example.com/psh.jpg"]
+
+
+# --------------------------------------------------------------------------- #
+# 2026-12-16：错城否决（A 方案）—— 标题只写变体主干时，别的城市的同名景点不许进来
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("name", "city", "title"),
+    [
+        ("凤凰山森林公园", "深圳", "丹东凤凰山攻略"),
+        ("凤凰山森林公园", "深圳", "丹东凤凰山森林公园攻略"),
+        ("凤凰山森林公园", "深圳", "凤凰山（丹东市）森林公园"),
+        ("凤凰山森林公园", "深圳", "辽宁省凤凰山森林公园"),
+        ("莲花山公园", "深圳", "鞍山莲花山公园游记"),
+        ("天鹅湖公园", "深圳", "合肥天鹅湖公园夜景"),
+    ],
+)
+def test_wrong_city_same_named_spot_is_vetoed(name, city, title):
+    assert _webimg._place_conflict(title, name, city) is True
+    items = [
+        {
+            "src": "https://news.example.com/wrong.jpg",
+            "title": title,
+            "page": "https://news.example.com/wrong",
+        }
+    ]
+    # 严档（带城市锚点）与松档（无锚点兜底）都要拦：错城不是靠降档能捡回来的
+    assert _webimg.pick_search_results(items, name, city, anchor=[city]) == []
+    assert _webimg.pick_search_results(items, name, city, anchor="") == []
+    assert not _webimg._page_matches(title, name, anchor=[city])
+    assert not _webimg._anchor_ok(title, [city], name)
+
+
+@pytest.mark.parametrize(
+    ("name", "city", "title"),
+    [
+        ("坪山河湿地公园", "深圳", "到坪山河赴一场春天之约"),
+        ("坪山河湿地公园", "深圳", "广东省坪山河湿地"),
+        ("凤凰山森林公园", "深圳", "深圳凤凰山森林公园徒步"),
+        # 「白山」藏在「长白山」里，是景点名自身不是错城前缀 —— 不能误杀
+        ("长白山天池森林公园", "延边", "长白山天池攻略"),
+    ],
+)
+def test_own_city_or_province_and_landmark_words_are_not_conflicts(name, city, title):
+    assert _webimg._place_conflict(title, name, city) is False
+    items = [
+        {
+            "src": "https://news.example.com/ok.jpg",
+            "title": title,
+            "page": "https://news.example.com/ok",
+        }
+    ]
+    picked = _webimg.pick_search_results(items, name, city, anchor=[city])
+    assert [item["src"] for item in picked] == ["https://news.example.com/ok.jpg"]
+    assert _webimg._page_matches(title, name, anchor=[city])
+
+
+def test_right_city_candidate_survives_when_other_city_candidate_is_present():
+    items = [
+        {
+            "src": "https://news.example.com/bad.jpg",
+            "title": "丹东凤凰山攻略",
+            "page": "https://news.example.com/bad",
+        },
+        {
+            "src": "https://news.example.com/good.jpg",
+            "title": "深圳凤凰山森林公园徒步",
+            "page": "https://news.example.com/good",
+        },
+    ]
+    picked = _webimg.pick_search_results(items, "凤凰山森林公园", "深圳", anchor=["深圳"])
+    assert [item["src"] for item in picked] == ["https://news.example.com/good.jpg"]
+
+
+def test_city_name_with_admin_suffix_is_normalized_before_conflict_check():
+    assert _webimg._norm_city("深圳市") == "深圳"
+    assert _webimg._norm_city("内蒙古自治区") == "内蒙古"
+    assert _webimg._place_conflict("丹东凤凰山", "凤凰山", "深圳市") is True
