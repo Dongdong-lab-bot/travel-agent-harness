@@ -126,6 +126,7 @@ _ASK = """标注这张图的客观属性，只输出这个 JSON：
   "water_share": 0.0,
   "time": "day|night|unknown",
   "scene": "outdoor|indoor|unknown",
+  "color": "color|monochrome|unknown",
   "confidence": 0.0
 }
 
@@ -145,6 +146,8 @@ _ASK = """标注这张图的客观属性，只输出这个 JSON：
 - water_share: 水面大约占画面面积的比例，0 到 1 的小数。
 - time: day=白天，night=夜晚（需要看到灯光、夜色、暗背景），否则 unknown。
 - scene: outdoor=室外（能看到天空/建筑外立面/街景），indoor=室内，否则 unknown。
+- color: color=彩色照片（画面有明显彩色）；monochrome=黑白/灰度/单色照片
+  （老照片、黑白档案照，画面没有彩色信息）；看不出填 unknown。
 - confidence: 你对以上判断的把握，0 到 1。
 """
 
@@ -155,7 +158,7 @@ _CACHE_MAX = 512
 #: 判据版本。**改了 ``_ASK`` 的字段或口径就必须改它** —— 缓存的键是图片内容，
 #: 不带版本时，同一张图会一直返回按老口径打的标签：新增 ``film`` 之后那张
 #: 影视剧封面仍然会命中旧的 ``kind=photo``，等于判据白改。
-_TAGGER_VERSION = b"2026-12-17-cartoon"
+_TAGGER_VERSION = b"2026-12-17-color-outdoor"
 
 _CRED: tuple[str, str] | None | bool = False  # False = 还没读过
 
@@ -257,6 +260,7 @@ def _parse(text: str) -> dict[str, Any]:
     water = str(data.get("water") or "").strip().lower()
     when = str(data.get("time") or "").strip().lower()
     scene = str(data.get("scene") or "").strip().lower()
+    color = str(data.get("color") or "").strip().lower()
 
     def _share(value: Any) -> float:
         try:
@@ -277,6 +281,7 @@ def _parse(text: str) -> dict[str, Any]:
         "water_share": _share(data.get("water_share")),
         "time": when if when in {"day", "night"} else "unknown",
         "scene": scene if scene in {"outdoor", "indoor"} else "unknown",
+        "color": color if color in {"color", "monochrome"} else "unknown",
         "confidence": _conf(data.get("confidence")),
     }
 
@@ -410,6 +415,9 @@ def fits(tags: dict[str, Any], demand: dict[str, Any] | None = None) -> tuple[bo
 
     1. **形态**（永远查）：地图、手绘、截图、徽标、拼图 —— 一律不是"实景照片"。
        这一层不看需求，问什么都不能发，所以它管的是"外景图"这件事本身。
+       同时要求是**彩色照片、室外视角**（2026-12-17 用户定）：黑白/灰度老照片
+       和室内画面（如旧档案照里的人群）不能当风景图发；``outdoor``/``color``
+       没看清（``unknown``）时仍放行，保持"未判定不误杀"的老规矩。
     2. **需求**（有要求才查）：要湖就得看见水，要夜景就不能是白天。
     3. **未判定放行**：``tags`` 为空（模型没答上来/超时/没 Key）时返回 True，
        保持改造前的行为 —— 宁可偶尔漏掉一张坏图，也不要因为判定服务抖动
@@ -421,6 +429,10 @@ def fits(tags: dict[str, Any], demand: dict[str, Any] | None = None) -> tuple[bo
     kind = str(tags.get("kind") or "unknown")
     if kind in REJECT_KINDS:
         return False, f"不是实景照片（{_KIND_CN.get(kind, kind)}）"
+    if str(tags.get("color") or "unknown") == "monochrome":
+        return False, "是黑白照片，不是彩色实景"
+    if str(tags.get("scene") or "unknown") == "indoor":
+        return False, "是室内画面，不是室外景观"
 
     need_water = demand.get("water")
     if need_water:

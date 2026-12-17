@@ -25,6 +25,7 @@ PHOTO_TAGS = {
     "water_share": 0.0,
     "time": "day",
     "scene": "outdoor",
+    "color": "color",
     "confidence": 0.9,
 }
 

@@ -22,6 +22,7 @@ PHOTO = {
     "water_share": 0.0,
     "time": "day",
     "scene": "outdoor",
+    "color": "color",
     "confidence": 0.9,
 }
 
@@ -53,6 +54,30 @@ def test_nothing_but_a_real_photo_is_ever_sent(kind):
 
 def test_a_real_photo_passes_with_no_specific_demand():
     ok, why = _vision.fits(PHOTO, {})
+    assert (ok, why) == (True, "")
+
+
+def test_a_black_and_white_photo_is_never_sent():
+    """黑白/灰度老照片不能当风景图 —— 2026-12-17「福田区」实测里旧档案照被当成实景。"""
+    ok, why = _vision.fits(_tag(color="monochrome"), {})
+    assert ok is False
+    assert "黑白" in why
+
+
+def test_an_indoor_shot_is_never_sent():
+    """室内画面不能当室外景观发 —— 同上，那张旧会议/庆祝现场照必须被拦。"""
+    ok, why = _vision.fits(_tag(scene="indoor"), {})
+    assert ok is False
+    assert "室内" in why
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("color", "unknown"), ("scene", "unknown")],
+)
+def test_undecided_color_or_scene_still_passes(field, value):
+    """没看清颜色/室内外时按"未判定放行"，不能因为模型拿不准就把好图全拦。"""
+    ok, why = _vision.fits(_tag(**{field: value}), {})
     assert (ok, why) == (True, "")
 
 
@@ -169,6 +194,7 @@ def test_parse_digs_json_out_of_a_sentence():
         ({"water": "ocean"}, "water", "unknown"),
         ({"time": "dusk"}, "time", "unknown"),
         ({"scene": "somewhere"}, "scene", "unknown"),
+        ({"color": "sepia"}, "color", "unknown"),
         ({"confidence": "高"}, "confidence", 0.0),
         ({"water_share": 3}, "water_share", 1.0),  # 越界夹到 0~1
     ],

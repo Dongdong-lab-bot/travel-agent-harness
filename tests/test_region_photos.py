@@ -85,6 +85,59 @@ def test_region_queries_have_intent_and_no_image_word(theme: str, expect_theme: 
         assert all(theme in query for query in queries)
         assert any("哪里看" in query for query in queries)
         assert any("打卡地" in query for query in queries)
+    else:
+        # 没给主题时先搜"去哪儿玩"，不搜「实景」——「实景」会吸来楼盘/二手成交/政府新闻
+        assert any(word in queries[0] for word in ("景点", "好玩", "攻略"))
+        assert all("实景" not in query for query in queries)
+
+
+def test_region_page_slots_are_enough_for_default_five() -> None:
+    """每页最多 2 张，页数上限乘以 2 必须够默认的 5 张（旧值 2×2=4 永远凑不满）。"""
+    assert (
+        _webimg._REGION_PAGES * _webimg._MAX_PER_REGION_PAGE
+        >= _webimg.DEFAULT_REGION_PHOTOS
+    )
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "深圳福田区二手成交数据。都说福田是豪宅区",
+        "深圳福田区卓越缦悦楼盘介绍：户型面积与在售房源",
+        "深圳新世界香蜜四季售楼处官方线上预约看房流程指南",
+        "636套! 深圳福田区公租房今日开始认租!",
+    ],
+)
+def test_region_junk_filter_drops_real_estate_pages(title: str) -> None:
+    """区域内搜到的楼盘/成交/公租房页不是景点攻略：它们的图是户型图、沙盘和新闻图。"""
+    assert _webimg._is_junk_title(title) is True
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "不愁没地方去! 福田区游玩景点汇总来啦",
+        "盘点深圳福田好玩的10大景点",
+        "福田区夜景打卡地推荐",
+    ],
+)
+def test_region_junk_filter_keeps_travel_pages(title: str) -> None:
+    assert _webimg._is_junk_title(title) is False
+
+
+def test_region_collect_skips_real_estate_pages(monkeypatch) -> None:
+    """候选页筛选直接把楼盘页剔掉，不让它占前 3 页名额。"""
+    monkeypatch.setattr(_webimg, "_page_kind", lambda url: "fetch")
+    monkeypatch.setattr(_webimg, "_remember_title", lambda url, title: None)
+    items = [
+        {"url": "https://a.example/loupan", "title": "深圳福田区卓越缦悦楼盘介绍"},
+        {"url": "https://b.example/chengjiao", "title": "深圳福田区二手成交数据"},
+        {"url": "https://c.example/jingdian", "title": "深圳福田区景点推荐"},
+    ]
+
+    pages = _webimg._collect_region_pages(items, "福田区", city="深圳", theme="")
+
+    assert pages == ["https://c.example/jingdian"]
 
 
 # --------------------------------------------------------------------------- #
@@ -159,10 +212,11 @@ def test_region_asks_two_per_page(monkeypatch) -> None:
     assert seen and set(seen) == {_webimg._MAX_PER_REGION_PAGE}
 
 
-def test_region_opens_browser_only_for_first_page(monkeypatch) -> None:
-    """只给第一页开浏览器：它是唯一值得付 5~8 秒的候选。
+def test_region_allows_browser_fallback_for_every_page(monkeypatch) -> None:
+    """每页都允许浏览器兜底（是否真开由 ``_photos_from_page`` 按"静态有没有图"决定）。
 
-    本地宝的正文图是懒加载的，静态读只能拿到侧栏六张 500×200 的广告位。
+    2026-12-17：只给第一页开的话，第一页本地宝开完仍是 0，第三页澎湃静态 0、
+    开浏览器却可以拿到 2 张 —— 每页允许兜底、但静态能出图就不开，才不白等。
     """
     _stub_search(monkeypatch, ["https://a.example/1", "https://b.example/2"])
     flags: list[bool] = []
@@ -175,7 +229,43 @@ def test_region_opens_browser_only_for_first_page(monkeypatch) -> None:
 
     _webimg._from_region_articles("深圳福田区", "福田区", theme="夜景", want=5)
 
-    assert flags == [True, False]
+    assert flags == [True, True]
+
+
+def test_region_page_only_uses_browser_when_static_yields_nothing(monkeypatch) -> None:
+    """静态读已有合格图 → 不碰浏览器；静态 0 张 → 才开浏览器。"""
+    static_calls: list[str] = []
+    browser_calls: list[str] = []
+
+    monkeypatch.setattr(
+        _webimg,
+        "_static_page_images",
+        lambda url: static_calls.append(url) or ([{"src": "https://img.example/s.jpg", "w": 1000, "h": 600}], ""),
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "page_images",
+        lambda url: browser_calls.append(url) or ([{"src": "https://img.example/b.jpg", "w": 1000, "h": 600}], ""),
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "pick_images",
+        lambda images, **k: [img["src"] for img in images],
+    )
+    monkeypatch.setattr(
+        _webimg,
+        "_photos_from_many",
+        lambda cands, name, page, demand, limit, **k: [_photo(cands[0]["src"])],
+    )
+
+    out = _webimg._photos_from_page("https://a.example/1", "福田区", browser=True)
+    assert len(out) == 1 and browser_calls == []  # 静态有图，不开浏览器
+
+    # 静态 0 张 → 开浏览器兜底
+    monkeypatch.setattr(_webimg, "_static_page_images", lambda url: ([], "NoImages"))
+    browser_calls.clear()
+    out = _webimg._photos_from_page("https://a.example/2", "福田区", browser=True)
+    assert len(out) == 1 and browser_calls == ["https://a.example/2"]
 
 
 def test_region_says_how_many_when_short(monkeypatch) -> None:

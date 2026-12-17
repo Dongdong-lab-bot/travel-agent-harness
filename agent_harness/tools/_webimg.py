@@ -1471,8 +1471,34 @@ _JUNK_TITLE_HINTS = (
 )
 
 
+#: 与景点无关的页面：搜区域名时会被"福田区"三个字吸进来，但正文是楼盘广告/成交数据。
+#: 2026-12-17 实测搜「深圳福田区 实景」前几条全是「XX楼盘测评」「二手成交」「公租房认租」，
+#: 占着候选页名额把真正的景点汇总挤掉，所以按标题直接当垃圾页丢掉。
+_OFFTOPIC_TITLE_HINTS = (
+    "楼盘",
+    "房价",
+    "二手房",
+    "二手成交",
+    "售楼",
+    "户型",
+    "在售",
+    "新房",
+    "租房",
+    "公租房",
+    "认租",
+    "置业",
+    "楼市",
+    "买房",
+    "看房",
+    "房产",
+)
+
+
 def _is_junk_title(title: str) -> bool:
-    return any(hint in title for hint in _JUNK_TITLE_HINTS)
+    text = title or ""
+    return any(hint in text for hint in _JUNK_TITLE_HINTS) or any(
+        hint in text for hint in _OFFTOPIC_TITLE_HINTS
+    )
 
 
 def _usable_page(url: str) -> bool:
@@ -2641,9 +2667,10 @@ _MAX_PER_REGION_PAGE = 2
 #: 页内仍然最多 2 张（同一篇文章的同机位图重复度高），靠多开页面凑数。
 _MULTI_MAX = 4
 
-#: 区域通道最多开几个专题页。两页 ≈ 4 张候选，加上后面的图搜补位够用了；
-#: 再多就是在拿十几秒换一两张边际图片（实测三页只有第一页出过图）。
-_REGION_PAGES = 2
+#: 区域通道最多开几个专题页。从 2 改成 3（2026-12-17）：每页最多 2 张，2 页的
+#: 理论上限只有 4 张，默认要 5 张时永远"凑不满"；3 页 × 2 张 = 6 张才够封顶。
+#: 第一页静态拿不到图时才会开浏览器，后两页静态读（约 1~3 秒/页）。
+_REGION_PAGES = 3
 
 #: 「一个地点要多张」（多机位）时最多看几个页面。三页是为了**容错**：这一层
 #: 全是静态读（1~2 秒/页），前两页常见"打不开/正文是懒加载"（政府站证书、
@@ -2671,12 +2698,14 @@ def _region_queries(base: str, theme: str) -> list[str]:
     加上"哪里看 / 打卡地 / 攻略"之后，意图分类会切到"攻略内容"，本地宝、马蜂窝
     那类真去拍过的页面才排得上来。这一步比事后筛素材站更前置 —— 素材站是被
     拦掉了，但拦完之后候选池只剩空的。
+
+    没给主题时（"福田区图片"）不能搜「实景」：2026-12-17 实测「深圳福田区 实景」
+    前几条是政府新闻、楼盘测评、二手成交，真正的景点汇总在「景点推荐 / 有什么
+    好玩 / 攻略」里。所以先用明确带"去哪儿玩"意图的词，把房源和新闻挤出去。
     """
     topic = (theme or "").strip()
     if not topic:
-        # 没给主题（"福田区有什么好玩的"）就别硬凑一个：用"实景"而不是"图片"，
-        # 同样是让搜索落进图文页而不是图库页。
-        return [f"{base} 实景", f"{base} 攻略", f"{base} 有什么好玩"]
+        return [f"{base} 景点推荐", f"{base} 有什么好玩", f"{base} 攻略"]
     return [f"{base} {topic} {tail}" for tail in ("哪里看", "打卡地", "攻略")]
 
 
@@ -2894,38 +2923,36 @@ def _photos_from_page(
 ) -> list[dict[str, Any]]:
     """在一个专题页里取最多 ``limit`` 张合格图；取不到返回空列表（不报错）。
 
-    ``browser=False`` 时**只读静态 HTML**：区域通道要开 2~3 个页面，每页开一次
-    浏览器就是 5~8 秒，一次提问要付十五秒以上。而这些站（本地宝、查查吧、
-    欣欣旅游）的图本来就在静态 HTML 里。
-
-    ``browser=True`` 留给**最相关的那一页**：本地宝的正文图是懒加载的，静态读
-    只能拿到侧栏那六张 500×200 的广告位（实测全是"公考指南"横幅），真正的
-    景点照要等浏览器把可视区滚过去才出现。只给第一页开这个口子，是为了拿
-    "一页的 6 秒"换"至少一张真图"，而不是每页都付。
+    **先读静态 HTML；静态一张都取不到、且 ``browser=True`` 时才开浏览器兜底**
+    （2026-12-17 改）。旧语义是 ``browser=True`` 就先开浏览器，只有第一页给这个
+    开关；实测「福田区」挑了 3 页，第一页本地宝开浏览器仍是 0 张，第三页澎湃
+    静态 0 张但浏览器能拿到 35 张图里 2 张合格实拍 —— 只给第一页开浏览器等于
+    白丢第三页。现在每页都允许兜底，但静态能出图就不付 5~8 秒的浏览器钱。
     """
-    if browser:
-        images, error = page_images(page)
-        if error or not images:
-            images = _static_page_images(page)[0]
-    else:
-        images = _static_page_images(page)[0]
-    if not images:
-        return []
-    picked = pick_images(
-        images,
-        limit=max(limit * 2, _VISION_PROBES),
-        min_height=_REGION_MIN_HEIGHT,
-    )
-    if not picked:
-        return []
-    return _photos_from_many(
-        [{"src": src, "page": page} for src in picked],
-        name,
-        page,
-        demand,
-        limit,
-        skip=skip,
-    )
+    def _from_images(images: list[Any]) -> list[dict[str, Any]]:
+        if not images:
+            return []
+        picked = pick_images(
+            images,
+            limit=max(limit * 2, _VISION_PROBES),
+            min_height=_REGION_MIN_HEIGHT,
+        )
+        if not picked:
+            return []
+        return _photos_from_many(
+            [{"src": src, "page": page} for src in picked],
+            name,
+            page,
+            demand,
+            limit,
+            skip=skip,
+        )
+
+    photos = _from_images(_static_page_images(page)[0])
+    if photos or not browser:
+        return photos
+    browser_images, _error = page_images(page)
+    return _from_images(browser_images or [])
 
 
 def _from_region_articles(
@@ -2964,9 +2991,10 @@ def _from_region_articles(
     photos: list[dict[str, Any]] = []
     seen: set[str] = set()
     for index, page in enumerate(pages[:_REGION_PAGES]):
-        # 只给第一页（最相关那页）开浏览器：它是唯一值得付 6 秒的候选，
-        # 后面几页用静态读，拿不到就交给图搜补位。
-        for photo in _photos_from_page(page, name, demand=demand, browser=index == 0):
+        # 每页都允许浏览器兜底，但 ``_photos_from_page`` 只在静态 HTML 一张都
+        # 取不到时才真开（见函数说明）：澎湃/微信这类懒加载页靠它补齐，
+        # 静态有图的页不付 5~8 秒。
+        for photo in _photos_from_page(page, name, demand=demand, browser=True):
             origin = str(photo.get("origin") or "")
             if origin and origin in seen:
                 continue
