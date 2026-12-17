@@ -531,32 +531,32 @@ def test_web_top_up_pictures_carry_their_markdown(monkeypatch):
 # ----------------------------------------------------------------------
 
 
-def test_a_hall_inside_a_campus_is_sourced_from_its_own_site(monkeypatch):
-    """「深圳技术大学图书馆」只从官网取图，不回落到通用图搜。
+def test_a_hall_inside_a_campus_falls_back_to_web_after_official(monkeypatch):
+    """「深圳技术大学图书馆」官网只给出一张时，仍要回落通用图搜补图。
 
-    2026-11-13 实测：官网是 JS 渲染，静态 HTML 一张图都没有；放开浏览器后
-    拿到馆舍实拍。而通用图搜给的是本校首页横幅与"新闻中心"栏目图 —— 全都
-    不是图书馆。所以这一类不再回落。
+    2026-12-17：原 public 路线的「只认官网」分支已删除 —— 实测
+    lib.sztu.edu.cn 是 JS 单页，浏览器每页 0 张，卡着不回落的结果是每次
+    「更多图片」都只剩首图（自助还书机），还会被复用成"还是前面那张"。
+    首图仍由 ``_spot_photo_ex``（官网优先）给出，官网不够再由网页层补。
     """
+    first = _photo("https://lib/1.jpg", "网页")
+    monkeypatch.setattr(travel, "_spot_photo_ex", lambda *a, **k: (first, "", None))
+    monkeypatch.setattr(travel, "_amap_more_photos", lambda *a, **k: [])
     called: list[tuple] = []
-    monkeypatch.setattr(travel, "_spot_photo_ex", lambda *a, **k: (None, "", None))
-    monkeypatch.setattr(
-        _webimg,
-        "find_official_photos",
-        lambda name, city="", *, want=1, demand=None, skip=None: (
-            called.append((name, want)) or ([_photo("https://lib/1.jpg", "网页")], "", None)
-        ),
-    )
-    monkeypatch.setattr(
-        _webimg, "find_more_photos", lambda *a, **k: pytest.fail("图书馆不该走通用图搜")
-    )
+
+    def fake_more(name, city="", *, want=1, demand=None, anchor="", skip=None, **kw):
+        called.append((name, want, bool(kw.get("wide"))))
+        return ([_photo("https://web/2.jpg", "网页")], "", None)
+
+    monkeypatch.setattr(_webimg, "find_more_photos", fake_more)
 
     photos, _note, link = travel._spot_photos_at_point(
         "深圳技术大学图书馆", "深圳", "", want=2
     )
 
-    assert called == [("深圳技术大学图书馆", 2)]
-    assert len(photos) == 1 and link is None
+    assert called == [("深圳技术大学图书馆", 1, False)]
+    assert [p["origin"] for p in photos] == ["https://lib/1.jpg", "https://web/2.jpg"]
+    assert link is None
 
 
 def test_a_lake_inside_a_campus_still_uses_image_search(monkeypatch):
@@ -626,32 +626,32 @@ def test_a_shown_picture_is_not_served_again_when_asking_for_more(monkeypatch):
 # ----------------------------------------------------------------------
 
 
-def test_a_hall_inside_a_campus_is_sourced_from_its_own_site(monkeypatch):
-    """「深圳技术大学图书馆」只从官网取图，不回落到通用图搜。
+def test_a_hall_inside_a_campus_falls_back_to_web_after_official(monkeypatch):
+    """「深圳技术大学图书馆」官网只给出一张时，仍要回落通用图搜补图。
 
-    2026-11-13 实测：官网是 JS 渲染，静态 HTML 一张图都没有；放开浏览器后
-    拿到馆舍实拍。而通用图搜给的是本校首页横幅与"新闻中心"栏目图 —— 全都
-    不是图书馆。所以这一类不再回落。
+    2026-12-17：原 public 路线的「只认官网」分支已删除 —— 实测
+    lib.sztu.edu.cn 是 JS 单页，浏览器每页 0 张，卡着不回落的结果是每次
+    「更多图片」都只剩首图（自助还书机），还会被复用成"还是前面那张"。
+    首图仍由 ``_spot_photo_ex``（官网优先）给出，官网不够再由网页层补。
     """
+    first = _photo("https://lib/1.jpg", "网页")
+    monkeypatch.setattr(travel, "_spot_photo_ex", lambda *a, **k: (first, "", None))
+    monkeypatch.setattr(travel, "_amap_more_photos", lambda *a, **k: [])
     called: list[tuple] = []
-    monkeypatch.setattr(travel, "_spot_photo_ex", lambda *a, **k: (None, "", None))
-    monkeypatch.setattr(
-        _webimg,
-        "find_official_photos",
-        lambda name, city="", *, want=1, demand=None, skip=None: (
-            called.append((name, want)) or ([_photo("https://lib/1.jpg", "网页")], "", None)
-        ),
-    )
-    monkeypatch.setattr(
-        _webimg, "find_more_photos", lambda *a, **k: pytest.fail("图书馆不该走通用图搜")
-    )
+
+    def fake_more(name, city="", *, want=1, demand=None, anchor="", skip=None, **kw):
+        called.append((name, want, bool(kw.get("wide"))))
+        return ([_photo("https://web/2.jpg", "网页")], "", None)
+
+    monkeypatch.setattr(_webimg, "find_more_photos", fake_more)
 
     photos, _note, link = travel._spot_photos_at_point(
         "深圳技术大学图书馆", "深圳", "", want=2
     )
 
-    assert called == [("深圳技术大学图书馆", 2)]
-    assert len(photos) == 1 and link is None
+    assert called == [("深圳技术大学图书馆", 1, False)]
+    assert [p["origin"] for p in photos] == ["https://lib/1.jpg", "https://web/2.jpg"]
+    assert link is None
 
 
 def test_a_lake_inside_a_campus_still_uses_image_search(monkeypatch):

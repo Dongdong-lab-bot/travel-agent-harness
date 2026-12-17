@@ -830,6 +830,12 @@ def pick_search_results(
             continue
         if not _relevant(text, name):
             continue
+        # 机构名必须严格对上（2026-12-17）：名称含「XX大学/学院/图书馆…」时，
+        # 4 字连续命中太松 ——「深圳技术大学图书馆」会放过「深圳职业技术大学
+        # 图书馆」（公共片段「技术大学」4 字），把别校的图当成本馆的。
+        org = _org_scope(name)
+        if org and not _org_in(text, org):
+            continue
         hits = _name_hits(text, name)
         density = _name_hits(title, name) / max(len(title), 8)
         in_city = 1 if (eff_city and eff_city in _norm_name(text)) else 0

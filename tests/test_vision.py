@@ -18,6 +18,7 @@ from agent_harness.tools import _vision
 
 PHOTO = {
     "kind": "photo",
+    "subject": "landscape",
     "water": "none",
     "water_share": 0.0,
     "time": "day",
@@ -71,12 +72,31 @@ def test_an_indoor_shot_is_never_sent():
     assert "室内" in why
 
 
+@pytest.mark.parametrize("subject", ["sign", "facility", "object", "people"])
+def test_only_landscape_or_architecture_is_sent(subject):
+    """配图只要风景或建筑（2026-12-17 用户定）。
+
+    实测事故：莲花山公园给过停车场收费牌（sign）、市民中心给过地铁出入口
+    站名牌（facility）、深技大图书馆给过自助还书机（facility）。这些图是
+    真实拍摄的彩色室外照，形态/颜色/室内外闸都拦不住，只能按画面主体拦。
+    """
+    ok, why = _vision.fits(_tag(subject=subject), {})
+    assert ok is False
+    assert "风景或建筑" in why
+
+
+@pytest.mark.parametrize("subject", ["landscape", "architecture", "unknown"])
+def test_landscape_architecture_or_undecided_passes(subject):
+    ok, why = _vision.fits(_tag(subject=subject), {})
+    assert (ok, why) == (True, "")
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("color", "unknown"), ("scene", "unknown")],
+    [("color", "unknown"), ("scene", "unknown"), ("subject", "unknown")],
 )
 def test_undecided_color_or_scene_still_passes(field, value):
-    """没看清颜色/室内外时按"未判定放行"，不能因为模型拿不准就把好图全拦。"""
+    """没看清颜色/室内外/主体时按"未判定放行"，不能因为模型拿不准就把好图全拦。"""
     ok, why = _vision.fits(_tag(**{field: value}), {})
     assert (ok, why) == (True, "")
 
@@ -191,6 +211,7 @@ def test_parse_digs_json_out_of_a_sentence():
     ("raw", "field", "expected"),
     [
         ({"kind": "水彩画"}, "kind", "unknown"),
+        ({"subject": "food"}, "subject", "unknown"),
         ({"water": "ocean"}, "water", "unknown"),
         ({"time": "dusk"}, "time", "unknown"),
         ({"scene": "somewhere"}, "scene", "unknown"),

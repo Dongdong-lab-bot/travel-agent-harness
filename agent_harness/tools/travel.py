@@ -1655,42 +1655,13 @@ def _spot_photos_at_point(
     seen = set(skip) | {str(photo.get("origin") or "") for photo in photos}
 
     web_note = ""
-    # "一个馆/一栋楼"才只认官网；湖、草坪、广场这类校园景物仍走通用图搜 ——
-    # 官网里它们没有独立页面，检索只会命中「湖畔新楼」这种同名楼宇。
-    official_only = _is_public_site(subject) and _is_building_scene(subject)
-    if len(photos) < want and official_only:
-        # **机构/校园里的具体场景：只从它自己的官网取，而且要开浏览器**
-        # （2026-11-13 用户的原话："细到具体的校内场景时，直接带上具体场景重新
-        # 走 public，重新去浏览器找"）。高校与图书馆的站点多是 JS 渲染，静态
-        # HTML 里没有正文图；而全网图搜回来的是**别的学校、别处的同名场馆**，
-        # 或者本校首页的横幅与栏目图标 —— 实测「深圳技术大学图书馆」多给的
-        # 四张里，一张是"新闻中心"栏目图、三张是招生网横幅。
-        #
-        # 所以这一类**不再回落到通用网页层**：宁可少给几张，也不拿校园横幅
-        # 冒充图书馆。少给了会照实写在 ``notes`` 里。
-        try:
-            found, official_note, official_link = _webimg.find_official_photos(
-                subject, city, want=want - len(photos), demand=demand, skip=seen
-            )
-        except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
-            found, official_note, official_link = [], "", None
-        for photo in found:
-            origin = str(photo.get("origin") or "")
-            if origin and origin in seen:
-                continue
-            photo = dict(photo)
-            photo.setdefault("caption", name)
-            photo["markdown"] = _photo_markdown(photo)
-            photos.append(photo)
-            if origin:
-                seen.add(origin)
-        if not photos and isinstance(official_link, dict):
-            return [], official_note or note, official_link
-        if found:
-            web_note = official_note or web_note
-        elif not photos:
-            web_note = official_note or "官网里没有可用的大图"
-
+    # 2026-12-17：**不再有“只认官网”的独立分支**（原 public 路线的残留）。
+    # 首图那一步（``_spot_photo_ex``）已经对机构类地点官网优先；这里补图若官网
+    # 给不够（实测 lib.sztu.edu.cn 是 JS 单页，浏览器每页 0 张），再卡着不许
+    # 回落通用图搜，结果就是「图书馆一张新图都没有」。现在和普通点一样：
+    # 高德同一 POI 补图 → 网页图搜兜底（泛搜结果照旧过名称相关、错城、视觉
+    # 彩色/室外/风景或建筑闸，不会把校徽横幅当馆舍实拍）。
+    #
     # 补图顺序（2026-12-16 用户定：高德 POI 与网页图搜调换）：
     # **高德同一 POI 的 photos[] 先补** —— 一次检索拿回、同点位实拍最稳、最快；
     # 不够再走网页图搜（Bing 图搜 + 抓页内图，慢且偶尔跑偏）。
@@ -1722,7 +1693,7 @@ def _spot_photos_at_point(
                 photos.append(photo)
                 seen.add(str(photo.get("origin") or ""))
 
-    if len(photos) < want and not official_only:
+    if len(photos) < want:
         # 高德补过之后仍不够才走网页图搜（Bing 图搜 + 抓页内图，慢且偶尔跑偏）。
         web_kwargs: dict[str, Any] = {
             "want": want - len(photos),

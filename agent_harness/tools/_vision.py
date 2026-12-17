@@ -85,6 +85,16 @@ _KIND_CN = {
 }
 
 _OK_KINDS = frozenset({"photo", "unknown"})
+#: 配图只要**风景/建筑**（2026-12-17 用户定：莲花山公园发过停车场收费牌、市民中心
+#: 发过地铁出入口站名牌、深技大图书馆发过自助还书机）。标牌、设施特写、物品、
+#: 人物都不算风景建筑 —— 即使它们是真实拍摄的彩色室外照。
+_OK_SUBJECTS = frozenset({"landscape", "architecture", "unknown"})
+_SUBJECT_CN = {
+    "sign": "标牌/文字牌",
+    "facility": "交通设施/设备特写",
+    "object": "物品特写",
+    "people": "人物画面",
+}
 _OK_WATERS = frozenset({"lake", "pond", "river", "sea", "reservoir", "wetland"})
 _DEAD_WATERS = frozenset({"fountain", "pool"})
 _ALL_WATERS = _OK_WATERS | _DEAD_WATERS | {"none", "unknown"}
@@ -122,6 +132,7 @@ _SYSTEM = (
 _ASK = """标注这张图的客观属性，只输出这个 JSON：
 {
   "kind": "photo|film|map|illustration|screenshot|logo|collage",
+  "subject": "landscape|architecture|sign|facility|object|people|unknown",
   "water": "lake|river|sea|pond|reservoir|wetland|fountain|pool|none",
   "water_share": 0.0,
   "time": "day|night|unknown",
@@ -140,6 +151,20 @@ _ASK = """标注这张图的客观属性，只输出这个 JSON：
   screenshot=屏幕截图（含浏览器、聊天、PPT 界面）；
   logo=徽标、印章、纯图形标志；
   collage=多张照片上下/左右拼接成一张长图。
+- subject: 这张图的**画面主体**是什么（只看主体，不要因为背景有天空/建筑就选景观）：
+  landscape=自然或城市景观为主：山水、湖海、绿地、公园、广场全景、街景远景、
+      天际线、夜景灯光；
+  architecture=建筑/构筑物外观为主：楼宇、场馆、塔、桥、寺庙、牌坊、校园建筑
+      的整体外立面/外形；
+  sign=标牌/指示牌/收费牌/价目表/公告牌/招牌/站名牌/文字展板/海报，画面由
+      文字和标志主导（常见于停车场收费标准牌、园区导览牌、通知公告）；
+  facility=交通设施或设备设施特写：地铁/车站出入口（带站名牌、闸机、通道）、
+      站台、自助售票机、自助还书机、取款机、停车场道闸、电梯、办事大厅门脸等；
+  object=物品、美食、商品、展品、车辆特写；
+  people=人物或人群为主；
+  unknown=看不出主体。
+  注意：地铁站出入口、门口挂着大字的办事大厅/服务中心门脸、自动机器，都算
+  facility 或 sign，不算 architecture / landscape。
 - water: 画面里的水面类型；完全没有水就填 none；看不出填 unknown。
   lake=湖泊，pond=池塘/小水塘，reservoir=水库，wetland=湿地，
   river=河流/河道，sea=海/海湾，fountain=喷泉，pool=游泳池。
@@ -158,7 +183,7 @@ _CACHE_MAX = 512
 #: 判据版本。**改了 ``_ASK`` 的字段或口径就必须改它** —— 缓存的键是图片内容，
 #: 不带版本时，同一张图会一直返回按老口径打的标签：新增 ``film`` 之后那张
 #: 影视剧封面仍然会命中旧的 ``kind=photo``，等于判据白改。
-_TAGGER_VERSION = b"2026-12-17-color-outdoor"
+_TAGGER_VERSION = b"2026-12-17-subject-landscape-building"
 
 _CRED: tuple[str, str] | None | bool = False  # False = 还没读过
 
@@ -257,6 +282,7 @@ def _parse(text: str) -> dict[str, Any]:
         return {}
 
     kind = str(data.get("kind") or "").strip().lower()
+    subject = str(data.get("subject") or "").strip().lower()
     water = str(data.get("water") or "").strip().lower()
     when = str(data.get("time") or "").strip().lower()
     scene = str(data.get("scene") or "").strip().lower()
@@ -277,6 +303,11 @@ def _parse(text: str) -> dict[str, Any]:
 
     return {
         "kind": kind if kind in _OK_KINDS | REJECT_KINDS else "unknown",
+        "subject": (
+            subject
+            if subject in _OK_SUBJECTS | set(_SUBJECT_CN)
+            else "unknown"
+        ),
         "water": water if water in _ALL_WATERS else "unknown",
         "water_share": _share(data.get("water_share")),
         "time": when if when in {"day", "night"} else "unknown",
@@ -433,6 +464,9 @@ def fits(tags: dict[str, Any], demand: dict[str, Any] | None = None) -> tuple[bo
         return False, "是黑白照片，不是彩色实景"
     if str(tags.get("scene") or "unknown") == "indoor":
         return False, "是室内画面，不是室外景观"
+    subject = str(tags.get("subject") or "unknown")
+    if subject not in _OK_SUBJECTS:
+        return False, f"不是风景或建筑画面（{_SUBJECT_CN.get(subject, subject)}）"
 
     need_water = demand.get("water")
     if need_water:
