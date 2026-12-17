@@ -927,6 +927,123 @@ def test_official_page_still_rejects_daytime_photos_when_night_is_demanded(
     assert link["count"] == 2
 
 
+def test_gov_page_with_two_valid_photos_still_degrades_to_a_link(monkeypatch):
+    """政府门户（gov.cn）不是机构自己的官网：即使标题/图片都对得上、两张都合格，
+    也不能享"绝对可信取第一张"，仍按多图分不清降级给链接（2026-12-17 收紧）。"""
+    page = "https://www.sz.gov.cn/edu/notice/2026.html"
+    items = [
+        {
+            "src": "https://www.sz.gov.cn/img/a.jpg",
+            "title": "深圳大学校园开放日",
+            "page": page,
+            "thumb": "",
+        },
+        {
+            "src": "https://www.sz.gov.cn/img/b.jpg",
+            "title": "深圳大学校园开放日",
+            "page": page,
+            "thumb": "",
+        },
+    ]
+    monkeypatch.setattr(_webimg, "_image_items", lambda *a, **k: list(items))
+    monkeypatch.setitem(_webimg._PAGE_TITLES, page, "深圳大学校园开放日")
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda src, *_a, **_k: ("/assets/spots/" + str(src).rsplit("/", 1)[-1], None),
+    )
+    monkeypatch.setattr(_vision, "describe", lambda *_a, **_k: dict(PHOTO_TAGS))
+
+    photo, note, link = _webimg._from_search("深圳大学", "深圳大学", "深圳")
+    assert photo is None
+    assert link is not None and link["url"] == page
+    assert link["count"] == 2
+    assert "无法确定" in note
+
+
+def test_a_similar_school_domain_is_not_trusted_as_the_official_site(monkeypatch):
+    """别家学校的官网（sztu.edu.cn）即使混进了本校的图搜标题，也不能通过
+    "本机构官网"校验 —— 页面标题写的是「深圳技术大学」，`_org_in` 整串比对
+    「深圳大学」不通过（两者最长连续公共片段只有 2 字）。"""
+    page = "https://www.sztu.edu.cn/xw/2026.htm"
+    items = [
+        {
+            "src": "https://www.sztu.edu.cn/img/a.jpg",
+            "title": "深圳大学校园夜景",
+            "page": page,
+            "thumb": "",
+        },
+        {
+            "src": "https://www.sztu.edu.cn/img/b.jpg",
+            "title": "深圳大学校园夜景",
+            "page": page,
+            "thumb": "",
+        },
+    ]
+    monkeypatch.setattr(_webimg, "_image_items", lambda *a, **k: list(items))
+    monkeypatch.setitem(_webimg._PAGE_TITLES, page, "深圳技术大学新闻网")
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda src, *_a, **_k: ("/assets/spots/" + str(src).rsplit("/", 1)[-1], None),
+    )
+    monkeypatch.setattr(_vision, "describe", lambda *_a, **_k: dict(PHOTO_TAGS))
+
+    photo, note, link = _webimg._from_search("深圳大学", "深圳大学", "深圳")
+    assert photo is None
+    assert link is not None and link["url"] == page
+    assert link["count"] == 2
+
+
+@pytest.mark.parametrize(
+    "page,title,expected",
+    [
+        ("https://www.szu.edu.cn/", "深圳大学", True),
+        ("https://www.szu.edu.cn/xxgk/", "深圳大学 - 学校概况", True),
+        ("https://www.sztu.edu.cn/", "深圳技术大学", False),
+        ("https://www.sztu.edu.cn/", "深圳技术大学新闻网", False),
+        ("https://www.sz.gov.cn/edu/", "深圳大学 - 深圳市教育局", False),
+        ("https://www.sz.gov.cn/edu/", "深圳技术大学 - 深圳市教育局", False),
+    ],
+)
+def test_own_official_page_requires_strict_org_name_and_excludes_gov_ports(
+    monkeypatch, page, title, expected
+):
+    """``_own_official_page``：政府门户排除；官网页面标题必须严格含机构全名。
+
+    深圳大学 vs 深圳技术大学：整串出现或漏一字（≥4 字连续），两校互不通过。
+    """
+    monkeypatch.setitem(_webimg._PAGE_TITLES, page, title)
+    assert _webimg._own_official_page(page, "深圳大学") is expected
+
+
+def test_org_scope_only_treats_real_institutions_as_org_names():
+    """机构名校验只对学校/场馆/医院这类机构开；公园/景区不享受"官网绝对可信"。"""
+    assert _webimg._org_scope("深圳大学") == "深圳大学"
+    assert _webimg._org_scope("深圳技术大学人工湖") == "深圳技术大学"
+    assert _webimg._org_scope("深圳大学图书馆") == "深圳大学"
+    assert _webimg._org_scope("坪山河湿地公园") == ""
+    assert _webimg._org_scope("深圳湾公园") == ""
+
+
+def test_official_pages_do_not_take_a_gov_portal_or_another_school_as_root_domain(
+    monkeypatch,
+):
+    """官网根域发现要核标题机构名、并排除 gov 门户：问「深圳大学」时结果里
+    出现「深圳大学 - 深圳市教育局」（sz.gov.cn）和「深圳技术大学」
+    （sztu.edu.cn），两条都不能当成本机构的官网根域。"""
+    monkeypatch.setattr(
+        _webimg,
+        "_search_items",
+        lambda *a, **k: [
+            {"title": "深圳大学 - 深圳市教育局", "url": "https://www.sz.gov.cn/edu/"},
+            {"title": "深圳技术大学", "url": "https://www.sztu.edu.cn/"},
+        ],
+    )
+    pages = _webimg._official_pages("深圳大学", "深圳大学")
+    assert pages == []
+
+
 def test_official_first_falls_through_to_image_search_when_there_is_no_official_page(
     monkeypatch, real_find_photos
 ):

@@ -1216,6 +1216,79 @@ def _root_domain(url: str) -> str:
     return host
 
 
+def _is_org_site(url: str) -> bool:
+    """是不是**机构自己的站点**（可作"官网绝对可信"的候选）。
+
+    只看 ``_OFFICIAL_SUFFIXES`` 不够：``gov.cn`` 是**政府门户**（一个网站讲
+    好几所学校/场馆是常态），它不等于"这个机构的官网" —— 把政府网页当机构
+    官网，网页里同框的另一家机构的图就可能被当成本机构的图发出去（2026-12-17
+    用户提出的场景）。所以这里把 ``.gov.cn`` 排除在"机构官网"之外，它按普通
+    页面处理（多图分不清仍降级给链接，不会"取第一张"）。
+    """
+    if not _is_official(url):
+        return False
+    return not _host(url).endswith(".gov.cn")
+
+
+#: 判"名字本身是不是一家机构"用的词尾（比 ``_INSTITUTION_WORDS`` 窄：
+#: 公园/景区/车站只是地点，不享受"机构官网图片绝对可信"）。
+_ORG_TRUST_WORDS = (
+    "大学",
+    "学院",
+    "中学",
+    "小学",
+    "学校",
+    "医院",
+    "图书馆",
+    "博物馆",
+    "美术馆",
+    "体育馆",
+    "科技馆",
+)
+
+
+def _org_scope(name: str) -> str:
+    """``name`` 里的**机构全名**；不是机构名就返回空串。
+
+    ``深圳技术大学人工湖`` → ``深圳技术大学``；``深圳大学图书馆`` → ``深圳大学``；
+    ``深圳大学`` → ``深圳大学``（``_split_place`` 对"纯机构名"切不出对象，
+    返回 org 为空，这里按词尾补回整串）。``坪山河湿地公园`` → ``""``。
+    """
+    org, _obj = _split_place(name)
+    if org:
+        return org
+    text = _norm_name(name)
+    for word in _ORG_TRUST_WORDS:
+        if text.endswith(word) and len(text) > len(word):
+            return text
+    return ""
+
+
+def _own_official_page(page: str, name: str, *, title_hint: str = "") -> bool:
+    """这个页面是不是**目标机构自己的官网**（可享"多图取第一张"的绝对可信）。
+
+    2026-12-17 用户追问「只看后缀会不会把深圳技术大学/深圳大学或政府网页混了」
+    之后的收紧，三道都要过：
+
+    1. 域名是机构站点（``_is_org_site``：排除 ``gov.cn`` 政府门户）；
+    2. ``name`` 里能切出机构全名（``_org_scope``，公园/景区这类地点不享受）；
+    3. 页面自己的标题（缓存里的 ``page_title``，图搜路径退回图片标题提示）
+       出现**这个机构全名** —— 走 ``_org_in``：整串出现或只漏一字（且 ≥4 字
+       连续）。``深圳技术大学`` 不会通过 ``深圳大学`` 的校验（两者最长连续
+       公共片段只有 2 字）；简称与全名也互不通用（"深大" 不是 "深圳大学" 的
+       连续子串）。
+    """
+    if not _is_org_site(page):
+        return False
+    org = _org_scope(name)
+    if not org:
+        return False
+    title = page_title(page) or (title_hint or "").strip()
+    if not title:
+        return False
+    return _org_in(title, org)
+
+
 def _org_in(text: str, org: str) -> bool:
     """``text`` 里出现的是不是**这个**机构（``深圳技术大学`` 不是 ``南宁师范大学``）。
 
@@ -1599,6 +1672,10 @@ def _official_pages(
     对用户有用，收进这里当兜底。
     """
     org, obj = _split_place(name)
+    # 纯机构名（「深圳大学」）切不出对象，``org`` 为空；但收根域时必须拿
+    # 机构全名去核标题，否则「深圳大学 官网」里混进别家学校官网会把别家
+    # 根域当成本机构的（2026-12-17 用户担心深圳大学/深圳技术大学混淆）。
+    org_guard = org or _org_scope(name)
     keyword = obj or name
     noun = keyword[-1:] if keyword else ""
 
@@ -1622,21 +1699,28 @@ def _official_pages(
         for item in items:
             url = str(item.get("url") or "")
             title = str(item.get("title") or "")
-            if not _is_official(url):
+            if not _is_org_site(url):
                 continue
             # 域名也必须属于**这个**机构：问"深圳技术大学人工湖"时，第一条官方
             # 结果常是「南宁师范大学师园学院·人工湖」，它的域名 gxsy.edu.cn 一旦
             # 被当成根域，后面的站内搜索就全跑到别人学校去了（实测踩过）。
-            if org and not _org_in(title, org):
+            # ``_org_in`` 要求整串或漏一字（且 ≥4 字连续）：深圳技术大学 过不了
+            # 深圳大学 这一关。
+            if org_guard and not _org_in(title, org_guard):
                 continue
             root = _root_domain(url)
             if root and root not in roots:
                 roots.append(root)
-    if not roots and org:
+    if not roots and org_guard:
         # 上面两条查询都没遇到官方域名时，才单独问一次"机构 官网"来发现根域。
-        for item in _search_items(f"{org} 官网"):
+        for item in _search_items(f"{org_guard} 官网"):
             url = str(item.get("url") or "")
-            if not _is_official(url):
+            title = str(item.get("title") or "")
+            if not _is_org_site(url):
+                continue
+            # 这次同样要核标题机构名：不核的话，"深圳大学 官网"返回的第一条
+            # 官方结果若是别家学校（sztu.edu.cn），整个站内搜索都会跑偏。
+            if not _org_in(title, org_guard):
                 continue
             root = _root_domain(url)
             if root and root not in roots:
@@ -1653,6 +1737,12 @@ def _official_pages(
             anchor=anchor,
             body_probe=body_probe,
         ):
+            # 只收**已验证根域**下的页面（roots 不含 gov.cn 门户、且来自
+            # 标题含机构全名的结果）。``_collect_pages`` 的 official_only 宽松地
+            # 放行所有官方后缀（含政府站），这里再把一道关：政府网页/别校页面
+            # 不进"机构官网"这一层，免得被当成本机构的官网图。
+            if _root_domain(url) not in roots:
+                continue
             if url not in pages:
                 pages.append(url)
         if len(pages) >= limit:
@@ -1675,6 +1765,8 @@ def _official_pages(
                 anchor=anchor,
                 body_probe=body_probe,
             ):
+                if _root_domain(url) not in roots:
+                    continue
                 if url not in pages:
                     pages.append(url)
             if len(pages) >= limit:
@@ -2160,11 +2252,21 @@ def _from_search(
             last_error = "图片搜索：结果与地点名不沾边"
             continue
         for page, group in group_by_page(picked)[:_MAX_PAGE_GROUPS]:
-            # 图搜命中的是机构官网页面时同样「绝对可信」（2026-12-17）：页面上的
-            # 图都是这个机构自己发的，多张都合格时取相关性最高的第一张，不再判
-            # "分不清"给链接。视觉形态/需求闸在 ``_photo_from_many`` 里照常生效。
+            # 图搜命中的页面**属于目标机构自己的官网**时同样「绝对可信」
+            # （2026-12-17）：多张都合格时取相关性最高的第一张，不再判"分不清"。
+            # 这里必须过 ``_own_official_page`` 而不是只看 ``_is_official``：
+            # 政府门户（gov.cn）或别家学校的官网里混进同名/相近校名的图时，
+            # 不能当成本机构的官网图来"取第一张"。视觉形态/需求闸照常逐张判。
             photo, error = _photo_from_many(
-                group, name, page, demand, accept_first=_is_official(page)
+                group,
+                name,
+                page,
+                demand,
+                accept_first=_own_official_page(
+                    page,
+                    name,
+                    title_hint=str((group[0] if group else {}).get("title") or ""),
+                ),
             )
             if photo:
                 return photo, "", None
@@ -2383,6 +2485,14 @@ def _photo_from_page(
     if not images:
         return None, "网页图片：页面里没有可用的实拍大图", None
     is_official_page = _is_official(page) if official is None else official
+    # 只有**目标机构自己的官网**才享「多张合格取第一张」（2026-12-17 收紧）：
+    # 官方直抓路径的 ``official=True`` 来自已验根的官网页面（见
+    # ``_official_pages`` / ``_from_pages``）；其余页面（图搜召回的官网页、
+    # 政府门户、别的学校站）逐字过 ``_own_official_page``：域名属机构站点、
+    # 名字带机构全名、页面标题也含这个全名。
+    trusted_official = bool(is_official_page) and (
+        official is True or _own_official_page(page, name)
+    )
     picked = pick_images(images, limit=len(images))
     if len(picked) >= _MAX_IMAGES_PER_POST:
         # **官网首页的图要往后多看几张**（2026-11-13 实测）：图书馆首页的轮播
@@ -2396,7 +2506,7 @@ def _photo_from_page(
             demand,
             budget=8 if is_official_page else _VISION_PROBES,
             # 机构官网：多张都合格时按顺序取第一张，不再"分不清"降级给链接
-            accept_first=is_official_page,
+            accept_first=trusted_official,
         )
         if photo:
             return photo, "", None
@@ -2480,8 +2590,16 @@ def _from_pages(
     for page in pages:
         # 官网这一层允许"静态为空时开浏览器"（见 ``_photo_from_page(browser=)``）：
         # 高校/图书馆站点普遍是 JS 渲染，不跑 JS 读不到任何正文图。
+        # ``official=True`` 只给 ``official_first``：``_official_pages`` 返回的
+        # 页面都已验过根域归属（根域来自标题含机构全名的官方结果，且排除
+        # gov.cn 政府门户），可放心享"官网绝对可信"；普通路径不传，逐页按
+        # ``_own_official_page`` 严格判。
         photo, error, link = _photo_from_page(
-            page, name, demand=demand, browser=allow_browser
+            page,
+            name,
+            demand=demand,
+            browser=allow_browser,
+            official=True if official_first else None,
         )
         if photo:
             return photo, "", None
