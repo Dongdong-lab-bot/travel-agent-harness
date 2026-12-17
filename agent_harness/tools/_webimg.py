@@ -2667,10 +2667,17 @@ _MAX_PER_REGION_PAGE = 2
 #: 页内仍然最多 2 张（同一篇文章的同机位图重复度高），靠多开页面凑数。
 _MULTI_MAX = 4
 
-#: 区域通道最多开几个专题页。从 2 改成 3（2026-12-17）：每页最多 2 张，2 页的
-#: 理论上限只有 4 张，默认要 5 张时永远"凑不满"；3 页 × 2 张 = 6 张才够封顶。
+#: 区域通道最多**开出图**的专题页数（每页最多 2 张，3 页 × 2 = 6 张才够默认 5 张）。
 #: 第一页静态拿不到图时才会开浏览器，后两页静态读（约 1~3 秒/页）。
+#: 注意这是"有产出的页"上限，不是"打开过的页"上限 —— 见 ``_REGION_PAGE_TRIES``。
 _REGION_PAGES = 3
+
+#: 区域通道最多**打开**几个候选页（含一张图都拿不到的页）。2026-12-17 实测
+#: 「福田区」：前 3 页里第 1 页是纯文字列表（浏览器兜底后仍 0 张），后两页各 2 张 →
+#: 只凑到 4 张。0 张的页白占一个名额，后面的攻略页根本没轮到。所以 0 张不算产出，
+#: 继续看下一个候选；候选池也相应多收几页。上限仍是有限值：每多开一页都是一次
+#: 视觉判定（甚至一次 5~8 秒的浏览器渲染）。
+_REGION_PAGE_TRIES = 5
 
 #: 「一个地点要多张」（多机位）时最多看几个页面。三页是为了**容错**：这一层
 #: 全是静态读（1~2 秒/页），前两页常见"打不开/正文是懒加载"（政府站证书、
@@ -2985,16 +2992,22 @@ def _from_region_articles(
         ):
             if url not in pages:
                 pages.append(url)
-        if len(pages) >= _REGION_PAGES:
+        if len(pages) >= _REGION_PAGE_TRIES:
             break
 
     photos: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for index, page in enumerate(pages[:_REGION_PAGES]):
+    productive = 0
+    for page in pages[:_REGION_PAGE_TRIES]:
         # 每页都允许浏览器兜底，但 ``_photos_from_page`` 只在静态 HTML 一张都
         # 取不到时才真开（见函数说明）：澎湃/微信这类懒加载页靠它补齐，
         # 静态有图的页不付 5~8 秒。
-        for photo in _photos_from_page(page, name, demand=demand, browser=True):
+        found = _photos_from_page(page, name, demand=demand, browser=True)
+        if not found:
+            # 0 张的页（纯文字列表/打不开）不占名额，继续试后面的候选页。
+            continue
+        productive += 1
+        for photo in found:
             origin = str(photo.get("origin") or "")
             if origin and origin in seen:
                 continue
@@ -3003,6 +3016,8 @@ def _from_region_articles(
             photos.append(photo)
             if len(photos) >= want:
                 return photos, "", None
+        if productive >= _REGION_PAGES:
+            break
 
     if len(photos) < want:
         # 专题页不够（很常见：本地宝那类攻略页是纯文字列表，二十张 <img> 全是

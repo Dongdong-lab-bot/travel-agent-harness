@@ -196,6 +196,54 @@ def test_region_stops_after_configured_pages(monkeypatch) -> None:
     assert len(opened) == _webimg._REGION_PAGES
 
 
+def test_region_zero_yield_page_does_not_consume_a_slot(monkeypatch) -> None:
+    """0 张的候选页不占「出图页」名额 —— 后面还有页就继续试。
+
+    实测福田区：前 3 页里第 1 页是纯文字列表（浏览器兜底后仍 0 张），后两页各 2 张，
+    只凑到 4 张；第 4 个候选页根本没轮到。
+    """
+    _stub_search(
+        monkeypatch,
+        [f"https://p{i}.example/x" for i in range(4)],
+    )
+    opened: list[str] = []
+
+    def _page(page, name, **k):
+        opened.append(page)
+        if "p0.example" in page:
+            return []
+        return [_photo(f"{page}#1"), _photo(f"{page}#2")]
+
+    monkeypatch.setattr(_webimg, "_photos_from_page", _page)
+
+    photos, _note, link = _webimg._from_region_articles(
+        "深圳福田区", "福田区", theme="夜景", want=5
+    )
+
+    assert len(photos) == 5 and link is None
+    assert len(opened) == 4, "0 张的第 1 页不该把第 4 页挤掉"
+
+
+def test_region_candidate_tries_are_capped(monkeypatch) -> None:
+    """全是 0 张页也不能无限开下去：打开数封顶在 ``_REGION_PAGE_TRIES``。"""
+    _stub_search(
+        monkeypatch,
+        [f"https://p{i}.example/x" for i in range(9)],
+    )
+    opened: list[str] = []
+
+    def _page(page, name, **k):
+        opened.append(page)
+        return []
+
+    monkeypatch.setattr(_webimg, "_photos_from_page", _page)
+
+    _webimg._from_region_articles("深圳福田区", "福田区", theme="夜景", want=5)
+
+    assert len(opened) == _webimg._REGION_PAGE_TRIES
+    assert _webimg._REGION_PAGE_TRIES >= _webimg._REGION_PAGES
+
+
 def test_region_asks_two_per_page(monkeypatch) -> None:
     """每页最多两张 —— 传下去的 ``limit`` 必须是 2，不是 5。"""
     _stub_search(monkeypatch, ["https://a.example/1"])
