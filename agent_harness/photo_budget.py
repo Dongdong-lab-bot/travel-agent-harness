@@ -29,6 +29,8 @@ __all__ = [
     "PHOTO_BUDGET",
     "begin",
     "end",
+    "limit",
+    "raise_limit",
     "remaining",
     "spend",
     "used",
@@ -54,6 +56,27 @@ def begin(limit: int = PHOTO_BUDGET) -> None:
 def end() -> None:
     """关掉额度（回到"不限额"）。异常路径上用，避免状态带到下一轮。"""
     _BUDGET.set(None)
+
+
+def limit() -> int:
+    """这一轮当前的额度上限；没有开启额度时返回默认的 ``PHOTO_BUDGET``。"""
+    box = _BUDGET.get()
+    if box is None:
+        return PHOTO_BUDGET
+    return max(0, int(box["limit"]))
+
+
+def raise_limit(new_limit: int) -> None:
+    """把这一轮的额度上限**抬高**到至少 ``new_limit``（单点“更多图片”专用）。
+
+    只抬不降：用户明确要 10 张某个地点时，``spot_photos`` 会先把本轮额度从默认
+    5 抬到 10；已经用掉的张数照常计入，不会因此多给一轮。没有开启额度
+    （脚本/测试直调）时是空操作，保持"不限额"语义。
+    """
+    box = _BUDGET.get()
+    if box is None:
+        return
+    box["limit"] = max(int(box["limit"]), max(0, int(new_limit)))
 
 
 def remaining() -> int | None:

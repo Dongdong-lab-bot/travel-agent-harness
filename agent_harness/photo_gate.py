@@ -58,6 +58,7 @@ def check(
     photo: dict[str, Any],
     *,
     allow_reuse: bool = False,
+    allow_own: bool = False,
     grace: float = 15.0,
 ) -> tuple[bool, str]:
     """过闸：``(是否放行, 原因)``。
@@ -67,6 +68,12 @@ def check(
 
     ``allow_reuse=True`` 只用于"用户明确要再看一次"：仍然算出原因（好让模型
     如实说"还是前面那张"），但**放行**，不丢。
+
+    ``allow_own=True`` 给"这一轮刚取回、准备交付"的最终闸门：``own`` 是
+    本轮链路自己下载的图，超过宽限期后内层已经 ``mark`` 过，若按普通规则
+    会被误判成"刚给过"（2026-12-17 实测：10 张多图里 4 张高德图下载+视觉
+    超过 15 秒，在 ``spot_photos`` 最终闸门被整批丢掉）。它只放行 ``own``，
+    历史真看过的图照拦。
 
     无论放行与否都会 ``mark``：这一轮工具已经返回过它，同一轮里另一条路径
     不该再下载、再判定第二遍。
@@ -102,6 +109,9 @@ def check(
     own = bool(reason) and photo_shown.is_own(origin, fp)
 
     photo_shown.mark(key, origin, name, fp or None)
+    if reason and own and allow_own:
+        # 本轮自己刚取回的图，不被内层 mark 误伤；理由仍为空（不是"旧图"）。
+        return True, ""
     if reason and not allow_reuse:
         return False, reason
     if own:

@@ -83,6 +83,10 @@ _SEARCH_LIMIT = 12
 #: 换帖 —— 每页仍只取 2 张，放大的是候选面，不是单页张数。
 _MORE_SEARCH_LIMIT = 24
 
+#: 单点“更多图片”模式的候选池（2026-12-17）：24 条里要凑 10 张、还要跳过上一轮
+#: 已展示的图，候选面必须再放开一档；实际能拿多少仍受 ``_RAW_SEARCH_LIMIT`` 限制。
+_WIDE_SEARCH_LIMIT = 60
+
 #: 图搜**原始**候选要抓多少条。``_SEARCH_LIMIT`` 是"挑完给几张"的上限，
 #: 但页面里前十几条常常全是图库站的素材预览（搜「深圳大学文山湖」时，前 12 条
 #: 有 9 条来自文秘苑/昵图）。只解析 12 条等于把后面的搜狐图集全丢了 ——
@@ -2655,10 +2659,19 @@ def _from_pages(
 #: 区域图集默认给几张。2026-11-11 用户定："用户需要多张/多张图片时，默认是 5 张"。
 DEFAULT_REGION_PHOTOS = 5
 
+#: 单个**具体地点**明确要“更多图片”时，一次最多交付几张（2026-12-17 第一阶段）。
+#: 先放在 10 张验证候选池、视觉闸与耗时，再决定是否提到 20~30。
+SINGLE_POINT_MAX = 10
+
 #: **一个页面最多取几张**。用户的原话是"每个节点最多只能取两张，然后往下取图"——
 #: 节点在这里就是"一篇文章/一个页面"。取两张的理由：同一篇攻略里的图风格重复度高，
 #: 第三张开始基本是同机位换角度，对"看看这片区"没有新增信息，却要多付一次视觉判定。
 _MAX_PER_REGION_PAGE = 2
+
+#: 单点“更多图片”模式下每页最多取几张（2026-12-17）。常规 2 张是为了避免
+#: 一页重复；明确要 10 张时同一篇图集/图搜页里允许取 4 张，否则 24 条候选
+#: 集中在两三个页面里会只凑出 4 张。
+_MULTI_PAGE_LIMIT = 4
 
 #: **一个地点要多张时，网页这一层最多给几张**（不含首图）。用户 2026-11-13：
 #: "明明有那么多图片来源，Edge 浏览器有很多图，却给不出图" —— 旧值 2 是
@@ -2684,6 +2697,10 @@ _REGION_PAGE_TRIES = 5
 #: 搜狐 data-src），多备一页比多付一次浏览器划算。累计张数仍受
 #: ``_MAX_PER_REGION_PAGE`` 约束 —— 页多不等于图多。
 _MULTI_PAGES = 3
+
+#: 单点“更多图片”模式下网页翻页最多看几页（每页最多 ``_MULTI_PAGE_LIMIT`` 张）。
+#: 比常规多一页：图搜拿不全时还有文章页兜底，但仍是有限值。
+_MULTI_PAGES_WIDE = 4
 
 #: 问答页沉底。搜狗问问、百度知道这类页面在"哪里看"这类查询里排得很靠前，
 #: 但里面是零散回答、几乎不配图 —— 先开它们等于白等 2~3 秒才轮到真正的文章页。
@@ -3176,6 +3193,7 @@ def _from_search_many(
     demand: dict[str, Any] | None = None,
     anchor: str = "",
     skip: set[str] | None = None,
+    wide: bool = False,
 ) -> list[dict[str, Any]]:
     """图片搜索里**同一个地点**的几张图（多机位补图用）。
 
@@ -3197,29 +3215,37 @@ def _from_search_many(
     queries = [base] if base == name else [base, name]
     # 候选池比单图搜索宽一倍（2026-12-16）：12 条里常有已看过的图和图库预览，
     # 每页仍只取 2 张；放宽的是"还能往下翻几个帖子"，让"更多图片"真的换一批。
-    limit = _MORE_SEARCH_LIMIT
-    prefer_browser = _looks_institutional(name, city)
+    # ``wide``（单点更多图片，2026-12-17）再放开一档候选与每页张数。
+    limit = _WIDE_SEARCH_LIMIT if wide else _MORE_SEARCH_LIMIT
+    page_limit = _MULTI_PAGE_LIMIT if wide else _MAX_PER_REGION_PAGE
+    # 常规多机位只在机构类场景优先浏览器；用户明确要“更多图片”时，浏览器
+    # 图搜（与 Edge 图片选项卡同类结果）对普通地标也优先，HTTP 端点仅作备胎。
+    prefer_browser = wide or _looks_institutional(name, city)
     picked: list[dict[str, str]] = []
+    picked_src: set[str] = set()
     for query in queries:
         items = _image_items(query, prefer_browser=prefer_browser)
         if not items:
             continue
-        picked = _pick_with_tiers(
-            items, name, city, limit=limit, anchor=anchor
-        )
-        if not picked and not prefer_browser and browser_images_available():
+        got = _pick_with_tiers(items, name, city, limit=limit, anchor=anchor)
+        if not got and not prefer_browser and browser_images_available():
             alt = _browser_images(query)
             if alt:
-                picked = _pick_with_tiers(
-                    alt, name, city, limit=limit, anchor=anchor
-                )
-        if picked:
+                got = _pick_with_tiers(alt, name, city, limit=limit, anchor=anchor)
+        for item in got:
+            src = str(item.get("src") or "")
+            if src and src not in picked_src:
+                picked_src.add(src)
+                picked.append(item)
+        if picked and not wide:
+            break
+        if wide and len(picked) >= limit:
             break
     for page, group in group_by_page(picked):
         if not page or _hard_skip_url(page):
             continue
         for photo in _photos_from_many(
-            group, name, page, demand, _MAX_PER_REGION_PAGE, skip=seen
+            group, name, page, demand, page_limit, skip=seen
         ):
             origin = str(photo.get("origin") or "")
             if origin and origin in seen:
@@ -3301,6 +3327,7 @@ def find_more_photos(
     official_first: bool = False,
     anchor: str = "",
     skip: set[str] | None = None,
+    wide: bool = False,
 ) -> tuple[list[dict[str, Any]], str, dict[str, Any] | None]:
     """给**同一个地点**再补几张图（多机位）：``(照片列表, 说明, 兜底链接)``。
 
@@ -3314,14 +3341,16 @@ def find_more_photos(
     正因为它跳过了"多图即降级"那一步，**只能由调用方在 want>1 时调用**，
     不许拿它当 ``find_photos`` 的多图版本用：单张需求走这里，会绕开那道防线。
 
-    每页最多 ``_MAX_PER_REGION_PAGE``（2）张、最多 ``_MULTI_PAGES`` 页，
-    累计上限 ``_MULTI_MAX``（4）张 —— 首图 1 + 网页 4 正好是默认的 5 张。
-    页内仍限两张：同一篇文章的同机位图重复度高，凑数靠多开页面，不靠一页刷满。
+    每页常规最多 ``_MAX_PER_REGION_PAGE``（2）张、最多 ``_MULTI_PAGES`` 页，
+    累计常规上限 ``_MULTI_MAX``（4）张 —— 首图 1 + 网页 4 正好是默认的 5 张。
+    单点明确需要“更多图片”（``want > _MULTI_MAX``）时切到宽模式：候选池
+    ``_WIDE_SEARCH_LIMIT``、每页 ``_MULTI_PAGE_LIMIT`` 张、累计最多
+    ``SINGLE_POINT_MAX`` 张（2026-12-17）。
     """
     name = (name or "").strip()
     if not name:
         return [], "WebImageError: empty name", None
-    limit = max(1, min(int(want or 1), _MULTI_MAX))
+    limit = max(1, min(int(want or 1), SINGLE_POINT_MAX if wide else _MULTI_MAX))
     base = name
     for part in [city, *_anchor_parts(anchor)]:
         if part and part not in base:
@@ -3332,7 +3361,8 @@ def find_more_photos(
     # 翻页那一路受懒加载和反爬限制，一个页常常只出一张；图搜一次就能拿到
     # 同一地点不同角度的好几张。翻页留作补位，不是主路。
     photos: list[dict[str, Any]] = _from_search_many(
-        base, name, city, want=limit, demand=demand, anchor=anchor, skip=skip
+        base, name, city, want=limit, demand=demand, anchor=anchor, skip=skip,
+        wide=wide,
     )
     seen: set[str] = {
         str(photo.get("origin") or "") for photo in photos if photo.get("origin")
@@ -3344,16 +3374,21 @@ def find_more_photos(
         _official_pages(base, name, link_pool=pool, anchor=anchor)
         if official_first
         else _candidate_pages(
-            base, name, limit=_MULTI_PAGES + 1, link_pool=pool, anchor=anchor
+            base,
+            name,
+            limit=(_MULTI_PAGES_WIDE + 1 if wide else _MULTI_PAGES + 1),
+            link_pool=pool,
+            anchor=anchor,
         )
     )
 
-    for page in pages[:_MULTI_PAGES]:
+    page_limit = _MULTI_PAGE_LIMIT if wide else _MAX_PER_REGION_PAGE
+    for page in pages[: (_MULTI_PAGES_WIDE if wide else _MULTI_PAGES)]:
         # **全静态**：多机位这一步要连开两三页，每页开一次浏览器就是 5~12 秒，
         # 而这一层只是"补几张"，不值得让用户等半分钟。实测第一页常是政府/高校
         # 官网页（证书或懒加载，浏览器也拿不到图），多开几次纯属白等。
         for photo in _photos_from_page(
-            page, name, demand=demand, browser=False, skip=skip
+            page, name, demand=demand, limit=page_limit, browser=False, skip=skip
         ):
             origin = str(photo.get("origin") or "")
             if origin and origin in seen:

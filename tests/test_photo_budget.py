@@ -168,3 +168,102 @@ def test_a_multi_shot_request_is_clamped_to_what_is_left(monkeypatch):
     travel.spot_photos(points=[{"region": "杭州", "spot": "西湖"}], count=5)
 
     assert asked == [2]
+
+
+# --------------------------------------------------------------------------- #
+# 单点“更多图片”：2026-12-17 放宽到 10 张，且只抬单点请求的额度
+# --------------------------------------------------------------------------- #
+
+
+def _many_photos(name: str, n: int = 10) -> list[dict]:
+    return [
+        {
+            "url": f"/assets/spots/{name}{i}.jpg",
+            "origin": f"https://x/{name}{i}.jpg",
+            "source": "百度百科",
+            "markdown": f"![{name}](/assets/spots/{name}{i}.jpg)",
+        }
+        for i in range(n)
+    ]
+
+
+def test_single_point_more_images_raises_the_reply_budget(monkeypatch):
+    """单点明确要 10 张：want=10，本轮额度抬到 10，10 张都能贴出去。"""
+    asked: list[int] = []
+
+    def _ex(name, city="", theme="", want=1, parent=""):
+        asked.append(want)
+        return _many_photos(name, want), "", None
+
+    monkeypatch.setattr(travel, "_spot_photos_ex", _ex)
+    photo_budget.begin()
+
+    payload = json.loads(
+        travel.spot_photos(
+            points=[{"region": "深圳", "spot": "市民中心"}], count=10
+        )
+    )
+
+    assert asked == [10]
+    assert len(payload["photos"]) == 10
+    assert photo_budget.limit() == 10
+    assert photo_budget.used() == 10
+    assert photo_budget.remaining() == 0
+
+
+def test_single_point_more_images_is_capped_at_ten(monkeypatch):
+    seen: list[int] = []
+
+    def _ex(name, city="", theme="", want=1, parent=""):
+        seen.append(want)
+        return _many_photos(name, want), "", None
+
+    monkeypatch.setattr(travel, "_spot_photos_ex", _ex)
+    photo_budget.begin()
+
+    travel.spot_photos(points=[{"region": "深圳", "spot": "市民中心"}], count=99)
+
+    assert seen == [10]
+
+
+def test_multi_point_request_does_not_raise_the_budget(monkeypatch):
+    """几个地点一起推荐时 count 仍被忽略：额度保持 5，每点一张。"""
+    seen: dict[str, int] = {}
+
+    def _ex(name, city="", theme="", want=1, parent=""):
+        seen[name] = want
+        return _many_photos(name, 1), "", None
+
+    monkeypatch.setattr(travel, "_spot_photos_ex", _ex)
+    photo_budget.begin()
+
+    payload = json.loads(
+        travel.spot_photos(
+            points=[
+                {"region": "深圳", "spot": "市民中心"},
+                {"region": "深圳", "spot": "莲花山"},
+            ],
+            count=10,
+        )
+    )
+
+    assert seen == {"市民中心": 1, "莲花山": 1}
+    assert photo_budget.limit() == 5
+    assert len(payload["photos"]) == 2
+
+
+def test_region_still_capped_at_five_even_if_count_is_ten(monkeypatch):
+    """区域图集本轮先不动：福田区 count=10 仍按 5 张封顶，额度也不抬。"""
+    seen: list[int] = []
+
+    def _ex(name, city="", theme="", want=1, parent=""):
+        seen.append(want)
+        return _many_photos(name, want), "", None
+
+    monkeypatch.setattr(travel, "_spot_photos_ex", _ex)
+    photo_budget.begin()
+
+    travel.spot_photos(points=[{"region": "深圳", "spot": "福田区"}], count=10)
+
+    assert seen == [5]
+    assert photo_budget.limit() == 5

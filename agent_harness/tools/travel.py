@@ -1124,6 +1124,11 @@ _AMAP_PHOTO_CHOICES = 2
 #: 不是"高德的图库里有什么"。
 _MAX_PHOTOS_PER_SOURCE = 2
 
+#: 单点“更多图片”模式下，同一个来源最多给几张（2026-12-17）。高德一个 POI 的
+#: ``photos[]`` 通常有 5~8 张；常规 2 张是为了不把一层占满，明确要 10 张时
+#: 放到 4 张。网页侧另有 ``_webimg._MULTI_PAGE_LIMIT`` / ``SINGLE_POINT_MAX``。
+_MULTI_PHOTOS_PER_SOURCE = 4
+
 
 def _official_photo(
     name: str,
@@ -1557,6 +1562,7 @@ def _amap_more_photos(
     limit: int = _MAX_PHOTOS_PER_SOURCE,
     skip: set[str] | None = None,
     parent: str = "",
+    cap: int = _MAX_PHOTOS_PER_SOURCE,
 ) -> list[dict[str, Any]]:
     """同一个高德点位的**其他**照片（多机位）。
 
@@ -1571,7 +1577,8 @@ def _amap_more_photos(
     不能靠调用方自觉 —— 谁传个 5 进来，"每层最多两张"就当场失效了。
     """
     photos: list[dict[str, Any]] = []
-    limit = min(int(limit or 0), _MAX_PHOTOS_PER_SOURCE)
+    cap = max(1, min(int(cap or _MAX_PHOTOS_PER_SOURCE), _MULTI_PHOTOS_PER_SOURCE))
+    limit = min(int(limit or 0), cap)
     if not city or limit <= 0:
         return photos
     seen = set(skip or ())
@@ -1595,7 +1602,7 @@ def _amap_more_photos(
         shots = poi.get("photos") or []
         if not isinstance(shots, list):
             continue
-        for shot in shots[: _MAX_PHOTOS_PER_SOURCE * 3]:
+        for shot in shots[: cap * 3]:
             remote = str(shot or "")
             if not remote or remote in seen:
                 continue
@@ -1687,36 +1694,50 @@ def _spot_photos_at_point(
     # 补图顺序（2026-12-16 用户定：高德 POI 与网页图搜调换）：
     # **高德同一 POI 的 photos[] 先补** —— 一次检索拿回、同点位实拍最稳、最快；
     # 不够再走网页图搜（Bing 图搜 + 抓页内图，慢且偶尔跑偏）。
-    # 高德每点位最多 ``_MAX_PHOTOS_PER_SOURCE`` 张（首图算在其中），网页侧上限
-    # 在 ``find_more_photos`` 里（每页 2、累计 4）。
+    # 高德每点位常规最多 ``_MAX_PHOTOS_PER_SOURCE`` 张（首图算在其中），
+    # 单点“更多图片”模式放宽到 ``_MULTI_PHOTOS_PER_SOURCE``；网页侧上限
+    # 在 ``find_more_photos`` 里（常规每页 2、累计 4；宽模式见 2026-12-17）。
+    wide = want > _webimg.DEFAULT_REGION_PHOTOS
+    source_cap = _MULTI_PHOTOS_PER_SOURCE if wide else _MAX_PHOTOS_PER_SOURCE
     if len(photos) < want:
         # 首图本身就来自高德时，这一层已经用掉一个名额
         used = 0
         if photos and photos[0].get("source") == "高德地图":
             used = 1
-        quota = max(0, _MAX_PHOTOS_PER_SOURCE - used)
+        quota = max(0, source_cap - used)
         if quota:
+            amap_kwargs: dict[str, Any] = {
+                "limit": min(quota, want - len(photos)),
+                "skip": seen,
+                "parent": parent,
+            }
+            if wide:
+                amap_kwargs["cap"] = source_cap
             for photo in _amap_more_photos(
                 subject,
                 city,
                 demand,
-                limit=min(quota, want - len(photos)),
-                skip=seen,
-                parent=parent,
+                **amap_kwargs,
             ):
                 photos.append(photo)
                 seen.add(str(photo.get("origin") or ""))
 
     if len(photos) < want and not official_only:
         # 高德补过之后仍不够才走网页图搜（Bing 图搜 + 抓页内图，慢且偶尔跑偏）。
+        web_kwargs: dict[str, Any] = {
+            "want": want - len(photos),
+            "demand": demand,
+            "anchor": [city, parent],
+            "skip": seen,
+        }
+        if wide:
+            # 明确是单点“更多图片”模式时才打开宽候选/每页多张；常规 5 张保持旧上限。
+            web_kwargs["wide"] = True
         try:
             found, web_note, web_link = _webimg.find_more_photos(
                 subject,
                 city,
-                want=want - len(photos),
-                demand=demand,
-                anchor=[city, parent],
-                skip=seen,
+                **web_kwargs,
             )
         except Exception as exc:  # noqa: BLE001 —— 附加功能不许冒泡
             found, web_note, web_link = [], f"网页配图异常：{type(exc).__name__}", None
@@ -2092,9 +2113,10 @@ def _links_only_payload(rows: list[dict[str, str]], theme: str) -> str:
     name="spot_photos",
     description=(
         "Get real photos, ready to embed in your answer. Normally one photo per place; "
-        "when `names` is a whole AREA (e.g. 福田区、深圳湾) and `count` > 1, you get a "
-        "small set of photos of that area instead — that is the only case where more "
-        "than one photo per name comes back. "
+        "when a single place (a specific spot or a whole AREA like 福田区、深圳湾) is "
+        "asked with `count` > 1, you get a set of photos of that place instead — up to "
+        "5 by default, and up to 10 when the user explicitly asks for '更多图片 / 多来几张' "
+        "of one specific spot. "
         "Works for any named place that has a Baidu Baike entry — attractions, "
         "landmarks, universities, museums, stadiums, stations — not only tourist spots. "
         "Public institutions (schools, museums, libraries, stadiums, hospitals, "
@@ -2260,10 +2282,13 @@ def _links_only_payload(rows: list[dict[str, str]], theme: str) -> str:
                     "Raise it **only** when the user wants several pictures of the SAME "
                     "place ('来几张福田区夜景' → 5, '这个湖多给几张' / '换个角度再来几张' → 5); "
                     "then put that one place in `names` and its qualifier ('夜景') in "
-                    "`theme`. When `names` holds more than one place, every place still "
-                    "gets exactly one picture — do not raise `count` to 'cover' several. "
-                    "A whole reply may attach at most 5 pictures, no matter how many "
-                    "times you call this tool."
+                    "`theme`. When the user explicitly asks for **more** pictures of one "
+                    "specific place ('更多图片' / '多来几张' / '还有吗' / '全部图片' / '十几张'), "
+                    "use `count=10` (the max for a single point); the tool raises this "
+                    "reply's picture budget for that case. When `names` holds more than "
+                    "one place, every place still gets exactly one picture — do not raise "
+                    "`count` to 'cover' several. Outside that single-place request a whole "
+                    "reply still attaches at most 5 pictures."
                 ),
                 "default": 1,
             },
@@ -2319,6 +2344,7 @@ def spot_photos(
     # ``agent_harness.photo_budget``。额度按**轮**算而不是按次：模型一轮里可能
     # 调两三次本工具，按次限 5 会贴出 10 张。
     room = photo_budget.remaining()
+    budget_now = photo_budget.limit()
     if room is not None and room <= 0:
         return json.dumps(
             {
@@ -2327,11 +2353,11 @@ def spot_photos(
                 "deferred": [row["spot"] for row in rows],
                 "note": (
                     "The picture budget for this reply is already used up "
-                    f"({photo_budget.PHOTO_BUDGET} pictures per reply)."
+                    f"({budget_now} pictures per reply)."
                 ),
                 "hint": (
                     "No more pictures can be attached in this reply: it already has "
-                    f"its maximum of {photo_budget.PHOTO_BUDGET} pictures. Answer with "
+                    f"its maximum of {budget_now} pictures. Answer with "
                     "text only for these names — do not describe a picture you cannot "
                     "show, and do not call `spot_photos` again in this reply. If the "
                     "user still wants pictures, they can ask again in their next message."
@@ -2353,9 +2379,17 @@ def spot_photos(
     if len(rows) == 1 and (
         not rows[0]["parent"] or _is_building_scene(rows[0]["spot"])
     ):
-        want = max(1, min(int(count or 1), _webimg.DEFAULT_REGION_PHOTOS))
+        spot = rows[0]["spot"]
+        is_region = _webimg.need_shape(spot) == "region" and not _is_public_site(spot)
+        cap = _webimg.DEFAULT_REGION_PHOTOS if is_region else _webimg.SINGLE_POINT_MAX
+        want = max(1, min(int(count or 1), cap))
+        # 单点明确要“更多图片”（count > 默认 5）时，本轮回复额度跟着抬到 want；
+        # 只抬不降，多点推荐/普通行程仍然保持 5 张。区域图集按旧口径封顶 5 张。
+        if want > photo_budget.PHOTO_BUDGET:
+            photo_budget.raise_limit(want)
+            room = photo_budget.remaining()
     if room is not None:
-        # 额度不够就别按 5 张去抓 —— 抓回来也是被丢掉，白等十几秒。
+        # 额度不够就别按要的张数去抓 —— 抓回来也是被丢掉，白等十几秒。
         want = max(1, min(want, room))
     # 用户点名"再要一张同一个景点"（``repeat``）：单点且只要一张时，内部按 2 张
     # 去搜 —— 目的不是多给，而是让链路有机会翻出**没发过的角度**（``_recent_origins``
@@ -2425,7 +2459,10 @@ def spot_photos(
             # 换个站点转存的同一张图，两边都对不上。``allow_reuse`` 只给
             # "用户明确要再看一次"用，那时仍要算出原因，模型才知道该说"还是这张"。
             keep, why = photo_gate.check(
-                photo, allow_reuse=repeat, grace=_SAME_TURN_GRACE_S
+                photo,
+                allow_reuse=repeat,
+                allow_own=True,
+                grace=_SAME_TURN_GRACE_S,
             )
             was_seen = bool(why)
             if not keep:
@@ -2508,14 +2545,14 @@ def spot_photos(
         payload["deferred"] = deferred
         payload["note"] += (
             " Names in `deferred` were NOT looked up: this reply already reached its "
-            f"limit of {photo_budget.PHOTO_BUDGET} pictures. Say plainly that you are "
+            f"limit of {photo_budget.limit()} pictures. Say plainly that you are "
             "showing the first ones and can send the rest if they ask again — do NOT "
             "claim these places have no pictures."
         )
     if not photos:
         if deferred and not links:
             payload["hint"] = (
-                f"This reply already has its maximum of {photo_budget.PHOTO_BUDGET} "
+                f"This reply already has its maximum of {photo_budget.limit()} "
                 "pictures, so nothing new could be attached. Answer with text only and "
                 "say the rest can be sent if the user asks again in their next message. "
                 "Do not describe a picture you cannot show, and do not call "

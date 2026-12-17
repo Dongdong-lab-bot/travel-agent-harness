@@ -223,6 +223,80 @@ def test_multi_shot_says_how_many_when_it_cannot_fill(monkeypatch):
 
 
 # ----------------------------------------------------------------------
+# 2b) 单点“更多图片”（2026-12-17）：目标 10 张，宽模式只给这一个场景
+# ----------------------------------------------------------------------
+
+
+def test_single_point_more_images_asks_web_for_wide_mode(monkeypatch):
+    monkeypatch.setattr(
+        travel, "_spot_photo_ex", lambda *a, **k: (_photo("https://baike/1.jpg", "百度百科"), "", None)
+    )
+    monkeypatch.setattr(travel, "_amap_more_photos", lambda *a, **k: [])
+    calls: list[dict] = []
+
+    def _more(name, city="", **k):
+        calls.append(k)
+        return [_photo(f"https://web/{i}.jpg", "网页") for i in range(9)], "", None
+
+    monkeypatch.setattr(_webimg, "find_more_photos", _more)
+
+    photos, note, link = travel._spot_photos_at_point("市民中心", "深圳", "", want=10)
+
+    assert len(photos) == 10
+    assert calls[0]["want"] == 9
+    assert calls[0].get("wide") is True
+    assert note == "" and link is None
+
+
+def test_single_point_more_images_passes_wide_cap_to_amap(monkeypatch):
+    """want=10 时高德同源上限从 2 放到 4（首图不是高德时最多补 4 张）。"""
+    monkeypatch.setattr(
+        travel, "_spot_photo_ex", lambda *a, **k: (_photo("https://baike/1.jpg", "百度百科"), "", None)
+    )
+    seen: dict = {}
+
+    def _amap(subject, city, demand, **k):
+        seen.update(k)
+        return []
+
+    monkeypatch.setattr(travel, "_amap_more_photos", _amap)
+    monkeypatch.setattr(_webimg, "find_more_photos", lambda *a, **k: ([], "", None))
+
+    travel._spot_photos_at_point("市民中心", "深圳", "", want=10)
+
+    assert seen.get("cap") == travel._MULTI_PHOTOS_PER_SOURCE == 4
+    assert seen.get("limit") == 4
+
+
+def test_amap_more_photos_honours_widened_cap(monkeypatch):
+    monkeypatch.setattr(
+        travel,
+        "_visual_ok",
+        lambda url, demand=None: (True, "", f"/assets/{url[-1]}.jpg", {}),
+    )
+    monkeypatch.setattr(
+        travel._amap,
+        "poi_search",
+        lambda query, region, page_size=3: (
+            {
+                "status": 0,
+                "data": [
+                    {
+                        "title": "市民中心",
+                        "photos": [f"https://amap/{i}.jpg" for i in range(8)],
+                    }
+                ],
+            },
+            "",
+        ),
+    )
+
+    photos = travel._amap_more_photos("市民中心", "深圳", None, limit=8, cap=4)
+
+    assert len(photos) == 4
+
+
+# ----------------------------------------------------------------------
 # 3) 多张不等于放宽判据
 # ----------------------------------------------------------------------
 
@@ -307,6 +381,73 @@ def test_find_more_photos_widens_candidate_pool_beyond_twelve(monkeypatch):
 
     assert seen_limits == [_webimg._MORE_SEARCH_LIMIT]
     assert [photo["url"] for photo in photos] == ["/assets/spots/p13.jpg"]
+
+
+def test_from_search_many_wide_merges_queries_and_takes_four_per_page(monkeypatch):
+    """宽模式：两句查询都跑、优先浏览器图搜、每页最多 4 张、候选池 60。"""
+    queries: list[tuple[str, dict]] = []
+    monkeypatch.setattr(_webimg, "_looks_institutional", lambda *a, **k: False)
+
+    def _items(query, **k):
+        queries.append((query, k))
+        return [
+            {
+                "src": f"https://cdn.example.com/{query}/{i}.jpg",
+                "title": "深圳市民中心",
+                "page": f"https://news.example.com/{query}/{i}",
+            }
+            for i in range(2)
+        ]
+
+    monkeypatch.setattr(_webimg, "_image_items", _items)
+    page_limits: list[int] = []
+    pick_limits: list[int] = []
+
+    def fake_pick(items, name, city, *, limit, anchor):
+        pick_limits.append(limit)
+        return items
+
+    monkeypatch.setattr(_webimg, "_pick_with_tiers", fake_pick)
+
+    def _many(group, name, page, demand, limit, skip=None):
+        page_limits.append(limit)
+        return [dict(_photo(group[0]["src"]), page=page)]
+
+    monkeypatch.setattr(_webimg, "_photos_from_many", _many)
+
+    photos = _webimg._from_search_many(
+        "深圳市民中心", "市民中心", "深圳", want=10, wide=True
+    )
+
+    assert [q for q, _ in queries] == ["深圳市民中心", "市民中心"]
+    assert all(k.get("prefer_browser") is True for _, k in queries)
+    assert pick_limits == [_webimg._WIDE_SEARCH_LIMIT, _webimg._WIDE_SEARCH_LIMIT]
+    assert page_limits and set(page_limits) == {_webimg._MULTI_PAGE_LIMIT}
+    assert len(photos) == 4
+
+
+def test_find_more_photos_wide_mode_can_fill_ten(monkeypatch):
+    """宽模式翻页路径：每页 4 张、最多看 ``_MULTI_PAGES_WIDE`` 页。"""
+    monkeypatch.setattr(_webimg, "_image_items", lambda *a, **k: [])
+    pages = [f"https://a.example/{i}" for i in range(6)]
+    monkeypatch.setattr(_webimg, "_candidate_pages", lambda *a, **k: pages)
+    limits: list[int] = []
+
+    def _page(page, name, *, demand=None, limit=2, browser=False, skip=None):
+        limits.append(limit)
+        return [
+            dict(_photo(f"{page}#{i}"), page=page) for i in range(min(limit, 3))
+        ]
+
+    monkeypatch.setattr(_webimg, "_photos_from_page", _page)
+
+    photos, note, link = _REAL_FIND_MORE(
+        "市民中心", "深圳", want=10, wide=True
+    )
+
+    assert len(photos) == 10
+    assert note == "" and link is None
+    assert limits and set(limits) == {_webimg._MULTI_PAGE_LIMIT}
 
 
 def test_find_more_photos_falls_back_to_the_blocked_link(monkeypatch):

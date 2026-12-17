@@ -196,6 +196,33 @@ def test_same_turn_mark_is_not_seen_even_after_the_grace(assets):
     assert why == "", "本轮取回来的不是旧图，不能给调用方一个 reused 理由"
 
 
+def test_allow_own_keeps_same_turn_pictures_at_the_final_gate(assets):
+    """最终闸门放行本轮自己取回的图，历史看过的仍拦。
+
+    2026-12-17 实测：单点要 10 张，4 张高德图下载+视觉超过 15 秒，内层已经
+    mark 过，最终 ``spot_photos`` 的闸门把它们误判成"刚给过"整批丢掉（10→6）。
+    """
+    _draw(assets / "a.jpg")
+    photo_shown.begin([])
+    assert photo_gate.check(_photo("a.jpg", "https://x/a.jpg"), grace=15.0) == (
+        True,
+        "",
+    )
+    store = photo_shown._STATE.get()
+    for key in list(store.origins):
+        store.origins[key] -= 20
+    store.fps = [(a, d, t - 20) for a, d, t in store.fps]
+    for key in list(store.claimed):
+        store.claimed[key] -= 20
+
+    # 普通闸门仍会把"超过宽限的同一张"判成已给过（历史保护不变）
+    assert photo_gate.check(_photo("a.jpg", "https://x/a.jpg"), grace=15.0)[0] is False
+    # allow_own=True 才放行本轮自己的图
+    assert photo_gate.check(
+        _photo("a.jpg", "https://x/a.jpg"), allow_own=True, grace=15.0
+    ) == (True, "")
+
+
 def test_real_history_survives_the_same_grace(assets):
     """对照组：**跨轮**看过的图，过了宽限期照样判得出（不是把闸门整体关掉）。"""
     path = _draw(assets / "a.jpg")
