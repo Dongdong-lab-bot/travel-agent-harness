@@ -2003,12 +2003,20 @@ def _photo_from_many(
     page: str,
     demand: dict[str, Any] | None = None,
     budget: int = _VISION_PROBES,
+    *,
+    accept_first: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """一页里好几张合格大图时，用视觉判定挑出**唯一**那张符合需求的。
 
     这是在给"同帖多图就降级给链接"那条规则松绑：以前 5 张图里明明有一张是湖，
-    也只能把整页链接交出去。现在能挑出来 —— 但**只有恰好一张**符合才发；
+    也只能把整页链接交出去。现在能挑出来 —— 但默认**只有恰好一张**符合才发；
     两张以上仍降级，因为那正是"分不清哪张才是它"（用户 2026-11-10 定的尺度）。
+
+    ``accept_first=True`` 是给**机构官网**的例外（用户 2026-12-17 定：官网图片
+    「绝对可信」）：官网页面上的图就是这个地方的图，好几张都合格时不必再纠结
+    哪张才是它，按 ``pick_images`` 的顺序（面积从大到小）取第一张即可，不再
+    因为"分不清"降级交链接。视觉形态闸仍保留（官网上的导览图/拼图/徽标
+    依旧不能当实拍发）。
 
     ``candidates`` 是候选**项**（带 ``src``/``thumb``/``page``），不是裸 URL：
     原图下载失败时还要靠 ``thumb`` 顶上。
@@ -2047,6 +2055,8 @@ def _photo_from_many(
     # 先过闸再判"是不是恰好一张"：判重之后只剩一张，仍然是"能确定"的
     matched = [photo for photo in matched if photo_gate.check(photo)[0]]
     if len(matched) == 1:
+        return matched[0], ""
+    if matched and accept_first:
         return matched[0], ""
     if not matched:
         reasons = [error for _photo, error in results if error]
@@ -2150,7 +2160,12 @@ def _from_search(
             last_error = "图片搜索：结果与地点名不沾边"
             continue
         for page, group in group_by_page(picked)[:_MAX_PAGE_GROUPS]:
-            photo, error = _photo_from_many(group, name, page, demand)
+            # 图搜命中的是机构官网页面时同样「绝对可信」（2026-12-17）：页面上的
+            # 图都是这个机构自己发的，多张都合格时取相关性最高的第一张，不再判
+            # "分不清"给链接。视觉形态/需求闸在 ``_photo_from_many`` 里照常生效。
+            photo, error = _photo_from_many(
+                group, name, page, demand, accept_first=_is_official(page)
+            )
             if photo:
                 return photo, "", None
             if len(group) >= _MAX_IMAGES_PER_POST:
@@ -2380,6 +2395,8 @@ def _photo_from_page(
             page,
             demand,
             budget=8 if is_official_page else _VISION_PROBES,
+            # 机构官网：多张都合格时按顺序取第一张，不再"分不清"降级给链接
+            accept_first=is_official_page,
         )
         if photo:
             return photo, "", None
@@ -2447,9 +2464,10 @@ def _from_pages(
     ``official_first=True`` 时只走 ``_official_pages``（机构官网），不去搜游记 ——
     给"学校、博物馆、图书馆"这类地点用：官网是唯一的一手图源，别的都是二手。
 
-    **优先级是「打开看过」压过「没打开」**：官网说"这一页好几张、定不下"
+    **优先级是「打开看过」压过「没打开」**：官网页面上的图全被判否、只能交链接
     （``official_link``）比"知乎那页打不开"（``blocked``）信息量大得多，所以先给
-    前者。两者都只是兜底，一张图都没发出去。
+    前者。两者都只是兜底，一张图都没发出去。官网一页多张都合格时已由
+    ``_photo_from_many(accept_first=True)`` 直接取第一张，不再落到这里。
     """
     pool: list[str] = []
     pages = (
@@ -2902,9 +2920,9 @@ def find_photos(
 
     ``official_first=True``：**先去机构官网**，官网没有页面才退回图片搜索。
     给学校、博物馆、图书馆这类场所用 —— 2026-11-11 用户提的要求：公众场所的
-    信息与图片「应当优先查询官网」。官网一旦给出结论（有图 / 是拼图 / 好几张
-    分不清），就以官网为准，不再去游记里碰运气：官方都说分不清的地方，二手
-    图集只会更不确定。
+    信息与图片「应当优先查询官网」。2026-12-17 用户进一步定：**机构官网图片
+    绝对可信** —— 官网一页有多张都合格时按面积顺序取第一张，不再判"分不清"；
+    只有官网页面上的图全被判否（拼图/导览图）才交链接，且不回落游记碰运气。
 
     ``demand`` 是"这张图得是什么样"（``{"water": "lake", "time": "night"}``）。
     不传就从地名里推断（``_vision.demand_from_name``）—— 问"人工湖"自然要求

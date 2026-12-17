@@ -754,13 +754,15 @@ def test_title_head_strips_the_section_suffix(title, head):
 
 
 # ----------------------------------------------------------------------
-# 8) official_first：官网先问，官网定不下来就给链接，不许换个地方再猜
+# 8) official_first：官网先问，官网有图就发（多张都合格取第一张），官网给不出图才给链接
 # ----------------------------------------------------------------------
 
 
-def test_official_first_does_not_fall_back_to_image_search_when_official_says_ambiguous(
+def test_official_first_trusts_official_page_with_multiple_valid_photos(
     monkeypatch, real_find_photos
 ):
+    """机构官网图片「绝对可信」（2026-12-17）：一页多张都合格时不再判"分不清"，
+    直接按图片面积顺序取第一张，不再降级成链接，也不回落图搜。"""
     page = "https://nmne.sztu.edu.cn/info/1261/3542.htm"
     searched: list[str] = []
     monkeypatch.setattr(_webimg, "_bing_images", lambda q: searched.append(q) or [])
@@ -782,7 +784,7 @@ def test_official_first_does_not_fall_back_to_image_search_when_official_says_am
         "localize",
         lambda *_a, **_k: ("/assets/spots/lake.jpg", None),
     )
-    # 两张都判成"有湖面的实景照"——都合格，所以仍然分不清是哪一张
+    # 两张都判成"有湖面的实景照"——都合格，按官网可信取面积更大的第一张
     monkeypatch.setattr(
         _vision,
         "describe",
@@ -792,11 +794,137 @@ def test_official_first_does_not_fall_back_to_image_search_when_official_says_am
     photos, note, link = _webimg.find_photos(
         "深圳技术大学人工湖", "深圳", with_link=True, official_first=True
     )
+    assert link is None
+    assert note == ""
+    assert len(photos) == 1
+    assert photos[0]["origin"] == "https://nmne.sztu.edu.cn/a.jpg"
+    assert searched == []  # 官网有图就不会再去游记里碰运气
+
+
+def test_image_search_on_official_page_takes_first_valid_photo(monkeypatch):
+    """图搜命中的页面本身是机构官网时同样「绝对可信」（2026-12-17）。
+
+    本地实测「深圳大学」走的正是这条路：官网检索没命中页面，图搜把官网首页的
+    几张图召回来了 —— 以前在 ``_from_search`` 里按"同页多图分不清"降级给链接，
+    现在只要是官网页面就取第一张（视觉判定仍逐张过闸）。
+    """
+    page = "https://www.szu.edu.cn/"
+    items = [
+        {
+            "src": "https://www.szu.edu.cn/a.jpg",
+            "title": "深圳大学校园夜景",
+            "page": page,
+            "thumb": "",
+        },
+        {
+            "src": "https://www.szu.edu.cn/b.jpg",
+            "title": "深圳大学校园夜景",
+            "page": page,
+            "thumb": "",
+        },
+    ]
+    monkeypatch.setattr(_webimg, "_image_items", lambda *a, **k: list(items))
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda src, *_a, **_k: ("/assets/spots/" + str(src).rsplit("/", 1)[-1], None),
+    )
+    monkeypatch.setattr(_vision, "describe", lambda *_a, **_k: dict(PHOTO_TAGS))
+
+    photo, note, link = _webimg._from_search("深圳大学", "深圳大学", "深圳")
+    assert link is None
+    assert note == ""
+    assert photo is not None
+    assert photo["origin"] == "https://www.szu.edu.cn/a.jpg"
+
+
+def test_official_page_still_skips_a_cartoon_and_keeps_the_real_photo(
+    monkeypatch, real_find_photos
+):
+    """「绝对可信」不等于不过闸：官网页面第一张是插画/卡通时仍判否，取后面那张
+    实拍；形态闸由 ``_vision.fits`` 逐张判，与"取第一张"不冲突。"""
+    page = "https://nmne.sztu.edu.cn/info/1261/3542.htm"
+    monkeypatch.setattr(_webimg, "_bing_images", lambda q: [])
+    monkeypatch.setattr(_webimg, "_official_pages", lambda *a, **k: [page])
+    monkeypatch.setattr(
+        _webimg,
+        "_static_page_images",
+        lambda url, **_k: (
+            [
+                {"src": "https://nmne.sztu.edu.cn/cartoon.jpg", "w": 1600, "h": 900},
+                {"src": "https://nmne.sztu.edu.cn/real.jpg", "w": 1200, "h": 800},
+            ],
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda src, *_a, **_k: ("/assets/spots/" + str(src).rsplit("/", 1)[-1], None),
+    )
+
+    lake_tags = {**PHOTO_TAGS, "water": "lake", "water_share": 0.6}
+
+    def fake_describe(path, *_a, **_k):
+        if "cartoon" in str(path):
+            return {**lake_tags, "kind": "illustration"}
+        return dict(lake_tags)
+
+    monkeypatch.setattr(_vision, "describe", fake_describe)
+
+    photos, note, link = _webimg.find_photos(
+        "深圳技术大学人工湖", "深圳", with_link=True, official_first=True
+    )
+    assert link is None
+    assert note == ""
+    assert len(photos) == 1
+    assert photos[0]["origin"] == "https://nmne.sztu.edu.cn/real.jpg"
+
+
+def test_official_page_still_rejects_daytime_photos_when_night_is_demanded(
+    monkeypatch, real_find_photos
+):
+    """用户要夜景时，官网图照样按需求闸判否：两张全是白天 → 不给图，只交链接。"""
+    page = "https://nmne.sztu.edu.cn/info/1261/3542.htm"
+    monkeypatch.setattr(_webimg, "_bing_images", lambda q: [])
+    monkeypatch.setattr(_webimg, "_official_pages", lambda *a, **k: [page])
+    monkeypatch.setattr(
+        _webimg,
+        "_static_page_images",
+        lambda url, **_k: (
+            [
+                {"src": "https://nmne.sztu.edu.cn/a.jpg", "w": 1600, "h": 900},
+                {"src": "https://nmne.sztu.edu.cn/b.jpg", "w": 1200, "h": 800},
+            ],
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda src, *_a, **_k: ("/assets/spots/" + str(src).rsplit("/", 1)[-1], None),
+    )
+    monkeypatch.setattr(
+        _vision,
+        "describe",
+        lambda *_a, **_k: {
+            **PHOTO_TAGS,
+            "water": "lake",
+            "water_share": 0.6,
+            "time": "day",
+        },
+    )
+
+    photos, note, link = _webimg.find_photos(
+        "深圳技术大学人工湖",
+        "深圳",
+        with_link=True,
+        official_first=True,
+        demand={"time": "night"},
+    )
     assert photos == []
-    assert link["url"] == page
+    assert link is not None and link["url"] == page
     assert link["count"] == 2
-    assert "无法确定" in note
-    assert searched == []  # 官网说了分不清，就不再去游记里碰运气
 
 
 def test_official_first_falls_through_to_image_search_when_there_is_no_official_page(
@@ -1008,6 +1136,9 @@ def test_stock_site_is_neither_fetched_nor_linked():
 
 def test_from_pages_returns_the_blocked_link_when_nothing_is_readable(monkeypatch):
     monkeypatch.setattr(_webimg, "_official_pages", lambda *a, **k: [])
+    # 图搜也是联网路径：不桩掉时，本机能联网就会先拿到媒体页并直接 return，
+    # 根本走不到下面 stub 的文本搜索，用例结果随网络环境漂移。
+    monkeypatch.setattr(_webimg, "_bing_images", lambda q: [])
     monkeypatch.setattr(
         _webimg,
         "_search_items",
