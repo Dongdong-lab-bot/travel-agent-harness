@@ -38,6 +38,7 @@ from typing import Any, Callable, Optional
 from agent_harness.config import Config
 from agent_harness.events import Event, EventBus
 from agent_harness.models import (
+    ROLE_ASSISTANT,
     ROLE_TOOL,
     ROLE_USER,
     LLMResponse,
@@ -45,7 +46,7 @@ from agent_harness.models import (
     ToolCall,
     ToolResult,
 )
-from agent_harness import photo_budget, photo_shown
+from agent_harness import photo_budget, photo_refs, photo_shown, tool_cache
 from agent_harness.prompts import VACATION_SYSTEM_PROMPT
 from agent_harness.registry import ToolRegistry
 
@@ -169,6 +170,8 @@ class AgentHarness:
         # 返回时记下的东西 —— 模型漏抄那行 markdown 时，用户其实没看到图，下一轮
         # 就该重新给（2026-11-16 的「没有看到图片」就是这个口径错了）。
         photo_shown.begin(self._recent_history(), extra=self._photo_seed_rows())
+        # 同一轮里重复的 search / poi_info 直接命中缓存，不再重复联网。
+        tool_cache.begin()
         try:
             return self._run_turn(user_input)
         finally:
@@ -177,9 +180,13 @@ class AgentHarness:
             photo_budget.end()
             # 展示记录也不需要提交：下一轮会从 messages 重新种入。
             photo_shown.end()
+            tool_cache.end()
 
     def _run_turn(self, user_input: str) -> str:
+        # 本轮追加的消息从这里开始；最后清理假图链时只碰本轮 assistant 文本。
+        turn_start = len(self.messages)
         self.messages.append(Message.user(user_input))
+        photo_retry_used = False
 
         for step in range(1, self.config.max_steps + 1):
             # 用户点了"停止"：在**步与步之间**收尾。这里返回空串，由 serve 层
@@ -210,12 +217,63 @@ class AgentHarness:
 
             # 终止条件①：模型不再要求调用工具
             if not response.has_tool_calls:
+                content = response.content or ""
+                missing = photo_refs.missing_local_photos(content)
+                if missing:
+                    # 生成端第一道闸：模型没调工具、却凭历史格式编了本地图链。
+                    # 把它当作“还要继续”的回答，给模型一次带纠正提示的重试机会。
+                    if not photo_retry_used and step < self.config.max_steps:
+                        if self.should_stop is not None and self.should_stop():
+                            self._emit("error", step, {"message": "用户停止", "stopped": True})
+                            return ""
+                        photo_retry_used = True
+                        self._emit(
+                            "photo_ref_invalid",
+                            step,
+                            {
+                                "missing": missing,
+                                "action": "retry",
+                                "attempt": 1,
+                            },
+                        )
+                        self.messages.append(Message.user(self._photo_correction(missing)))
+                        self._shrink_messages()
+                        continue
+
+                    # 重试用完（或已到 max_steps）：不再让模型续写。进入落库兜底：
+                    # 把不存在的图链从最终正文及本轮上下文里删干净。
+                    cleaned, _ = photo_refs.strip_invalid_local_photos(content)
+                    self._emit(
+                        "photo_ref_invalid",
+                        step,
+                        {
+                            "missing": missing,
+                            "action": "removed",
+                            "attempt": 2 if photo_retry_used else 1,
+                        },
+                    )
+                    self._clean_invalid_photo_messages(turn_start)
+                    self._emit(
+                        "final_answer",
+                        step,
+                        {
+                            "content": cleaned,
+                            "forced": False,
+                            "photos_sanitized": True,
+                        },
+                    )
+                    return cleaned
+
+                # 重试成功：把刚才那条带假图的 assistant 中间消息也清掉，
+                # 否则下一轮（harness 缓存还在）模型会继续模仿它。
+                if photo_retry_used:
+                    self._clean_invalid_photo_messages(turn_start)
                 self._emit(
                     "final_answer",
                     step,
-                    {"content": response.content, "forced": False},
+                    {"content": content, "forced": False},
                 )
-                return response.content or ""
+                return content
 
             step_has_loop = False
             for call in response.tool_calls:
@@ -242,13 +300,13 @@ class AgentHarness:
                 self._emit("tool_result", step, result.to_event_payload())
 
             if step_has_loop:
-                return self._force_final_answer(step)
+                return self._force_final_answer(step, turn_start)
 
             self._shrink_messages()
 
         # 终止条件②：达到 max_steps
         self._emit("max_steps_reached", self.config.max_steps)
-        return self._force_final_answer(self.config.max_steps)
+        return self._force_final_answer(self.config.max_steps, turn_start)
 
     # ------------------------------------------------------------------
     # 内部：调模型
@@ -274,7 +332,33 @@ class AgentHarness:
             logger.warning(response.warning)
         return response
 
-    def _force_final_answer(self, step: int) -> str:
+    def _photo_correction(self, missing: list[str]) -> str:
+        """模型引用不存在的本地图片时追加的纠正提示（本轮内有效）。"""
+        shown = "、".join(missing[:10])
+        if len(missing) > 10:
+            shown += f" 等 {len(missing)} 个"
+        return (
+            "【图片引用校验未通过】你上一条回答引用了不存在的本地图片："
+            f"{shown}。本轮还没有从工具拿到这些图片。请调用 spot_photos 获取对应地点的"
+            "真实图片（points 每项写清 region 和 spot，必要时带 parent/count）；"
+            "正文里所有 ![名称](/assets/spots/...) 只能**逐字复制本轮 spot_photos "
+            "返回的 markdown**，不许自己写、拼接或猜测 16 位哈希文件名。"
+            "如果工具拿不到，就如实说没找到或给页面链接，绝对不要再贴这些无效地址。"
+        )
+
+    def _clean_invalid_photo_messages(self, turn_start: int) -> None:
+        """把本轮 assistant 文本里不存在的本地图链删掉（保留消息和工具配对）。"""
+        for message in self.messages[turn_start:]:
+            if (
+                message.role == ROLE_ASSISTANT
+                and not message.tool_calls
+                and message.content
+            ):
+                cleaned, missing = photo_refs.strip_invalid_local_photos(message.content)
+                if missing:
+                    message.content = cleaned
+
+    def _force_final_answer(self, step: int, turn_start: int = 0) -> str:
         """去掉工具调用的可能，强行让模型给出一个收尾答案。"""
         try:
             response = self.llm.chat(
@@ -286,6 +370,15 @@ class AgentHarness:
             self._emit("error", step, {"message": f"{type(exc).__name__}: {exc}"})
             raise
 
+        content = response.content or ""
+        cleaned, missing = photo_refs.strip_invalid_local_photos(content)
+        if missing:
+            self._emit(
+                "photo_ref_invalid",
+                step,
+                {"missing": missing, "action": "removed", "attempt": 1},
+            )
+
         if response.tool_calls:
             # tool_choice="none" 时理论上不会发生；真发生就只保留文本，
             # 避免在 messages 里留下一条没有回填结果的 tool_calls。
@@ -294,15 +387,24 @@ class AgentHarness:
                 step,
                 {"message": "强制收尾时模型仍返回了 tool_calls，已丢弃其调用部分。"},
             )
-            message = Message.assistant(response.content)
+            message = Message.assistant(cleaned)
         else:
             message = response.to_assistant_message()
+            message.content = cleaned
 
         self.messages.append(message)
+        # 强制收尾时也要清掉本轮早先那条带假图链的 assistant 消息。
+        self._clean_invalid_photo_messages(turn_start)
         self._emit(
-            "final_answer", step, {"content": response.content, "forced": True}
+            "final_answer",
+            step,
+            {
+                "content": cleaned,
+                "forced": True,
+                **({"photos_sanitized": True} if missing else {}),
+            },
         )
-        return response.content or ""
+        return cleaned
 
     # ------------------------------------------------------------------
     # 内部：执行工具

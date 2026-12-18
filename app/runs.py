@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_harness import AgentHarness, Config as AgentConfig, EventBus, LLMClient
-from agent_harness import photo_gate
+from agent_harness import photo_gate, photo_refs
 from agent_harness.models import Message
 from agent_harness.tools import build_default_registry
 
@@ -140,6 +140,10 @@ def _remember_shown_photos(run: "Run", answer: str) -> None:
     rows: list[dict[str, Any]] = []
     for name in files:
         photo = meta.get(name) or {}
+        # 落库兜底：只登记**真实存在**的本地文件，或本轮 photos 产物确实交付过的
+        # 文件。模型自己编出来的文件名既不落盘、也不在任何工具产物里，绝不入表。
+        if not photo and not photo_refs.local_photo_exists(name):
+            continue
         fp = photo_gate.fingerprint_of({"url": f"/assets/spots/{name}"})
         rows.append(
             {
@@ -313,6 +317,9 @@ class RunManager:
         error = ""
         try:
             answer = harness.run(prompt)
+            # 第二道兜底：harness 的生成端校验之外，写库/广播前再清一次。
+            # 单测直接调或未来某条新返回路径绕过了 harness 的闸门，这里仍兜住。
+            answer, _removed = photo_refs.strip_invalid_local_photos(answer)
         except Exception as exc:  # noqa: BLE001 —— 绝不能让线程静默死掉
             error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -464,9 +471,17 @@ class RunManager:
         # 每轮从**本会话**近 7 天看过的图种入去重集合（2026-12-18 用户定的口径：
         # 「每个聊天的图片独立」）。换会话就是新的一批图，不继承旧聊天的去重状态；
         # 同一会话内（包括重启后）仍凭 conversation_id 认得哪些已贴过。
-        harness.photo_seed = lambda: store.list_shown_photos(
-            user_id, conversation_id=conversation_id
-        )
+        def _valid_seed_rows() -> list[dict[str, Any]]:
+            rows = store.list_shown_photos(user_id, conversation_id=conversation_id)
+            # 旧版本曾把模型编造的文件名写进 shown_photos（没有对应磁盘文件）。
+            # 读取旧数据时顺手滤掉这些脏种子，避免它们干扰新的去重状态。
+            return [
+                row
+                for row in rows
+                if photo_refs.local_photo_exists(str(row.get("file") or ""))
+            ]
+
+        harness.photo_seed = _valid_seed_rows
         # 恢复纯文本历史。**不带 tool_calls**：库里 messages 只存 user/assistant
         # 的最终文本，工具往返在 events 表里。硬塞半截 tool_calls 会造成
         # "有调用没结果"，下一次请求直接 400（docs/数据契约.md 的老坑）。
@@ -478,6 +493,11 @@ class RunManager:
             if row.get("role") == "user":
                 harness.messages.append(Message.user(content))
             elif row.get("role") == "assistant":
+                # 旧库里可能已经存了模型编造的 /assets/spots/ 假图链。恢复上下文
+                # 前先删掉不存在的图：既不在页面历史里显示破图，也防止模型继续照抄。
+                content, _missing = photo_refs.strip_invalid_local_photos(content)
+                if not content.strip():
+                    continue
                 harness.messages.append(Message.assistant(content))
 
         self._harnesses[conversation_id] = harness

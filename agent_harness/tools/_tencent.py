@@ -1129,18 +1129,30 @@ def poi_search(
     page_size: int = 10,
     page_index: int = 1,
     session: Any = None,
+    *,
+    orderby: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     """地点检索（POI 搜索）。``boundary`` 形如 ``region(成都,0)``。
 
     返回 ``(payload, error)``，命中结果在 ``payload["data"]`` 里。
+
+    周边检索用官方写法 ``boundary=nearby(lat,lng,radius[,auto_extend])``：
+    ``lat,lng`` 纬度在前，``radius`` 单位米、取值 10~1000；``auto_extend=1``
+    （不写时的默认值）在范围内结果不足时按 1 / 2 / 5 公里逐步扩大范围。
+    ``orderby="_distance"`` 按距离由近到远排序（官方文档：
+    https://lbs.qq.com/service/webService/webServiceGuide/search/webServiceSearch）。
+    ``orderby`` 只在调用方显式传入时才写进请求，老的按城市检索请求形状不变。
     """
+    params: dict[str, Any] = {
+        "keyword": keyword,
+        "boundary": boundary,
+        "page_size": max(1, min(int(page_size), 20)),
+        "page_index": max(1, int(page_index)),
+    }
+    if str(orderby or "").strip():
+        params["orderby"] = str(orderby).strip()
     return _call(
         PLACE_URL,
-        {
-            "keyword": keyword,
-            "boundary": boundary,
-            "page_size": max(1, min(int(page_size), 20)),
-            "page_index": max(1, int(page_index)),
-        },
+        params,
         session,
     )

@@ -41,11 +41,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any
 
 from agent_harness.registry import tool
 from agent_harness.tools import _geo, _tencent
-from agent_harness.tools._http import as_int, err
+from agent_harness.tools._http import as_int, clamp_int, err
 from agent_harness.tools._tencent import ROUTE_MODES
 
 # 注意：**网络入口**一律走 ``_geo.xxx``（门面，内部再按模块属性调 ``_tencent`` /
@@ -56,12 +57,18 @@ from agent_harness.tools._tencent import ROUTE_MODES
 
 __all__ = [
     "plan_route",
+    "search_nearby",
     "parse_route_payload",
     "resolve_mode",
     "bind_geometry_sink",
     "geometry_fingerprint",
     "MAX_ROUTE_ALTERNATIVES",
     "ROUTE_MODES",
+    "NEARBY_RADIUS_MIN",
+    "NEARBY_RADIUS_MAX",
+    "NEARBY_DEFAULT_RADIUS",
+    "NEARBY_DEFAULT_LIMIT",
+    "NEARBY_MAX_LIMIT",
 ]
 
 #: 模式别名 -> 标准模式。宽进严出：模型写"开车""步行""公交"都要能命中，
@@ -90,6 +97,14 @@ DEFAULT_MODE = "driving"
 
 #: 路线接口的返回说明。写进返回值，让模型知道"这距离是开车算的还是走路算的"。
 _MODE_CN = {"driving": "驾车", "walking": "步行", "transit": "公交"}
+
+#: 腾讯 ``place/v1/search`` 周边检索（官方文档）：radius 单位米，取值 10~1000；
+#: 不写 auto_extend 时默认 1，会在范围内结果不足时按 1/2/5 公里逐步扩大范围。
+NEARBY_RADIUS_MIN = 10
+NEARBY_RADIUS_MAX = 1000
+NEARBY_DEFAULT_RADIUS = 1000
+NEARBY_DEFAULT_LIMIT = 3
+NEARBY_MAX_LIMIT = 5
 
 
 def resolve_mode(mode: Any) -> str | None:
@@ -661,3 +676,323 @@ def plan_route(
         # 模型看不到它指向的坐标，只看到一个键。
         out["geometry_key"] = geometry_key
     return json.dumps(out, ensure_ascii=False)
+
+
+# ----------------------------------------------------------------------
+# search_nearby：地图周边的候选发现（不是逐个 poi_info）
+# ----------------------------------------------------------------------
+
+
+def _nearby_float(value: Any) -> float | None:
+    """宽容转成有限浮点数；脏值返回 None（不把它当 0）。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _haversine_meters(
+    origin_lat: float, origin_lng: float, lat: float, lng: float
+) -> float:
+    """两点 GCJ-02 的球面直线距离（米）。只在腾讯没给 ``_distance`` 时补算。"""
+    earth_radius = 6371000.0
+    p1, p2 = math.radians(origin_lat), math.radians(lat)
+    dp = p2 - p1
+    dl = math.radians(lng - origin_lng)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * earth_radius * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _nearby_matches_keyword(title: str, category: str, keyword: str) -> bool:
+    """名称或腾讯类别包含关键字才算命中。
+
+    统一去空白、忽略大小写。腾讯会把「日月园」这类公园归到「旅游景点:公园」，
+    只看名称会把合法公园全过滤掉；而只看类别又会放进周边无关餐饮。
+    两个字段任一命中是关键字的真实子串即可。
+    """
+    needle = "".join(keyword.split()).casefold()
+    if not needle:
+        return False
+    haystack = "".join(f"{title} {category}".split()).casefold()
+    return needle in haystack
+
+
+def _nearby_fallback(center_name: str, keyword: str, reason: str) -> dict[str, Any]:
+    """地图周边没有结果时给模型的降级指引（正常 JSON，不写 ``error``）。"""
+    return {
+        "tool": "search",
+        "query": f"{center_name}附近 {keyword}".strip(),
+        "reason": reason,
+        "hint": (
+            "地图周边没有可用结果。请改用 search 搜网页找候选，再用 plan_route "
+            "核实距离；不要猜附近有哪些地点，也不要编造距离。"
+        ),
+    }
+
+
+@tool(
+    name="search_nearby",
+    description=(
+        "Discover real nearby places around a point using Tencent Map POI nearby search. "
+        "Use this FIRST for '附近/周边还有什么公园、景点、博物馆、吃的…' instead of web "
+        "search or repeated poi_info calls. Give `keyword` (one concrete category, e.g. "
+        "'公园' or '博物馆'), and the center either as `lat`+`lng` (prefer the user's "
+        "browser location coordinates from the message) or as `city` (a place name or "
+        "address such as '深圳技术大学' / '创景路' that can be geocoded). "
+        "`radius` is in metres (10-1000, default 1000); Tencent automatically expands "
+        "the area when results are sparse. For a normal nearby question keep `limit` "
+        "at 3 (do NOT raise it to 5 unless the user explicitly asks for more than "
+        "three candidates; hard max 5) "
+        "places sorted by real straight-line distance, each with name, address, "
+        "location ({lat,lng}, GCJ-02), distance_meters and category. "
+        "After this, call plan_route for the nearest 2-3 results in ONE assistant turn "
+        "(parallel tool calls) to get real travel distance/time; do NOT call poi_info "
+        "for each candidate during nearby discovery. If results is empty or the map "
+        "fails, fall back to the web `search` tool instead of guessing."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "keyword": {
+                "type": "string",
+                "description": (
+                    "one concrete place category to look for nearby, e.g. '公园', "
+                    "'博物馆', '景点', '餐厅' (max 96 UTF-8 bytes)"
+                ),
+            },
+            "lat": {
+                "type": "number",
+                "description": (
+                    "center latitude (GCJ-02, same as Tencent Map). Prefer this + lng "
+                    "when the user's location coordinates are known."
+                ),
+            },
+            "lng": {
+                "type": "number",
+                "description": "center longitude (GCJ-02); must be supplied together with lat",
+            },
+            "city": {
+                "type": "string",
+                "description": (
+                    "center place name / address when lat,lng are not supplied, e.g. "
+                    "'深圳技术大学' or '创景路'. It can also serve as a readable label "
+                    "when coordinates are supplied."
+                ),
+                "default": "",
+            },
+            "radius": {
+                "type": "integer",
+                "description": (
+                    "nearby search radius in metres, 10-1000 (default 1000). "
+                    "The map may auto-expand when fewer results are found."
+                ),
+                "default": NEARBY_DEFAULT_RADIUS,
+            },
+            "limit": {
+                "type": "integer",
+                "description": "how many nearest matches to return: 1-5 (default 3)",
+                "default": NEARBY_DEFAULT_LIMIT,
+            },
+        },
+        "required": ["keyword"],
+    },
+)
+def search_nearby(
+    keyword: str,
+    lat: float | None = None,
+    lng: float | None = None,
+    city: str = "",
+    radius: int = NEARBY_DEFAULT_RADIUS,
+    limit: int = NEARBY_DEFAULT_LIMIT,
+) -> str:
+    """用腾讯地点检索的周边模式找最近的候选 POI（JSON 文本）。"""
+    if not isinstance(keyword, str) or not keyword.strip():
+        return err(
+            "NearbyError: empty keyword",
+            hint="Pass a concrete category to look for, e.g. '公园' or '博物馆'.",
+        )
+    keyword = keyword.strip()
+    if len(keyword.encode("utf-8")) > 96:
+        return err(
+            "NearbyError: keyword too long",
+            hint="腾讯地点检索 keyword 最多 96 个字节，请缩短关键词（例如只写「公园」）。",
+        )
+
+    if not _geo.has_any_key():
+        return err(
+            "NearbyError: no map API key configured",
+            hint=(
+                _geo.NO_KEY_HINT
+                + " 在此之前可以先用 search 网页搜索找候选，并如实告诉用户距离暂时无法核实。"
+            ),
+        )
+
+    lat_value = _nearby_float(lat) if lat is not None else None
+    lng_value = _nearby_float(lng) if lng is not None else None
+    if (lat is not None and lat_value is None) or (lng is not None and lng_value is None):
+        return err(
+            "NearbyError: invalid coordinates",
+            hint="lat/lng must be finite numbers; omit both and use city instead.",
+        )
+    if (lat_value is None) != (lng_value is None):
+        return err(
+            "NearbyError: both lat and lng are required together",
+            hint="Pass both lat and lng, or omit both and pass city='place name'.",
+        )
+    if lat_value is not None and not (-90.0 <= lat_value <= 90.0):
+        return err("NearbyError: latitude out of range (must be -90..90)")
+    if lng_value is not None and not (-180.0 <= lng_value <= 180.0):
+        return err("NearbyError: longitude out of range (must be -180..180)")
+
+    city_key = city.strip() if isinstance(city, str) else ""
+    if lat_value is not None and lng_value is not None:
+        center: dict[str, Any] = {
+            "name": city_key or "用户提供的位置",
+            "location": {"lat": lat_value, "lng": lng_value},
+            "resolved_by": "coordinates",
+        }
+    else:
+        if not city_key:
+            return err(
+                "NearbyError: missing center",
+                hint=(
+                    "Pass the user's lat and lng, or pass city='place name/address' "
+                    "(e.g. '深圳技术大学'). Do not guess the user's position."
+                ),
+            )
+        origin, origin_error = _resolve_end(city_key, "city", "")
+        if origin_error or not origin:
+            # 地理编码失败时明确报错并指路网页搜索；模型据此降级，不猜地点。
+            return err(
+                "NearbyError: could not resolve the center place",
+                city=city_key,
+                hint=(
+                    "Map geocoding could not locate that place. If the user's lat/lng "
+                    "is available, call search_nearby again with coordinates; otherwise "
+                    "fall back to the web `search` tool for candidates."
+                ),
+            )
+        center = {
+            "name": origin.get("name") or city_key,
+            "address": origin.get("address") or "",
+            "location": origin.get("location") or {},
+            "resolved_by": origin.get("resolved_by") or "geocoder",
+            "query": city_key,
+        }
+
+    radius_used = clamp_int(
+        radius, NEARBY_RADIUS_MIN, NEARBY_RADIUS_MAX, NEARBY_DEFAULT_RADIUS
+    )
+    limit_used = clamp_int(limit, 1, NEARBY_MAX_LIMIT, NEARBY_DEFAULT_LIMIT)
+    center_location = center.get("location") or {}
+    center_lat = float(center_location["lat"])
+    center_lng = float(center_location["lng"])
+
+    # 周边检索官方 boundary：nearby(lat,lng,radius[,auto_extend])。
+    # 显式传 auto_extend=1（官方默认值）：1 公里内不够时按 1/2/5 公里扩大，
+    # 这样「附近」不会因为中心点周边恰好没有关键词地点而直接空手而归。
+    boundary = (
+        f"nearby({center_lat:.6f},{center_lng:.6f},{radius_used},1)"
+    )
+    payload, request_error = _geo.poi_search(
+        keyword,
+        boundary,
+        page_size=20,
+        page_index=1,
+        orderby="_distance",
+    )
+    if request_error:
+        return err(
+            f"NearbyError: place search failed ({request_error})",
+            hint=(
+                "Tencent nearby search could not be reached. Fall back to the web "
+                "`search` tool for candidates; never invent nearby places or distances."
+            ),
+        )
+    if payload is None:
+        return err(
+            "NearbyError: place search returned no payload",
+            hint="Fall back to the web `search` tool for candidates.",
+        )
+
+    message, hint = _geo.check_status(payload)
+    status = as_int((payload or {}).get("status"))
+    if message and status != 347:  # 347 = 无匹配数据，走普通空结果降级
+        return err(
+            f"NearbyError: place search rejected: {message}",
+            status=(payload or {}).get("status"),
+            **_geo.error_extra(payload),
+            hint=(
+                (hint + " " if hint else "")
+                + "Fall back to the web `search` tool for candidates; do not guess."
+            ),
+        )
+
+    raw_items = (payload or {}).get("data")
+    raw_items = raw_items if isinstance(raw_items, list) else []
+    candidates: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        category = str(item.get("category") or "").strip()
+        if not title or not _nearby_matches_keyword(title, category, keyword):
+            continue
+        location = item.get("location") or {}
+        if not isinstance(location, dict):
+            continue
+        item_lat = _nearby_float(location.get("lat"))
+        item_lng = _nearby_float(location.get("lng"))
+        if item_lat is None or item_lng is None:
+            continue
+        distance = _nearby_float(item.get("_distance"))
+        distance_from = "provider"
+        if distance is None or distance < 0:
+            distance = _haversine_meters(center_lat, center_lng, item_lat, item_lng)
+            distance_from = "calculated_straight_line"
+        candidates.append(
+            {
+                "name": title,
+                "address": str(item.get("address") or "").strip(),
+                "location": {"lat": item_lat, "lng": item_lng},
+                "distance_meters": round(distance, 1),
+                "category": category,
+                "distance_source": distance_from,
+                **(
+                    {"poi_id": str(item.get("id"))}
+                    if item.get("id") is not None
+                    else {}
+                ),
+            }
+        )
+
+    # 即使上游已经按 orderby=_distance 排过，仍按数值稳定排序：mock / 后备源
+    # 未必守约，而模型的“最近三个”必须真的按距离升序。
+    candidates.sort(key=lambda row: row["distance_meters"])
+    results = candidates[:limit_used]
+    base: dict[str, Any] = {
+        "keyword": keyword,
+        "center": center,
+        "radius_meters": radius_used,
+        "auto_extend": True,
+        "limit": limit_used,
+        "total_candidates": len(candidates),
+        "results": results,
+        "count": len(results),
+        "source": _geo.source_name(payload),
+        **_geo.source_extra(payload),
+    }
+    if not results:
+        base["fallback"] = _nearby_fallback(
+            str(center.get("name") or city_key or "当前位置"), keyword, "no_result"
+        )
+    base["note"] = (
+        "distance_meters 是地图返回的直线距离（米），不是步行/驾车里程。"
+        "请对最近的 2-3 个结果分别调用 plan_route 核实真实路程；"
+        "附近发现阶段不要逐个调用 poi_info（只有用户继续问门票/开放时间等详情时才用）。"
+        "如需配图，只调用一次 spot_photos，把候选作为一个 points 列表传入。"
+        "results 为空或地图查不到时用 search 网页搜索回退；"
+        "不要编造候选、距离或班次。"
+    )
+    return json.dumps(base, ensure_ascii=False)

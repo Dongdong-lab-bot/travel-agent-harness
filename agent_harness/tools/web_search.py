@@ -42,6 +42,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
+from agent_harness import tool_cache
 from agent_harness.registry import tool
 from agent_harness.tools._http import as_int, build_session, err, get_env, tidy_text
 
@@ -536,6 +537,18 @@ def backend_chain() -> list[tuple[str, Callable[[str, int], list[dict[str, str]]
 # --------------------------------------------------------------------------- #
 
 
+def _search_cache_key(query: str, max_results: int = DEFAULT_MAX_RESULTS) -> str | None:
+    """单轮缓存 key：查询去首尾空白、条数钳到合法范围后再归一。"""
+    if not isinstance(query, str) or not query.strip():
+        return None
+    try:
+        wanted = int(max_results)
+    except (TypeError, ValueError):
+        wanted = DEFAULT_MAX_RESULTS
+    wanted = max(1, min(wanted, MAX_MAX_RESULTS))
+    return tool_cache.make_key("search", [query.strip(), wanted], {})
+
+
 @tool(
     name="search",
     description=(
@@ -561,6 +574,7 @@ def backend_chain() -> list[tuple[str, Callable[[str, int], list[dict[str, str]]
         "required": ["query"],
     },
 )
+@tool_cache.cached(_search_cache_key)
 def search(query: str, max_results: int = DEFAULT_MAX_RESULTS) -> str:
     """搜索网页，返回候选来源列表（JSON 文本）。"""
     if not isinstance(query, str) or not query.strip():

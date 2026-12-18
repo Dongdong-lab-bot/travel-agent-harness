@@ -735,12 +735,23 @@ def poi_search(
     page_size: int = 10,
     page_index: int = 1,
     session: Any = None,
+    *,
+    orderby: str = "",
 ) -> tuple[dict[str, Any] | None, str | None]:
     """地点检索（当前走腾讯 ``place/v1/search``；``boundary`` 本来就是腾讯写法 ``region(成都,0)``）。"""
+    kwargs: dict[str, Any] = {
+        "page_size": page_size,
+        "page_index": page_index,
+        "session": session,
+    }
+    if str(orderby or "").strip():
+        # 腾讯官方地点检索的排序参数，取值 `_distance`（按距离由近到远）。
+        # 只在周边检索的调用方传；老调用不传，请求形状保持原样。
+        kwargs["orderby"] = str(orderby).strip()
     return _run(
         "poi",
         (keyword, boundary),
-        {"page_size": page_size, "page_index": page_index, "session": session},
+        kwargs,
     )
 
 

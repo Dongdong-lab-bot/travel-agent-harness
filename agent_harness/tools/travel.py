@@ -39,7 +39,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from agent_harness import photo_budget, photo_gate, photo_shown
+from agent_harness import photo_budget, photo_gate, photo_shown, tool_cache
 from agent_harness.registry import tool
 from agent_harness.tools import _amap, _baike, _geo, _images, _vision, _webimg
 from agent_harness.tools._http import err
@@ -1787,6 +1787,14 @@ def _spot_photos_ex(
     return [], note, candidate if isinstance(candidate, dict) else None
 
 
+def _poi_info_cache_key(name: str, city: str = "") -> str | None:
+    """单轮缓存 key：同名同城的 ``poi_info`` 只真正联网一次。"""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    city_key = city.strip() if isinstance(city, str) else ""
+    return tool_cache.make_key("poi_info", [name.strip(), city_key], {})
+
+
 @tool(
     name="poi_info",
     description=(
@@ -1816,6 +1824,7 @@ def _spot_photos_ex(
         "required": ["name"],
     },
 )
+@tool_cache.cached(_poi_info_cache_key)
 def poi_info(name: str, city: str = "") -> str:
     """查询一个景点的门票/开放时间/交通等原始资料（JSON 文本）。"""
     if not isinstance(name, str) or not name.strip():

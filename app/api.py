@@ -35,6 +35,7 @@ from app import project as app_project
 from app import store
 from app.config import AppConfig, ROOT
 from app.runs import Busy, manager
+from agent_harness import photo_refs as photo_refs_guard
 
 # 几何旁路要接到工具层：``plan_route`` 把"这次响应里的折线"交给我们落库，
 # 返回值只带一个 ``geometry_key``（见 ``map.plan_route``）。**只依赖这一个模块**，
@@ -48,6 +49,23 @@ __all__ = ["create_app"]
 #: 前端拿到 pre-fetched 数据后不再截断，服务端多给或少给都会和旧路径不一致。
 _OPENING_MAX_ROUTE_ARTS = 12
 _OPENING_MAX_PHOTOS = 12
+
+
+def _sanitize_history_for_display(messages: list[dict[str, Any]]) -> None:
+    """旧消息展示兜底：删掉历史 assistant 正文里指向不存在本地图的 markdown。
+
+    2026-12-17 修复前写入数据库的假图链不会有对应文件；这里只在**读取展示**时
+    清理，不改库里的原文。新消息已由 harness / runs 在落库前拦住，本函数幂等。
+    """
+    for item in messages:
+        if item.get("role") != "assistant":
+            continue
+        content = item.get("content")
+        if not isinstance(content, str):
+            continue
+        cleaned, removed = photo_refs_guard.strip_invalid_local_photos(content)
+        if removed:
+            item["content"] = cleaned
 
 
 # --------------------------------------------------------------------------- #
@@ -632,6 +650,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             uid, conversation_id, before_seq=before_seq, limit=limit
         )
         messages.reverse()  # 库是倒序取的，返回给前端统一正序
+        _sanitize_history_for_display(messages)
         conv["messages"] = messages
         conv["running"] = manager.busy(conversation_id)
         return conv
@@ -663,6 +682,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="not_found")
         messages = store.list_messages(uid, conversation_id, limit=limit)
         messages.reverse()  # 库是倒序取的，返回给前端统一正序
+        _sanitize_history_for_display(messages)
         conv["messages"] = messages
         conv["running"] = manager.busy(conversation_id)
 
