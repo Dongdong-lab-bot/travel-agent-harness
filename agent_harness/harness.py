@@ -106,8 +106,10 @@ class AgentHarness:
         #: 半截 messages，下一次请求直接 400。
         self.should_stop: Optional[Callable[[], bool]] = None
 
-        #: 跨会话的"看过哪些图"种子（Web 层注入：读 ``shown_photos`` 表）。
-        #: CLI 与测试不注入，去重就只按当前会话的历史正文算 —— 与改造前一致。
+        #: 本会话的"看过哪些图"种子（Web 层注入：读 ``shown_photos`` 表里
+        #: conversation_id 等于当前会话的记录）。CLI 与测试不注入，去重就只按
+        #: 当前会话的历史正文算 —— 与改造前一致。**每个聊天的图片互相独立**
+        #: （2026-12-18 用户定），新开聊天不继承旧聊天的去重状态。
         #: **用回调而不是直接 import app.store**：harness 不该依赖应用层，
         #: 而 store 是"用户维度"的，只有 serve 层知道 user_id。
         self.photo_seed: Optional[Callable[[], list[dict]]] = None

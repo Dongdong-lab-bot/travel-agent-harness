@@ -899,3 +899,24 @@ def test_path_geometry_is_not_swept_as_legacy(appdb):
     store.geometry_sweep()
 
     assert GKEY in _geom_keys()
+
+
+def test_shown_photos_seed_is_scoped_to_one_conversation(appdb):
+    """每个聊天的图片独立：A 会话看过的图不该种进 B 会话（2026-12-18）。"""
+    conv_a = store.create_conversation(appdb.demo_user_id, title="a")
+    conv_b = store.create_conversation(appdb.demo_user_id, title="b")
+    store.add_shown_photos(
+        appdb.demo_user_id, conv_a["id"], "m_1", [_photo_row("a.jpg")]
+    )
+
+    in_a = store.list_shown_photos(
+        appdb.demo_user_id, conversation_id=conv_a["id"]
+    )
+    in_b = store.list_shown_photos(
+        appdb.demo_user_id, conversation_id=conv_b["id"]
+    )
+
+    assert [row["file"] for row in in_a] == ["a.jpg"]
+    assert in_b == []
+    # 不传 conversation_id 时保留"按用户"的旧口径（统计/兼容用）
+    assert len(store.list_shown_photos(appdb.demo_user_id)) == 1

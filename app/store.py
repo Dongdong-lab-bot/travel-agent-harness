@@ -139,9 +139,9 @@ def delete_conversation(user_id: str, conversation_id: str, *, hard: bool = Fals
     它的 ``conversation_id`` 是个裸 TEXT（见 schema.sql 那段注释：这张表的历史
     比 conversation 还早），没有外键，必须在这里手动清。
 
-    不清的后果不是"数据没删干净"那么轻：这张表是**跨会话的图片去重**依据，
-    留着记录会让同一个地点在新建的会话里"刚展示过"而拿不到图 —— 2026-11-26
-    清库重建时就踩过，白查一轮"图片怎么又没了"。
+    不清的后果不是"数据没删干净"那么轻：这张表是**同会话的图片去重**依据，
+    虽然聊天之间互相独立（2026-12-18），但删会话留下孤儿记录会让表无限增长，
+    同名 conversation_id 复用时还会误判"刚展示过"。
 
     磁盘上的图片文件**不删**：文件名是 ``sha1(原图URL)[:16]``，同一张图被多个
     会话/用户共用，删文件会让别的会话裂图。
@@ -770,21 +770,34 @@ def add_shown_photos(
 
 
 def list_shown_photos(
-    user_id: str, *, days: int = SHOWN_TTL_DAYS, limit: int = SHOWN_SEED_LIMIT
+    user_id: str,
+    *,
+    days: int = SHOWN_TTL_DAYS,
+    limit: int = SHOWN_SEED_LIMIT,
+    conversation_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """最近 ``days`` 天这个用户看过的图（**跨会话**）。给 harness 种入去重集合。
+    """最近 ``days`` 天这个用户看过的图。给 harness 种入去重集合。
+
+    ``conversation_id`` 给了就**只返回本会话**的记录 —— 2026-12-18 用户明确：
+    每个聊天的图片是独立的，新开的聊天不继承旧聊天的去重状态，应当正常出图。
+    不传时保持"按用户"的旧口径（仅测试 / 统计用）。
 
     只返回判重与溯源需要的列：正文、payload 都不在这儿，别让一次种子查询把
     几十 MB 的东西读进内存。
     """
     cutoff = _now() - max(1, int(days)) * 86400
-    rows = db.get_conn().execute(
+    sql = (
         "SELECT file, origin, sha1, ahash, dhash, caption, page, page_title,"
         "       page_index, conversation_id, message_id, shown_at"
         " FROM shown_photos WHERE user_id = ? AND shown_at >= ?"
-        " ORDER BY shown_at DESC LIMIT ?",
-        (user_id, cutoff, max(1, int(limit))),
-    ).fetchall()
+    )
+    args: list[Any] = [user_id, cutoff]
+    if conversation_id:
+        sql += " AND conversation_id = ?"
+        args.append(conversation_id)
+    sql += " ORDER BY shown_at DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    rows = db.get_conn().execute(sql, tuple(args)).fetchall()
     return [dict(row) for row in rows]
 
 

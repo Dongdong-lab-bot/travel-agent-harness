@@ -351,8 +351,9 @@ class RunManager:
             except Exception:  # noqa: BLE001
                 pass
 
-            # 「这张图给用户看过」落库（跨会话去重靠它）。**必须放在正文落库之后**
-            # —— 记的是最终 answer 里真实出现的图，不是工具返回的候选。
+            # 「这张图给用户看过」落库（**同会话**去重靠它，每个聊天独立）。
+            # **必须放在正文落库之后** —— 记的是最终 answer 里真实出现的图，
+            # 不是工具返回的候选。
             try:
                 _remember_shown_photos(run, answer)
             except Exception:  # noqa: BLE001 —— 记不上只是少一层去重，不能砸回答
@@ -460,10 +461,12 @@ class RunManager:
             return existing
 
         harness = AgentHarness(self._llm, self._registry, self._agent_config)
-        # 每轮从"这个用户近 7 天看过的图"种入去重集合：换会话、重启进程之后
-        # 仍认得出来。**按用户而不是按会话** —— 同一张市民中心在两个会话里各出现
-        # 一次，用户观感上和"同一个对话里重复"没区别。
-        harness.photo_seed = lambda: store.list_shown_photos(user_id)
+        # 每轮从**本会话**近 7 天看过的图种入去重集合（2026-12-18 用户定的口径：
+        # 「每个聊天的图片独立」）。换会话就是新的一批图，不继承旧聊天的去重状态；
+        # 同一会话内（包括重启后）仍凭 conversation_id 认得哪些已贴过。
+        harness.photo_seed = lambda: store.list_shown_photos(
+            user_id, conversation_id=conversation_id
+        )
         # 恢复纯文本历史。**不带 tool_calls**：库里 messages 只存 user/assistant
         # 的最终文本，工具往返在 events 表里。硬塞半截 tool_calls 会造成
         # "有调用没结果"，下一次请求直接 400（docs/数据契约.md 的老坑）。
