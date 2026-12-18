@@ -24,7 +24,7 @@ ENV PYTHONUNBUFFERED=1 \
 # lxml / Pillow / trafilatura 在 x86_64 + cp312 上都有预编译 wheel，不需要 build-essential。
 # 若某次 pip 阶段报 "error: command 'gcc' failed"，把下面那行注释打开即可。
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tzdata xvfb libatomic1 \
+ && apt-get install -y --no-install-recommends tzdata xvfb xauth libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 # && apt-get install -y --no-install-recommends build-essential libxml2-dev libxslt1-dev \
 
