@@ -1,0 +1,913 @@
+"""``search_live_flights`` / ``search_live_hotels``：个人自用的公开页实时价格读取。
+
+定位（2026-12-18 用户选定）：**第三方案 —— 本地可见浏览器自动化**。
+
+- 机票：携程公开国内航班列表页（``flights.ctrip.com``），真实浏览器打开并读取
+  页面已经展示的航班号、航司、起降时刻/机场、页面起价；不改价、不绕验证码、
+  不登录抓取用户隐私数据。
+- 酒店：Trip.com 中文酒店搜索公开页（``hk.trip.com``），优先读服务端返回的
+  公开 HTML，页面没给酒店卡片时再打开同一个可见浏览器兜底；读取真实店名、
+  房型页面展示的每晚价、连住含税总价。
+
+这不是官方 API：页面结构/风控/价格展示随时可能变，所以工具**只返回本轮页面
+真实展示的内容**，同时带 ``source_url``、``fetched_at``、``price_note`` 和
+``is_live: true``。拿不到就明确报错或给空结果，绝不编一个价格。
+
+浏览器配置（仅个人本机使用）：
+
+- 需要 ``pip install -r requirements-web.txt``（含 Playwright），并装有
+  Chrome / Edge。这里用**有头**浏览器，因为携程对无头自动化会返回空壳页；
+  运行搜索时桌面会短暂弹出一个浏览器窗口，属于正常现象。
+- 浏览器资料保存在 ``data/live_price_profile/``，临时目录在
+  ``data/live_price_tmp/``，均被 ``.gitignore`` 忽略。首次遇到登录/验证时，
+  可在弹出的窗口里手动完成（验证码不做任何绕过），之后可能靠该资料复用。
+- 工具不执行下单、支付，也不保存账号密码；请遵守站点条款，仅个人低频使用。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import threading
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlsplit
+
+import requests
+from bs4 import BeautifulSoup
+
+from agent_harness import tool_cache
+from agent_harness.registry import tool
+from agent_harness.tools import fetch_js
+from agent_harness.tools._http import USER_AGENT, clamp_int, err
+
+__all__ = [
+    "search_live_flights",
+    "search_live_hotels",
+    "parse_ctrip_flights_html",
+    "parse_trip_hotels_html",
+    "resolve_airport_code",
+    "resolve_hotel_city_id",
+    "FLIGHT_SOURCE_URL",
+    "HOTEL_HOST",
+]
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_PROFILE_DIR = _PROJECT_ROOT / "data" / "live_price_profile"
+_TEMP_DIR = _PROJECT_ROOT / "data" / "live_price_tmp"
+_CITY_IDS_PATH = Path(__file__).with_name("_live_price_cities.json")
+_BROWSER_LOCK = threading.RLock()
+_TZ_CN = timezone(timedelta(hours=8))
+
+FLIGHT_SOURCE_URL = "https://flights.ctrip.com/online/list/oneway-{origin}-{destination}"
+HOTEL_HOST = "hk.trip.com"
+
+#: 用户输入的中文城市/地区名（含常见别名）→ 机场/城市 IATA 三字码。
+#: Ctrip 的国内航班列表 URL 接受城市三字码（BJS/SHA/CTU…）或机场三字码。
+#: 不在表里的城市请直接传三字码（如 SZX/HGH），不靠猜。
+_AIRPORT_CODES: dict[str, str] = {
+    "北京": "BJS", "北京市": "BJS", "上海": "SHA", "上海市": "SHA",
+    "广州": "CAN", "广州市": "CAN", "深圳": "SZX", "深圳市": "SZX",
+    "杭州": "HGH", "杭州市": "HGH", "成都": "CTU", "成都市": "CTU",
+    "重庆": "CKG", "重庆市": "CKG", "西安": "XIY", "西安市": "XIY",
+    "南京": "NKG", "南京市": "NKG", "武汉": "WUH", "武汉市": "WUH",
+    "长沙": "CSX", "长沙市": "CSX", "厦门": "XMN", "厦门市": "XMN",
+    "青岛": "TAO", "青岛市": "TAO", "天津": "TSN", "天津市": "TSN",
+    "郑州": "CGO", "郑州市": "CGO", "济南": "TNA", "济南市": "TNA",
+    "昆明": "KMG", "昆明市": "KMG", "三亚": "SYX", "三亚市": "SYX",
+    "海口": "HAK", "海口市": "HAK", "福州": "FOC", "福州市": "FOC",
+    "宁波": "NGB", "宁波市": "NGB", "无锡": "WUX", "无锡市": "WUX",
+    "温州": "WNZ", "温州市": "WNZ", "珠海": "ZUH", "珠海市": "ZUH",
+    "惠州": "HUZ", "惠州市": "HUZ", "汕头": "SWA", "汕头市": "SWA",
+    "湛江": "ZHA", "湛江市": "ZHA", "佛山": "FUO", "佛山市": "FUO",
+    "南宁": "NNG", "南宁市": "NNG", "桂林": "KWL", "桂林市": "KWL",
+    "贵阳": "KWE", "贵阳市": "KWE", "兰州": "LHW", "兰州市": "LHW",
+    "西宁": "XNN", "西宁市": "XNN", "银川": "INC", "银川市": "INC",
+    "乌鲁木齐": "URC", "乌鲁木齐市": "URC", "拉萨": "LXA", "拉萨市": "LXA",
+    "呼和浩特": "HET", "呼和浩特市": "HET", "哈尔滨": "HRB", "哈尔滨市": "HRB",
+    "长春": "CGQ", "长春市": "CGQ", "沈阳": "SHE", "沈阳市": "SHE",
+    "大连": "DLC", "大连市": "DLC", "石家庄": "SJW", "石家庄市": "SJW",
+    "太原": "TYN", "太原市": "TYN", "合肥": "HFE", "合肥市": "HFE",
+    "南昌": "KHN", "南昌市": "KHN", "张家界": "DYG", "张家界市": "DYG",
+    "黄山": "TXN", "黄山市": "TXN", "洛阳": "LYA", "洛阳市": "LYA",
+    "大同": "DAT", "大同市": "DAT", "丽江": "LJG", "丽江市": "LJG",
+    "大理": "DLU", "大理市": "DLU", "西双版纳": "JHG", "西双版纳傣族自治州": "JHG",
+    "泉州": "JJN", "泉州市": "JJN", "扬州": "YTY", "扬州市": "YTY",
+    "常州": "CZX", "常州市": "CZX", "徐州": "XUZ", "徐州市": "XUZ",
+    "南通": "NTG", "南通市": "NTG", "常州": "CZX", "金华": "YIW",
+    "台州": "HYN", "台州市": "HYN", "舟山": "HSN", "舟山市": "HSN",
+    "九江": "JIU", "九江市": "JIU", "景德镇": "JDZ", "景德镇市": "JDZ",
+    "烟台": "YNT", "烟台市": "YNT", "威海": "WEH", "威海市": "WEH",
+    "潍坊": "WEF", "潍坊市": "WEF", "临沂": "LYI", "临沂市": "LYI",
+    "唐山": "TVS", "唐山市": "TVS", "秦皇岛": "BPE", "秦皇岛市": "BPE",
+    "呼伦贝尔": "HLD", "呼伦贝尔市": "HLD", "延吉": "YNJ", "延吉市": "YNJ",
+    "吉林": "JIL", "吉林市": "JIL", "丹东": "DDG", "丹东市": "DDG",
+    "敦煌": "DNH", "敦煌市": "DNH", "喀什": "KHG", "喀什市": "KHG",
+    "香港": "HKG", "香港特别行政区": "HKG", "澳门": "MFM", "澳门特别行政区": "MFM",
+    "台北": "TPE", "台北市": "TPE", "高雄": "KHH", "高雄市": "KHH",
+    "东京": "TYO", "大阪": "OSA", "京都": "OSA", "首尔": "SEL",
+    "釜山": "PUS", "济州": "CJU", "济州市": "CJU", "曼谷": "BKK",
+    "清迈": "CNX", "普吉岛": "HKT", "新加坡": "SIN", "吉隆坡": "KUL",
+    "巴厘岛": "DPS", "马尼拉": "MNL", "河内": "HAN", "胡志明市": "SGN",
+    "悉尼": "SYD", "墨尔本": "MEL", "伦敦": "LON", "巴黎": "PAR",
+    "罗马": "ROM", "米兰": "MIL", "巴塞罗那": "BCN", "马德里": "MAD",
+    "法兰克福": "FRA", "阿姆斯特丹": "AMS", "苏黎世": "ZRH", "纽约": "NYC",
+    "洛杉矶": "LAX", "旧金山": "SFO", "温哥华": "YVR", "迪拜": "DXB",
+}
+
+_IATA_RE = re.compile(r"^[A-Za-z]{3}$")
+_FLIGHT_NUMBER_RE = re.compile(r"\b[A-Z0-9]{2}\d{3,4}\b")
+_TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+_YUAN_PRICE_RE = re.compile(r"[\u00a5￥]\s*([0-9][0-9,]*)")
+_CNY_PRICE_RE = re.compile(r"(?:CNY|RMB)\s*([0-9][0-9,]*)", re.I)
+_HOTEL_TOTAL_RE = re.compile(
+    r"(?:Total price:|總額：|总额：|總價：|总价：)\s*(?:CNY|RMB)?\s*([0-9][0-9,]*)",
+    re.I,
+)
+_BLOCKED_HINTS = (
+    "验证码",
+    "安全验证",
+    "访问验证",
+    "人机验证",
+    "滑動驗證",
+    "滑动验证",
+    "whaleguard",
+    "Challenge Validation",
+    "Access Denied",
+)
+
+
+def _load_hotel_city_ids() -> dict[str, int]:
+    try:
+        raw = json.loads(_CITY_IDS_PATH.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 —— 数据文件缺失时只影响城市名解析，工具会明确报错
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        try:
+            out[str(key)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+_HOTEL_CITY_IDS: dict[str, int] = _load_hotel_city_ids()
+
+
+def _clean_text(value: Any) -> str:
+    return " ".join(str(value or "").replace("\xa0", " ").split())
+
+
+def _now_iso() -> str:
+    return datetime.now(_TZ_CN).isoformat(timespec="seconds")
+
+
+def _china_today() -> date:
+    return datetime.now(_TZ_CN).date()
+
+
+def _parse_date(value: Any, label: str) -> date:
+    text = str(value or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise ValueError(f"{label} must be YYYY-MM-DD")
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid date: {text}") from exc
+
+
+def resolve_airport_code(value: Any) -> str:
+    """城市名或三字码 → IATA 大写三字码；不认识返回空串（不猜）。"""
+    text = _clean_text(value)
+    if not text:
+        return ""
+    if _IATA_RE.fullmatch(text):
+        return text.upper()
+    compact = text.replace(" ", "")
+    return _AIRPORT_CODES.get(compact) or _AIRPORT_CODES.get(text) or ""
+
+
+def resolve_hotel_city_id(value: Any) -> int | None:
+    """Trip.com 城市名 → cityId；也接受直接传纯数字 cityId。"""
+    text = _clean_text(value)
+    if not text:
+        return None
+    if text.isdigit():
+        try:
+            number = int(text)
+        except ValueError:
+            return None
+        return number if number > 0 else None
+    compact = text.replace(" ", "")
+    for suffix in ("特别行政区", "特別行政區", "自治州", "自治县", "地区", "地区", "市", "省"):
+        if compact.endswith(suffix) and len(compact) > len(suffix):
+            stripped = compact[: -len(suffix)]
+            if stripped in _HOTEL_CITY_IDS:
+                return _HOTEL_CITY_IDS[stripped]
+    return _HOTEL_CITY_IDS.get(compact) or _HOTEL_CITY_IDS.get(text)
+
+
+def _prepare_browser_env() -> None:
+    """把 Playwright 的临时目录固定到项目的可写目录。
+
+    本机 DSH 运行环境的系统临时目录会被浏览器启动器拒绝（EPERM mkdtemp），
+    所以不能依赖 ``%TEMP%`` 默认值。每次调用现设环境变量并更新 ``tempfile.tempdir``。
+    """
+    _TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    _PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    for name in ("TMP", "TEMP", "TMPDIR"):
+        os.environ[name] = str(_TEMP_DIR)
+    tempfile.tempdir = str(_TEMP_DIR)
+
+
+def _browser_channel() -> str:
+    system = fetch_js._system_browser()
+    if not system:
+        return ""
+    return "chrome" if "chrome" in Path(system).name.lower() else "msedge"
+
+
+def _launch_persistent_context(driver: Any) -> Any:
+    """运行**可见**的浏览器并沿用资料目录；页面验证失败时不绕过验证。"""
+    attempts: list[dict[str, Any]] = []
+    channel = _browser_channel()
+    if channel:
+        attempts.append({"channel": channel})
+    attempts.append({})
+    failures: list[str] = []
+    for extra in attempts:
+        try:
+            return driver.chromium.launch_persistent_context(
+                str(_PROFILE_DIR),
+                headless=False,
+                args=list(fetch_js._LAUNCH_ARGS),
+                locale="zh-CN",
+                viewport={"width": 1440, "height": 1000},
+                **extra,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 换下一个启动候选
+            failures.append(f"{extra.get('channel') or 'bundled'}: {type(exc).__name__}")
+    raise RuntimeError("browser launch failed: " + ", ".join(failures))
+
+
+def _render_live_page(url: str, selector: str) -> tuple[str, str, str, str]:
+    """用可见浏览器打开公开页并等目标卡片出现；返回 ``(html, final_url, title, text)``。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            "Playwright is not installed. Run: pip install -r requirements-web.txt"
+        ) from exc
+
+    with _BROWSER_LOCK:
+        _prepare_browser_env()
+        with sync_playwright() as driver:
+            context = _launch_persistent_context(driver)
+            try:
+                context.add_init_script(fetch_js._INIT_SCRIPT)
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                try:
+                    page.wait_for_selector(selector, timeout=25000)
+                except Exception:  # noqa: BLE001 —— 可能无结果/验证页/页面改版，下面按空结果处理
+                    pass
+                page.wait_for_timeout(1200)
+                html = page.content()
+                final_url = page.url
+                title = page.title()
+                try:
+                    text = _clean_text(page.locator("body").inner_text(timeout=3000))
+                except Exception:  # noqa: BLE001
+                    text = ""
+                return html, final_url, title, text
+            finally:
+                try:
+                    context.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _looks_blocked(text: str, title: str = "") -> bool:
+    haystack = f"{text or ''} {title or ''}"
+    return any(word.lower() in haystack.lower() for word in _BLOCKED_HINTS)
+
+
+def _flight_url(origin_code: str, destination_code: str, day: str, passengers: int) -> str:
+    base = FLIGHT_SOURCE_URL.format(
+        origin=origin_code.lower(), destination=destination_code.lower()
+    )
+    # 这个查询串是 2026-12-18 对本机可见 Edge 实测能渲染出航班卡片的公开 URL。
+    return (
+        f"{base}?depdate={day}&cabin=y_s_c_f&adult={passengers}"
+        f"&child=0&infant=0"
+    )
+
+
+def _flight_minutes(hhmm: str) -> int:
+    match = _TIME_RE.search(hhmm or "")
+    if not match:
+        return 10**6
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def parse_ctrip_flights_html(html: str, limit: int = 5) -> list[dict[str, Any]]:
+    """从携程国内航班列表页 HTML 中解析真实展示的航班卡片。"""
+    soup = BeautifulSoup(html or "", "html.parser")
+    rows: list[dict[str, Any]] = []
+    for card in soup.select(".flight-item"):
+        card_text = _clean_text(card.get_text(" ", strip=True))
+        numbers: list[str] = []
+        for node in card.select(".plane-No"):
+            for code in _FLIGHT_NUMBER_RE.findall(_clean_text(node.get_text(" ", strip=True)).upper()):
+                if code not in numbers:
+                    numbers.append(code)
+        if not numbers:
+            # 有的卡片没有 .plane-No（例如某些活动/备用排版）——从整卡文本里找
+            # 也找不到就不猜航班号，跳过该卡。
+            for code in _FLIGHT_NUMBER_RE.findall(card_text.upper()):
+                if code not in numbers:
+                    numbers.append(code)
+        if not numbers:
+            continue
+
+        airline = ""
+        airline_el = card.select_one(".airline-name")
+        if airline_el is not None:
+            airline = _clean_text(airline_el.get_text(" ", strip=True))
+        if not airline:
+            logo = card.select_one(".airline-logo")
+            airline = _clean_text(logo.get("alt") if logo is not None else "")
+
+        time_els = card.select(".time")
+        parsed_times: list[re.Match[str]] = []
+        for node in time_els:
+            match = _TIME_RE.search(_clean_text(node.get_text(" ", strip=True)))
+            if match:
+                parsed_times.append(match)
+        if len(parsed_times) < 2:
+            continue
+        departure_time = f"{int(parsed_times[0].group(1)):02d}:{parsed_times[0].group(2)}"
+        arrival_time = f"{int(parsed_times[1].group(1)):02d}:{parsed_times[1].group(2)}"
+        arrival_raw = _clean_text(time_els[1].get_text(" ", strip=True))
+        offset_match = re.search(r"\+(\d+)\s*天", arrival_raw)
+        if not offset_match and time_els[1].parent is not None:
+            # 个别卡片的“+1天”是时间 span 的兄弟节点，不在 .time 自身文本里。
+            parent_raw = _clean_text(time_els[1].parent.get_text(" ", strip=True))
+            offset_match = re.search(r"\+(\d+)\s*天", parent_raw)
+        arrival_day_offset = int(offset_match.group(1)) if offset_match else 0
+
+        airport_els = card.select(".airport")
+        airports = [_clean_text(node.get_text(" ", strip=True)) for node in airport_els]
+        if len(airports) < 2:
+            continue
+
+        price_el = card.select_one(".price")
+        price_text = _clean_text(price_el.get_text(" ", strip=True)) if price_el is not None else ""
+        price_match = _YUAN_PRICE_RE.search(price_text) or _CNY_PRICE_RE.search(price_text)
+        if not price_match:
+            continue
+        try:
+            price = int(price_match.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        if price <= 0:
+            continue
+
+        is_transfer = "通程" in card_text or "中转" in card_text or len(numbers) > 1
+        rows.append(
+            {
+                "airline": airline,
+                "flight_numbers": numbers,
+                "is_direct": not is_transfer,
+                "departure_time": departure_time,
+                "arrival_time": arrival_time,
+                "arrival_day_offset": arrival_day_offset,
+                "departure_airport": airports[0],
+                "arrival_airport": airports[1],
+                "price_cny": price,
+                "price_text": price_text,
+            }
+        )
+
+    rows.sort(key=lambda row: (row["price_cny"], _flight_minutes(row["departure_time"])))
+    return rows[: max(1, int(limit or 1))]
+
+
+def _render_flights(url: str) -> tuple[str, str, str, str]:
+    return _render_live_page(url, ".flight-item")
+
+
+def _flight_cache_key(
+    origin: str,
+    destination: str,
+    date: str,
+    passengers: int = 1,
+    limit: int = 5,
+) -> str:
+    return tool_cache.make_key(
+        "search_live_flights",
+        [str(origin).strip(), str(destination).strip(), str(date).strip()],
+        {
+            "passengers": clamp_int(passengers, 1, 9, 1),
+            "limit": clamp_int(limit, 1, 10, 5),
+        },
+    )
+
+
+@tool(
+    name="search_live_flights",
+    description=(
+        "个人自用：用本机可见浏览器读取携程公开国内航班列表页的**当前展示价**。"
+        "仅在用户已经给出出发城市、到达城市、出发日期时调用；返回真实航班号、航司、"
+        "起降时刻/机场和页面展示的成人经济舱起价（CNY）。这是公开页实时读取，"
+        "不是官方票价 API：价格可能因会员/优惠/税费与支付页不同，并可能遇到验证码。"
+        "`date` 必须 YYYY-MM-DD；`passengers` 默认 1；`limit` 默认 5、最多 10。"
+        "查询会短暂弹出一个 Edge/Chrome 窗口并花十几秒，同一路线/日期不要重复调。"
+        "失败或为空时不要编价格，改用 flight_deals/官方查询链接并如实告诉用户。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "origin": {
+                "type": "string",
+                "description": "出发城市中文名（如 深圳）或 IATA 三字码（如 SZX）",
+            },
+            "destination": {
+                "type": "string",
+                "description": "到达城市中文名（如 杭州）或 IATA 三字码（如 HGH）",
+            },
+            "date": {
+                "type": "string",
+                "description": "出发日期 YYYY-MM-DD（当地时间）",
+            },
+            "passengers": {
+                "type": "integer",
+                "description": "成人数 1-9，默认 1",
+                "default": 1,
+            },
+            "limit": {
+                "type": "integer",
+                "description": "返回价格最低的前几条，1-10，默认 5",
+                "default": 5,
+            },
+        },
+        "required": ["origin", "destination", "date"],
+    },
+)
+@tool_cache.cached(_flight_cache_key)
+def search_live_flights(
+    origin: str,
+    destination: str,
+    date: str,
+    passengers: int = 1,
+    limit: int = 5,
+) -> str:
+    """用可见浏览器查询携程公开页当前展示的国内航班价格（JSON 文本）。"""
+    try:
+        origin_code = resolve_airport_code(origin)
+        destination_code = resolve_airport_code(destination)
+        if not _clean_text(origin) or not _clean_text(destination):
+            return err(
+                "LiveFlightError: origin and destination are required",
+                hint="请告诉我要从哪里飞到哪里的城市名或三字码。",
+            )
+        if not origin_code or not destination_code:
+            return err(
+                "LiveFlightError: unknown airport/city code",
+                origin=str(origin),
+                destination=str(destination),
+                hint=(
+                    "无法从城市名解析三字码。请换用机场/城市三字码（例如 SZX、HGH、BJS、SHA），"
+                    "或告诉用户查一下机场代码；不要猜代码。"
+                ),
+            )
+        if origin_code == destination_code:
+            return err(
+                "LiveFlightError: origin and destination are the same",
+                hint="请确认出发地和目的地是不是写反了或重复了。",
+            )
+        day = _parse_date(date, "date")
+        today = _china_today()
+        if day < today:
+            return err(
+                "LiveFlightError: date is in the past",
+                date=day.isoformat(),
+                hint=f"今天是 {today.isoformat()}，请选今天或之后的航班日期。",
+            )
+        pax = clamp_int(passengers, 1, 9, 1)
+        lim = clamp_int(limit, 1, 10, 5)
+        url = _flight_url(origin_code, destination_code, day.isoformat(), pax)
+    except ValueError as exc:
+        return err(f"LiveFlightError: {exc}", hint="日期格式应为 YYYY-MM-DD。")
+    except Exception as exc:  # noqa: BLE001
+        return err(f"LiveFlightError: {type(exc).__name__}: {exc}")
+
+    try:
+        html, final_url, title, text = _render_flights(url)
+    except Exception as exc:  # noqa: BLE001 —— 浏览器/网络失败都变成模型看得见的错误
+        return err(
+            f"LiveFlightError: browser query failed: {type(exc).__name__}: {exc}"[:400],
+            source_url=url,
+            hint=(
+                "未能读取实时航班页。请确认已安装 Playwright 与系统 Edge/Chrome，"
+                "稍后重试；也可以把 source_url 给用户自己打开，并明确说实时价暂未查到。"
+            ),
+        )
+
+    if _looks_blocked(text, title):
+        return err(
+            "LiveFlightError: 携程页面要求人机验证或登录，已停止自动读取",
+            source_url=final_url or url,
+            hint=(
+                "不要绕过验证码。可以请用户打开 source_url 手动完成验证后重试；"
+                "本次不得报任何未经页面确认的机票价。"
+            ),
+        )
+
+    all_rows: list[dict[str, Any]] = []
+    try:
+        # 解析全部卡片后再截断，保证按价格排序对全页生效。
+        all_rows = parse_ctrip_flights_html(html, limit=200)
+    except Exception as exc:  # noqa: BLE001
+        return err(
+            f"LiveFlightError: 页面解析失败：{type(exc).__name__}",
+            source_url=final_url or url,
+        )
+    rows = all_rows[:lim]
+    for idx, row in enumerate(rows, start=1):
+        row["rank"] = idx
+        row["currency"] = "CNY"
+
+    payload: dict[str, Any] = {
+        "origin": _clean_text(origin),
+        "origin_code": origin_code,
+        "destination": _clean_text(destination),
+        "destination_code": destination_code,
+        "date": day.isoformat(),
+        "passengers": pax,
+        "flights": rows,
+        "count": len(rows),
+        "total_parsed": len(all_rows),
+        "source": "携程公开国内航班列表页（本地可见浏览器读取，非官方 API）",
+        "source_url": final_url or url,
+        "fetched_at": _now_iso(),
+        "currency": "CNY",
+        "is_live": True,
+        "price_note": (
+            "price_cny 是该查询页展示的成人经济舱起价（人民币），通常是未含机建/燃油等"
+            "税费的起价，会员价、优惠券与最终支付金额可能不同；必须注明"
+            "“页面当前展示价，以支付页为准”。"
+        ),
+        "note": (
+            "已按价格从低到高排序；只包含本地浏览器打开的本轮真实页面能读到的航班。"
+            "页面里没有读到航班时不要断言“没有航班”，可能是日期未开售、页面改版或验证。"
+        ),
+    }
+    if not rows:
+        payload["note"] = (
+            "本轮页面没有解析到航班卡片：可能无航班、日期未开售、页面结构变化或验证。"
+            "请打开 source_url 人工确认，不要编造航班或价格。"
+        )
+    return json.dumps(payload, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# 酒店实时公开页（Trip.com 中文站；本机实测可见浏览器/静态 HTML 都能读到卡片）
+# ---------------------------------------------------------------------------
+
+
+def _hotel_url(
+    city_id: int,
+    checkin: str,
+    checkout: str,
+    adults: int,
+    rooms: int,
+    host: str = HOTEL_HOST,
+) -> str:
+    query = urlencode(
+        {
+            "city": city_id,
+            "checkin": checkin,
+            "checkout": checkout,
+            "adult": adults,
+            "children": 0,
+            # Trip.com/Ctrip 的房间数参数实测是 crn（不是 rooms/room）
+            "crn": rooms,
+            "locale": "zh-CN",
+            "curr": "CNY",
+        }
+    )
+    return f"https://{host}/hotels/list?{query}"
+
+
+def _fetch_hotel_html(url: str) -> tuple[str, str, str]:
+    """取酒店列表 HTML：先用公开页静态 HTML（快）；没卡片再用可见浏览器兜底。"""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    last_error = ""
+    try:
+        response = requests.get(url, headers=headers, timeout=30)
+        response.raise_for_status()
+        if "hotel-card-versionb" in response.text:
+            return response.text, response.url, "http_html"
+        last_error = "HTML 没有酒店卡片"
+    except Exception as exc:  # noqa: BLE001 —— 继续尝试可见浏览器
+        last_error = f"{type(exc).__name__}: {exc}"
+    try:
+        html, final_url, title, text = _render_live_page(url, ".hotel-card-versionb")
+        return html, final_url, "browser"
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"静态请求失败({last_error}); 浏览器兜底失败({type(exc).__name__}: {exc})")
+
+
+def _parse_money_int(match: re.Match[str] | None) -> int | None:
+    if match is None:
+        return None
+    try:
+        value = int(match.group(1).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def parse_trip_hotels_html(
+    html: str,
+    *,
+    city_id: int | None = None,
+    checkin: str = "",
+    checkout: str = "",
+    adults: int = 2,
+    rooms: int = 1,
+    final_url: str = "",
+    limit: int = 5,
+    min_price: int = 0,
+    max_price: int = 0,
+) -> list[dict[str, Any]]:
+    """解析 Trip.com 酒店卡片：店名、每晚展示价、连住含税总价。"""
+    soup = BeautifulSoup(html or "", "html.parser")
+    host = urlsplit(final_url or "").netloc or HOTEL_HOST
+    rows: list[dict[str, Any]] = []
+    for card in soup.select(".hotel-card-versionb"):
+        name_el = card.select_one(".hotelName")
+        if name_el is None:
+            continue
+        name = _clean_text(name_el.get_text(" ", strip=True))
+        if not name:
+            continue
+        room_el = card.select_one(".room-price") or card.select_one(".room-right-versionb")
+        room_text = _clean_text(room_el.get_text(" ", strip=True)) if room_el is not None else ""
+        sale_el = card.select_one(".sale")
+        sale_text = _clean_text(sale_el.get_text(" ", strip=True)) if sale_el is not None else ""
+        nightly = _parse_money_int(_CNY_PRICE_RE.search(sale_text) or _YUAN_PRICE_RE.search(sale_text))
+        if nightly is None:
+            nightly = _parse_money_int(_CNY_PRICE_RE.search(room_text) or _YUAN_PRICE_RE.search(room_text))
+        total = _parse_money_int(_HOTEL_TOTAL_RE.search(room_text))
+        if nightly is None and total is None:
+            continue
+        if min_price > 0 and (nightly is None or nightly < min_price):
+            continue
+        if max_price > 0 and (nightly is None or nightly > max_price):
+            continue
+
+        hotel_id = _clean_text(card.get("id") or "")
+        if not hotel_id:
+            exposure = card.get("data-exposure") or ""
+            id_match = re.search(r'"(?:masterhotelid|hotelId)"\s*:\s*"?(\d+)', exposure)
+            hotel_id = id_match.group(1) if id_match else ""
+        detail_url = ""
+        if hotel_id and city_id:
+            detail_query = urlencode(
+                {
+                    "cityId": city_id,
+                    "hotelId": hotel_id,
+                    "checkIn": checkin,
+                    "checkOut": checkout,
+                    "adult": adults,
+                    "children": 0,
+                    "crn": rooms,
+                    "locale": "zh-CN",
+                    "curr": "CNY",
+                }
+            )
+            detail_url = f"https://{host}/hotels/detail/?{detail_query}"
+        full_text_lower = _clean_text(card.get_text(" ", strip=True)).lower()
+        free_cancel = any(
+            token.lower() in full_text_lower
+            for token in ("免費取消", "免费取消", "Free Cancellation")
+        )
+        rows.append(
+            {
+                "name": name,
+                "price_per_night_cny": nightly,
+                "total_price_cny": total,
+                "total_includes_taxes": ("連稅" in room_text or "连税" in room_text or "incl. taxes" in room_text.lower()),
+                "free_cancellation": free_cancel,
+                "hotel_id": hotel_id,
+                "booking_url": detail_url,
+            }
+        )
+
+    rows.sort(
+        key=lambda row: (
+            row["total_price_cny"]
+            if row["total_price_cny"] is not None
+            else row["price_per_night_cny"]
+            if row["price_per_night_cny"] is not None
+            else 10**12
+        )
+    )
+    rows = rows[: max(1, int(limit or 1))]
+    for idx, row in enumerate(rows, start=1):
+        row["rank"] = idx
+        row["currency"] = "CNY"
+    return rows
+
+
+def _hotel_cache_key(
+    city: str,
+    checkin: str,
+    checkout: str,
+    adults: int = 2,
+    rooms: int = 1,
+    limit: int = 5,
+    min_price: int = 0,
+    max_price: int = 0,
+) -> str:
+    return tool_cache.make_key(
+        "search_live_hotels",
+        [str(city).strip(), str(checkin).strip(), str(checkout).strip()],
+        {
+            "adults": clamp_int(adults, 1, 9, 2),
+            "rooms": clamp_int(rooms, 1, 5, 1),
+            "limit": clamp_int(limit, 1, 5, 5),
+            "min_price": max(0, clamp_int(min_price, 0, 100000, 0)),
+            "max_price": max(0, clamp_int(max_price, 0, 100000, 0)),
+        },
+    )
+
+
+@tool(
+    name="search_live_hotels",
+    description=(
+        "个人自用：读取 Trip.com 中文酒店公开搜索页的**当前展示价**。"
+        "仅在用户给出目的地城市、入住日期、离店日期（以及人数/房间数若有）时调用。"
+        "返回真实酒店名、页面每晚展示价、连住总价（含税费时标注）、免费取消信息和详情链接；"
+        "默认按总价从低到高返回最多 5 家。`city` 可传常见中文城市名（内置约一百个热门城市）"
+        "或 Trip.com 数字城市 ID；`checkin`/`checkout` 格式 YYYY-MM-DD；"
+        "`adults` 默认 2、`rooms` 默认 1、`limit` 最多 5；`max_price` 可限制每晚预算（CNY）。"
+        "结果来自公开页而不是官方实时 API，价格/房态会变，必须注明参考价与查询时间、"
+        "以预订页支付金额为准；失败时不得用模拟价或猜测价冒充。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "city": {
+                "type": "string",
+                "description": "目的地城市名（如 杭州、上海）或 Trip.com 数字城市 ID",
+            },
+            "checkin": {"type": "string", "description": "入住日期 YYYY-MM-DD"},
+            "checkout": {"type": "string", "description": "离店日期 YYYY-MM-DD（必须晚于入住）"},
+            "adults": {"type": "integer", "description": "成人人数 1-9，默认 2", "default": 2},
+            "rooms": {"type": "integer", "description": "房间数 1-5，默认 1", "default": 1},
+            "limit": {"type": "integer", "description": "按总价排序返回前几家，1-5，默认 5", "default": 5},
+            "min_price": {"type": "integer", "description": "每晚最低价 CNY（可选，0=不限）", "default": 0},
+            "max_price": {"type": "integer", "description": "每晚最高价 CNY（可选，0=不限）", "default": 0},
+        },
+        "required": ["city", "checkin", "checkout"],
+    },
+)
+@tool_cache.cached(_hotel_cache_key)
+def search_live_hotels(
+    city: str,
+    checkin: str,
+    checkout: str,
+    adults: int = 2,
+    rooms: int = 1,
+    limit: int = 5,
+    min_price: int = 0,
+    max_price: int = 0,
+) -> str:
+    """读取 Trip.com 公开酒店搜索页的当前展示价（JSON 文本）。"""
+    try:
+        city_id = resolve_hotel_city_id(city)
+        if city_id is None:
+            return err(
+                "LiveHotelError: unknown city",
+                city=str(city),
+                hint=(
+                    "内置城市名主要覆盖热门城市；请换用中文城市名，或直接传 Trip.com 数字城市 ID"
+                    "（例如杭州=17、上海=2），不要猜价格。"
+                ),
+            )
+        start = _parse_date(checkin, "checkin")
+        end = _parse_date(checkout, "checkout")
+        today = _china_today()
+        if start < today:
+            return err(
+                "LiveHotelError: checkin date is in the past",
+                checkin=start.isoformat(),
+                hint=f"今天是 {today.isoformat()}，请选今天或之后的入住日期。",
+            )
+        if end <= start:
+            return err("LiveHotelError: checkout must be after checkin")
+        nights = (end - start).days
+        if nights > 30:
+            return err(
+                "LiveHotelError: stay too long for this personal live-price lookup",
+                nights=nights,
+                hint="单次查询请控制在 30 晚以内；更长住宿请分段或直接查预订页。",
+            )
+        pax = clamp_int(adults, 1, 9, 2)
+        room_count = clamp_int(rooms, 1, 5, 1)
+        lim = clamp_int(limit, 1, 5, 5)
+        low = max(0, clamp_int(min_price, 0, 100000, 0))
+        high = max(0, clamp_int(max_price, 0, 100000, 0))
+        if high and low and high < low:
+            return err("LiveHotelError: max_price is smaller than min_price")
+    except ValueError as exc:
+        return err(f"LiveHotelError: {exc}", hint="日期格式应为 YYYY-MM-DD。")
+    except Exception as exc:  # noqa: BLE001
+        return err(f"LiveHotelError: {type(exc).__name__}: {exc}")
+
+    url = _hotel_url(city_id, start.isoformat(), end.isoformat(), pax, room_count)
+    try:
+        html, final_url, method = _fetch_hotel_html(url)
+    except Exception as exc:  # noqa: BLE001
+        return err(
+            f"LiveHotelError: 读取酒店公开页失败：{type(exc).__name__}: {exc}"[:500],
+            source_url=url,
+            hint="公开页可能改版或要求验证。不要编价格，可让用户打开 source_url 手动查看。",
+        )
+
+    plain_text = _clean_text(BeautifulSoup(html or "", "html.parser").get_text(" ", strip=True))
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
+    page_title = _clean_text(title_match.group(1)) if title_match else ""
+    if _looks_blocked(plain_text[:20000], page_title):
+        return err(
+            "LiveHotelError: 酒店页面要求人机验证，已停止自动读取",
+            source_url=final_url or url,
+            hint="不要绕过验证，请用户手动打开链接后重试。",
+        )
+
+    try:
+        all_rows = parse_trip_hotels_html(
+            html,
+            city_id=city_id,
+            checkin=start.isoformat(),
+            checkout=end.isoformat(),
+            adults=pax,
+            rooms=room_count,
+            final_url=final_url,
+            limit=200,
+            min_price=low,
+            max_price=high,
+        )
+        # 上面用 limit=200 排序全部，这里再取请求的条数；保持 rank 按请求顺序。
+        rows = []
+        for idx, row in enumerate(all_rows[:lim], start=1):
+            row = dict(row)
+            row["rank"] = idx
+            rows.append(row)
+    except Exception as exc:  # noqa: BLE001
+        return err(
+            f"LiveHotelError: 页面解析失败：{type(exc).__name__}: {exc}"[:300],
+            source_url=final_url or url,
+        )
+
+    payload: dict[str, Any] = {
+        "city": _clean_text(city),
+        "city_id": city_id,
+        "checkin": start.isoformat(),
+        "checkout": end.isoformat(),
+        "nights": nights,
+        "adults": pax,
+        "rooms": room_count,
+        "min_price": low,
+        "max_price": high,
+        "hotels": rows,
+        "count": len(rows),
+        "source": "Trip.com 中文酒店公开搜索页（非官方实时 API）",
+        "source_url": final_url or url,
+        "fetched_at": _now_iso(),
+        "currency": "CNY",
+        "is_live": True,
+        "read_method": method,
+        "price_note": (
+            "price_per_night_cny 是页面展示的房型售价（通常按 1 间房/1 晚展示），"
+            f"total_price_cny 是 {nights} 晚、{room_count} 间房的页面总额（通常含税费，"
+            "见 total_includes_taxes）。价格随会员、优惠券、房态实时波动，最终以"
+            "Trip.com 预订支付页为准；请同时告诉用户查询时间。"
+        ),
+        "note": (
+            "已按连住总价从低到高排序；只包含公开页当前能读到的酒店。"
+            "如果 hotels 为空，不要断言当地没酒店，可能是日期无房、页面改版或验证；"
+            "请打开 source_url 确认。"
+        ),
+    }
+    return json.dumps(payload, ensure_ascii=False)

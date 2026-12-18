@@ -1,0 +1,236 @@
+"""个人自用实时价格工具（公开页浏览器读取）的离线测试。
+
+不发任何真实网络请求 / 不启动浏览器：只测 URL 构造、日期校验、HTML 解析和
+降级报错。真实 Edge 实机验证在开发时单独执行。
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import date
+
+from agent_harness.tools import build_default_registry, live_price
+
+
+FLIGHT_HTML = """
+<div class="flight-item">
+  <div class="airline-name">甲航空</div>
+  <span class="plane-No">AB1234 测试机型</span>
+  <div class="time">08:00</div><div class="airport">出发机场 T1</div>
+  <div class="time">10:00</div><div class="airport">到达机场 T2</div>
+  <span class="price">￥500 起</span>
+</div>
+<div class="flight-item">
+  <div class="airline-name">乙航空</div>
+  <span class="plane-No">CD5678 测试机型</span>
+  <div class="time">22:50</div><div class="airport">宝安国际机场 T3</div>
+  <div class="time">01:00 +1天</div><div class="airport">萧山国际机场 T3</div>
+  <span class="price">￥360 起</span>
+</div>
+<div class="flight-item">
+  <div class="airline-name">通程航班</div>
+  <span class="plane-No">东航 MU2478</span><span class="plane-No">东航 MU2645</span>
+  <div class="time">10:55</div><div class="airport">宝安国际机场 T3</div>
+  <div class="time">16:35</div><div class="airport">萧山国际机场 T4</div>
+  <span class="price">￥610 起</span>
+</div>
+"""
+
+HOTEL_HTML = """
+<div class="hotel-card-versionb" id="111">
+  <span class="hotelName"> 测试酒店A </span>
+  <div class="room-price">CNY 300 CNY 250 總額： CNY500 1間 x 2晚（連稅及附加費） 免費取消</div>
+  <span class="sale">CNY250</span>
+</div>
+<div class="hotel-card-versionb" id="222">
+  <span class="hotelName"> 测试酒店B </span>
+  <div class="room-price">CNY 520 CNY 471 總額： CNY999 1間 x 2晚（連稅及附加費） 免費取消</div>
+  <span class="sale">CNY471</span>
+</div>
+<div class="hotel-card-versionb" id="333">
+  <span class="hotelName"> 测试酒店C </span>
+  <div class="room-price">CNY 900 CNY 800 總額： CNY1600 1間 x 2晚（連稅及附加費）</div>
+  <span class="sale">CNY800</span>
+</div>
+"""
+
+
+def test_parse_ctrip_flights_sorted_fields_and_transfer_flag():
+    rows = live_price.parse_ctrip_flights_html(FLIGHT_HTML, limit=5)
+    assert [r["flight_numbers"] for r in rows] == [
+        ["CD5678"],
+        ["AB1234"],
+        ["MU2478", "MU2645"],
+    ]
+    assert [r["price_cny"] for r in rows] == [360, 500, 610]
+    first = rows[0]
+    assert first["airline"] == "乙航空"
+    assert first["departure_time"] == "22:50"
+    assert first["arrival_time"] == "01:00"
+    assert first["arrival_day_offset"] == 1
+    assert first["is_direct"] is True
+    assert first["departure_airport"] == "宝安国际机场 T3"
+    assert rows[2]["is_direct"] is False
+
+
+def test_parse_trip_hotels_real_names_prices_taxes_and_links():
+    rows = live_price.parse_trip_hotels_html(
+        HOTEL_HTML,
+        city_id=17,
+        checkin="2026-12-25",
+        checkout="2026-12-27",
+        adults=3,
+        rooms=2,
+        final_url="https://hk.trip.com/hotels/list?city=17",
+        limit=5,
+    )
+    assert [r["name"] for r in rows] == ["测试酒店A", "测试酒店B", "测试酒店C"]
+    assert [r["price_per_night_cny"] for r in rows] == [250, 471, 800]
+    assert [r["total_price_cny"] for r in rows] == [500, 999, 1600]
+    assert all(r["total_includes_taxes"] for r in rows)
+    assert rows[0]["free_cancellation"] is True
+    assert rows[2]["free_cancellation"] is False
+    assert "hotelId=111" in rows[0]["booking_url"]
+    assert "crn=2" in rows[0]["booking_url"] and "adult=3" in rows[0]["booking_url"]
+    assert [r["rank"] for r in rows] == [1, 2, 3]
+
+
+def test_parse_trip_hotels_support_english_total_and_max_price_filter():
+    html = """
+    <div class="hotel-card-versionb" id="999">
+      <span class="hotelName">Example Hotel</span>
+      <div class="room-price">CNY 300 CNY 149 Total price: CNY 316 1 room × 2 nights incl. taxes &amp; fees Free Cancellation</div>
+      <span class="sale">CNY 149</span>
+    </div>
+    """
+    rows = live_price.parse_trip_hotels_html(html, limit=5, max_price=100)
+    assert rows == [], "max_price 应过滤掉 nightly>100 的酒店"
+    rows = live_price.parse_trip_hotels_html(html, limit=5, min_price=100, max_price=200)
+    assert len(rows) == 1
+    assert rows[0]["price_per_night_cny"] == 149
+    assert rows[0]["total_price_cny"] == 316
+    assert rows[0]["total_includes_taxes"] is True
+    assert rows[0]["free_cancellation"] is True
+
+
+def test_city_and_airport_resolution_does_not_guess_unknown():
+    assert live_price.resolve_airport_code("深圳") == "SZX"
+    assert live_price.resolve_airport_code(" 杭州市 ") == "HGH"
+    assert live_price.resolve_airport_code("hgh") == "HGH"
+    assert live_price.resolve_airport_code("不存在的城市") == ""
+    assert live_price.resolve_hotel_city_id("杭州") == 17
+    assert live_price.resolve_hotel_city_id("杭州市") == 17
+    assert live_price.resolve_hotel_city_id("17") == 17
+    assert live_price.resolve_hotel_city_id("不存在") is None
+    assert live_price.resolve_hotel_city_id("0") is None
+
+
+def test_search_live_flights_uses_ctrip_page_and_returns_live_metadata(monkeypatch):
+    called: dict = {}
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+
+    def fake_render(url):
+        called["url"] = url
+        return FLIGHT_HTML, url, "深圳到杭州机票", "深圳航空"
+
+    monkeypatch.setattr(live_price, "_render_flights", fake_render)
+    data = json.loads(
+        live_price.search_live_flights("深圳", "杭州", "2026-12-25", 2, 2)
+    )
+    assert called["url"] == (
+        "https://flights.ctrip.com/online/list/oneway-szx-hgh"
+        "?depdate=2026-12-25&cabin=y_s_c_f&adult=2&child=0&infant=0"
+    )
+    assert data["count"] == 2 and data["total_parsed"] == 3
+    assert [f["price_cny"] for f in data["flights"]] == [360, 500]
+    assert data["flights"][0]["arrival_day_offset"] == 1
+    assert data["is_live"] is True and data["currency"] == "CNY"
+    assert data["source_url"] == called["url"]
+    assert data["fetched_at"] and data["price_note"]
+    assert "以支付页为准" in data["price_note"]
+
+
+def test_search_live_flights_rejects_bad_input_before_browser(monkeypatch):
+    def forbidden(*_a, **_k):
+        raise AssertionError("参数错误时不应打开浏览器")
+
+    monkeypatch.setattr(live_price, "_render_flights", forbidden)
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+    bad_airport = json.loads(live_price.search_live_flights("不存在", "杭州", "2026-12-25"))
+    assert "error" in bad_airport and "unknown airport" in bad_airport["error"]
+    past = json.loads(live_price.search_live_flights("深圳", "杭州", "2020-01-01"))
+    assert "error" in past and "past" in past["error"]
+    bad_date = json.loads(live_price.search_live_flights("深圳", "杭州", "12-25"))
+    assert "error" in bad_date
+    same = json.loads(live_price.search_live_flights("SZX", "深圳", "2026-12-25"))
+    assert "error" in same and "same" in same["error"]
+
+
+def test_search_live_flights_does_not_bypass_captcha(monkeypatch):
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+    monkeypatch.setattr(
+        live_price,
+        "_render_flights",
+        lambda url: ("", url, "验证", "请完成安全验证，拖动滑块"),
+    )
+    data = json.loads(live_price.search_live_flights("深圳", "杭州", "2026-12-25"))
+    assert "error" in data and "人机验证" in data["error"]
+    assert "不要绕过" in data["hint"] and "source_url" in data
+
+
+def test_search_live_hotels_uses_city_id_crn_and_filters(monkeypatch):
+    called: dict = {}
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+
+    def fake_fetch(url):
+        called["url"] = url
+        return HOTEL_HTML, url, "http_html"
+
+    monkeypatch.setattr(live_price, "_fetch_hotel_html", fake_fetch)
+    data = json.loads(
+        live_price.search_live_hotels(
+            "杭州", "2026-12-25", "2026-12-27", adults=3, rooms=2, limit=2
+        )
+    )
+    assert "city=17" in called["url"]
+    assert "crn=2" in called["url"] and "adult=3" in called["url"]
+    assert "checkin=2026-12-25" in called["url"]
+    assert data["nights"] == 2 and data["adults"] == 3 and data["rooms"] == 2
+    assert data["count"] == 2 and data["is_live"] is True
+    assert [h["total_price_cny"] for h in data["hotels"]] == [500, 999]
+    assert data["source_url"] == called["url"]
+    assert data["fetched_at"] and "以Trip.com 预订支付页为准" in data["price_note"]
+    assert "非官方实时 API" in data["source"]
+
+
+def test_search_live_hotels_bad_city_and_dates_do_not_fetch(monkeypatch):
+    def forbidden(_url):
+        raise AssertionError("参数错误时不应联网")
+
+    monkeypatch.setattr(live_price, "_fetch_hotel_html", forbidden)
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+    assert "error" in json.loads(
+        live_price.search_live_hotels("火星", "2026-12-25", "2026-12-27")
+    )
+    assert "error" in json.loads(
+        live_price.search_live_hotels("杭州", "2026-12-27", "2026-12-25")
+    )
+    assert "error" in json.loads(
+        live_price.search_live_hotels("杭州", "2020-12-25", "2020-12-27")
+    )
+    assert "error" in json.loads(
+        live_price.search_live_hotels("杭州", "2026-12-25", "2026-12-27", min_price=500, max_price=200)
+    )
+
+
+def test_live_price_tools_are_registered_and_prompt_describes_them():
+    registry = build_default_registry()
+    names = set(registry.names())
+    assert {"search_live_flights", "search_live_hotels"} <= names
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "search_live_flights" in prompt
+    assert "search_live_hotels" in prompt
+    assert "以预订页" in prompt
+    assert "页面展示价，以支付页为准" in prompt
+    assert "绝不拿模拟价" in prompt

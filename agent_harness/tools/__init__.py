@@ -27,6 +27,7 @@ TOOL_MODULES: tuple[str, ...] = (
     "agent_harness.tools.train",  # search_train：12306 真实余票与票价
     "agent_harness.tools.flight",  # flight_deals：航司官网真实特价机票
     "agent_harness.tools.map",  # plan_route：两点之间的真实距离与耗时
+    "agent_harness.tools.live_price",  # search_live_flights / search_live_hotels：个人自用公开页实时价
     "agent_harness.tools.intercity",  # plan_intercity：跨城高铁/航班的门到门规划
     "agent_harness.tools.stay",  # find_stay：住宿候选 + 官方预订跳转
     "agent_harness.tools.hotel",  # search_hotels：真实 POI 身份 + 模拟报价

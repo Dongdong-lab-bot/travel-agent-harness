@@ -192,6 +192,27 @@ def _launch(driver: Any) -> Any:
     raise RuntimeError("browser launch failed: " + ", ".join(errors))
 
 
+def _prepare_browser_temp() -> None:
+    """把 Playwright 驱动的临时目录指到项目 ``data/playwright_tmp``。
+
+    部分受限 Windows 环境（例如 DSH 沙箱）不允许在系统 ``%TEMP%`` 下
+    ``mkdtemp``，浏览器会在启动时直接报 EPERM。必须在 ``sync_playwright()``
+    启动 Node 驱动**之前**设置环境，Node 子进程才会继承到可写目录。
+    """
+    try:
+        import os
+        import tempfile
+        from pathlib import Path
+
+        target = Path(__file__).resolve().parents[2] / "data" / "playwright_tmp"
+        target.mkdir(parents=True, exist_ok=True)
+        for name in ("TMP", "TEMP", "TMPDIR"):
+            os.environ[name] = str(target)
+        tempfile.tempdir = str(target)
+    except Exception:  # noqa: BLE001 —— 设不了就沿用系统默认，由启动失败路径报错
+        pass
+
+
 def _clamp(value: Any, low: int, high: int, default: int) -> int:
     try:
         number = int(value)
@@ -276,6 +297,7 @@ def _render(
     调用（从别的线程去 ``close()`` 会立刻抛错，反而关不掉、泄漏进程）。
     这也是"整段放进一个线程"而不是"只把 close 挪出去"的原因。
     """
+    _prepare_browser_temp()
     from playwright.sync_api import sync_playwright
 
     box: dict[str, Any] = {}
