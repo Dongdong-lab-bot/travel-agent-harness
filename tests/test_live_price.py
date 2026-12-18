@@ -131,7 +131,8 @@ def test_search_live_flights_uses_ctrip_page_and_returns_live_metadata(monkeypat
 
     def fake_render(url):
         called["url"] = url
-        return FLIGHT_HTML, url, "深圳到杭州机票", "深圳航空"
+        # 正常页面页脚也会有“验证码登录”，不能被当成拦截页
+        return FLIGHT_HTML, url, "深圳到杭州机票", "深圳航空 登录 注册 验证码登录 安全中心"
 
     monkeypatch.setattr(live_price, "_render_flights", fake_render)
     data = json.loads(
