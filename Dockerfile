@@ -8,7 +8,7 @@
 #   - fetch_js 可用；
 #   - 个人自用实时机票工具 search_live_flights 需要**有头** Chromium（携程对
 #     headless 返回空壳页）。容器里没有物理显示器，所以用 Xvfb 提供一个
-#     1440×1000 的虚拟屏，由 xvfb-run 启动应用。酒店工具优先走公开 HTML，
+#     1440×1000 的虚拟屏，由容器入口脚本启动应用。酒店工具优先走公开 HTML，
 #     不依赖浏览器；浏览器只是它的兜底。
 FROM python:3.12-slim
 
@@ -39,6 +39,7 @@ COPY . .
 
 # 两个持久化目录：compose 会把宿主机目录挂到这里，先把挂载点建好
 RUN mkdir -p /app/data /app/webapp/assets/spots
+RUN chmod +x scripts/docker-entrypoint.sh
 
 EXPOSE 8001
 
@@ -49,4 +50,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
 
 # **必须是单进程**：SQLite 写锁、内存里的 harness LRU、SSE 订阅队列都在进程内，
 # 加 --workers 会让会话"看着像丢了"。要扩容得先换 Postgres + Redis。
-CMD ["xvfb-run", "-a", "-s", "-screen 0 1440x1000x24", "python", "-m", "app.main", "--host", "0.0.0.0", "--port", "8001"]
+ENTRYPOINT ["sh", "scripts/docker-entrypoint.sh"]
+CMD ["python", "-m", "app.main", "--host", "0.0.0.0", "--port", "8001"]

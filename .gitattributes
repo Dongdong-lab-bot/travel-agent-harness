@@ -12,6 +12,7 @@ Caddyfile text eol=lf
 # Windows 批处理必须是 CRLF —— cmd 解析 LF 结尾的 .bat 会出错
 *.bat text eol=crlf
 *.cmd text eol=crlf
+*.sh text eol=lf
 
 # 二进制，绝不做换行转换
 *.pdf binary
