@@ -1320,8 +1320,9 @@ def _spot_photo_ex(
     # 机构类（学校 / 博物馆 / 图书馆 / 场馆…）：**官网优先**。
     # 2026-11-11 用户定的规矩：公众场所的直接信息与图片先查官网。
     # 官网拿到图就发；一页多张都合格时取第一张（2026-12-17 定：机构官网图片
-    # 绝对可信，不再判"分不清"）；官网页面上的图全被判否（拼图/导览图）才交
-    # 链接（官方都定不下来的，二手更糟）；官网只是"有页没图"，继续往下问。
+    # 绝对可信，不再判"分不清"）。官网页面上的候选全被判否（视觉闸：不是风景/
+    # 建筑，如学校首页的室内会议、人物新闻图）或只是"有页没图"时，链接只作兜底，
+    # 仍要继续问百科、高德和普通网页；只有**真正定不下来**的多张合格图才立刻交链接。
     if _is_public_site(name):
         try:
             # ``browser_spots`` 只对"一个馆/一栋楼"开：那些站点多是 JS 渲染，
@@ -1335,9 +1336,14 @@ def _spot_photo_ex(
         if official:
             return official, "", None
         if official_link:
-            if int(official_link.get("count") or 0) >= 2:
+            if (
+                int(official_link.get("count") or 0) >= 2
+                and not official_link.get("_all_rejected")
+            ):
                 return None, official_note, official_link
             official_fallback = official_link
+            if official_note:
+                note = official_note
         elif official_note:
             note = official_note
 
@@ -1477,7 +1483,11 @@ def _spot_photo_ex(
     if not remote:
         fallback = link or official_fallback
         if link is None and official_fallback is not None:
-            extra = "官网有这一页，但配图是一张拼图/无法对应到单个场景"
+            extra = (
+                "官网这一页的候选图没有通过实拍检查，可打开原页看看"
+                if official_fallback.get("_all_rejected")
+                else "官网有这一页，但配图是一张拼图/无法对应到单个场景"
+            )
             note = f"{note}；{extra}" if note else extra
         return None, note or "该景点没有可用的配图", fallback
 
@@ -2097,6 +2107,8 @@ def _links_only_payload(rows: list[dict[str, str]], theme: str) -> str:
         "asked with `count` > 1, you get a set of photos of that place instead — up to "
         "5 by default, and up to 10 when the user explicitly asks for '更多图片 / 多来几张' "
         "of one specific spot. "
+        "Phrases like '一些图片 / 来点照片 / 给几张' of ONE place mean count=5, not one; "
+        "if that place already had pictures shown, also pass repeat=true. "
         "Works for any named place that has a Baidu Baike entry — attractions, "
         "landmarks, universities, museums, stadiums, stations — not only tourist spots. "
         "Public institutions (schools, museums, libraries, stadiums, hospitals, "
@@ -2115,12 +2127,14 @@ def _links_only_payload(rows: list[dict[str, str]], theme: str) -> str:
         "hotels, restaurants or transport. "
         "Never invent, guess or modify an image URL — if a name is missing from the "
         "result, that place simply has no photo, so leave it out. "
-        "`links[]` means a page (often the official site) was found that talks about "
-        "this place, but its pictures cannot be pinned to the exact spot — either several "
-        "candidate pictures or one stitched collage — so NO picture is attached: tell the "
-        "user you cannot tell which picture in that page is this place, and give the link "
-        "as `[title](url)` on its own line. `missing[]` means nothing was found at all — "
-        "say so plainly. "
+        "`links[]` means no picture was attached but a page was found; read each link's "
+        "`reason` and `notes`: `multiple_images` / `official_page` means several pictures "
+        "could not be pinned to the spot — say you cannot tell which picture it is; "
+        "`no_usable_image` means the page's candidates were all rejected as unsuitable "
+        "(not scenery/building photos) — say no suitable photo was found, NOT that the "
+        "pictures were ambiguous; `blocked` means the page could not be opened. In all "
+        "cases give the link as `[title](url)` on its own line. `missing[]` means nothing "
+        "was found at all — say so plainly. "
         "If the user asked for **links / a page / 攻略 / 在哪看** rather than pictures, pass "
         "`links_only=true`: then no picture is downloaded and every name comes back in "
         "`links[]` with `reason` `page` — hand those URLs over as `[title](url)` and attach "
@@ -2260,10 +2274,13 @@ def _links_only_payload(rows: list[dict[str, str]], theme: str) -> str:
                     "value for '推荐几个景点' / '这几个地方长什么样': one picture per place, "
                     "no matter how many places are in `names`. "
                     "Raise it **only** when the user wants several pictures of the SAME "
-                    "place ('来几张福田区夜景' → 5, '这个湖多给几张' / '换个角度再来几张' → 5); "
+                    "place ('来几张福田区夜景' / '给我一些学校的图片' → 5, '这个湖多给几张' / "
+                    "'换个角度再来几张' / '来点照片' → 5); if pictures of that place were "
+                    "already shown in a previous turn, also set repeat=true so unseen angles "
+                    "are preferred; "
                     "then put that one place in `names` and its qualifier ('夜景') in "
                     "`theme`. When the user explicitly asks for **more** pictures of one "
-                    "specific place ('更多图片' / '多来几张' / '还有吗' / '全部图片' / '十几张'), "
+                    "specific place ('更多图片' / '多来几张' / '多给一些' / '还有吗' / '全部图片' / '十几张'), "
                     "use `count=10` (the max for a single point); the tool raises this "
                     "reply's picture budget for that case. When `names` holds more than "
                     "one place, every place still gets exactly one picture — do not raise "
@@ -2422,7 +2439,11 @@ def spot_photos(
                         "title": str(link.get("title") or f"{name}（相关网页）"),
                         "url": str(link["url"]),
                         "source": "网页",
-                        "reason": str(link.get("reason") or "multiple_images"),
+                        "reason": (
+                            "no_usable_image"
+                            if link.get("_all_rejected")
+                            else str(link.get("reason") or "multiple_images")
+                        ),
                         "candidates": link.get("count"),
                     }
                 )
@@ -2490,6 +2511,10 @@ def spot_photos(
             "pictures cannot be pinned to the exact spot (several candidates, or one "
             "stitched collage) — say the pictures were ambiguous and give the URL as a "
             "markdown link `[title](url)` on its own line. "
+            "`no_usable_image` means the page WAS read but its candidate pictures were "
+            "ALL rejected as unsuitable (not scenery/building photos) — say plainly "
+            "that no suitable picture was found, give the URL the same way, and do NOT "
+            "claim the pictures were ambiguous. "
             "`blocked` means the page could NOT be opened at all (login wall / "
             "anti-bot), so not a single picture was seen — say plainly that you could "
             "not open it, give the URL the same way, and do NOT describe anything that "
@@ -2549,6 +2574,12 @@ def spot_photos(
                     "A link with `reason` `multiple_images` / `official_page`: say you "
                     "found a page about it but could not tell which picture in it is the "
                     "spot, so no picture is attached."
+                )
+            if "no_usable_image" in reasons:
+                parts.append(
+                    "A link with `reason` `no_usable_image`: say no suitable real "
+                    "scenery/building picture was found there; give the URL but do NOT "
+                    "claim the pictures were ambiguous or describe their contents."
                 )
             if "blocked" in reasons:
                 parts.append(

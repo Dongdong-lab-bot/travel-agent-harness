@@ -16,7 +16,7 @@ import json
 
 import pytest
 
-from agent_harness.tools import _baike, _images, travel
+from agent_harness.tools import _baike, _images, _vision, _webimg, travel
 
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 200
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
@@ -1068,6 +1068,173 @@ def test_public_site_keeps_a_collage_page_as_fallback_not_as_the_answer(monkeypa
     assert "拼图" in note
 
 
+def test_official_all_rejected_falls_back_to_amap_photo(monkeypatch):
+    """官网首页候选全被判否时，不能停在链接：继续问百科/高德，拿到真实的校园照。
+
+    对应 2026-12-18 本地实测：深圳技术大学官网首页最新 3 张是活动新闻图
+    （室内展台/人物合影等），视觉闸全判否；旧逻辑因 count>=2 立刻返回链接，
+    高德同一 POI 明明有合格的校园建筑照却根本没去问。
+    """
+    monkeypatch.setattr(
+        travel,
+        "_official_photo",
+        lambda name, city="": (
+            None,
+            "网页图片：这一页 3 张候选都不符合（视觉判否）",
+            {**OFFICIAL_PAGE, "count": 3, "_all_rejected": True},
+        ),
+    )
+    baike_calls: list[str] = []
+    monkeypatch.setattr(
+        _baike,
+        "lookup_best",
+        lambda *a, **k: (baike_calls.append("baike"), (None, "no entry"))[1],
+    )
+    first = "https://store.is.autonavi.com/showpic/not-scenery-sign"
+    good = "https://store.is.autonavi.com/showpic/campus-building"
+    _patch_amap_poi(monkeypatch, "深圳技术大学", photos=[first, good])
+    viewed: list[str] = []
+
+    def fake_visual(remote, demand=None):
+        viewed.append(remote)
+        if remote == first:
+            return False, "不是风景或建筑画面（标牌/文字牌）", None, {}
+        return True, "", "/assets/spots/campus-building.jpg", {"kind": "photo"}
+
+    monkeypatch.setattr(travel, "_visual_ok", fake_visual)
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda *a, **k: ("/assets/spots/campus-building.jpg", None),
+    )
+
+    photo, note, link = travel._spot_photo_ex("深圳技术大学", "深圳")
+
+    assert baike_calls == ["baike"], "官网候选全判否后应继续问百科"
+    assert viewed == [first, good], "高德候选要逐张过视觉闸，第一张被拒后试第二张"
+    assert photo is not None
+    assert photo["source"] == "高德地图"
+    assert photo["origin"] == good
+    assert photo["url"] == "/assets/spots/campus-building.jpg"
+    assert link is None and note == ""
+
+
+def test_official_all_rejected_marks_internal_marker(monkeypatch):
+    """只有官网多张候选**全部**被视觉闸判否才打内部标记，不能冒充“分不清”。"""
+    page = "https://www.sztu.edu.cn/"
+    monkeypatch.setattr(
+        _webimg,
+        "_static_page_images",
+        lambda _url, **_k: (
+            [
+                {"src": "https://www.sztu.edu.cn/a.jpg", "w": 1600, "h": 900},
+                {"src": "https://www.sztu.edu.cn/b.jpg", "w": 1600, "h": 900},
+            ],
+            "",
+        ),
+    )
+    monkeypatch.setattr(
+        _images,
+        "localize",
+        lambda src, *a, **k: ("/assets/spots/" + str(src).rsplit("/", 1)[-1], None),
+    )
+    monkeypatch.setattr(
+        _vision,
+        "describe",
+        lambda *a, **k: {
+            "kind": "photo",
+            "subject": "object",
+            "water": "none",
+            "water_share": 0.0,
+            "time": "day",
+            "scene": "outdoor",
+            "color": "color",
+            "confidence": 0.9,
+        },
+    )
+
+    photo, note, link = _webimg._photo_from_page(
+        page, "深圳技术大学", official=True
+    )
+
+    assert photo is None
+    assert note and "都不符合" in note
+    assert link is not None and link["count"] == 2
+    assert link["_all_rejected"] is True
+
+
+def test_all_rejected_official_page_does_not_stop_next_official_page(monkeypatch):
+    """第一张官网页候选全被判否，仍要试下一张官网页，而不是立刻收工给链接。"""
+    first = "https://www.sztu.edu.cn/"
+    second = "https://www.sztu.edu.cn/xs.htm"
+    tried: list[str] = []
+
+    def fake_photo_from_page(page, name, **kwargs):
+        tried.append(page)
+        if page == first:
+            return (
+                None,
+                "网页图片：这一页 2 张候选都不符合（视觉判否）",
+                {"url": first, "title": "首页", "count": 2, "_all_rejected": True},
+            )
+        return (
+            {"url": "/assets/spots/ok.jpg", "origin": "https://www.sztu.edu.cn/ok.jpg"},
+            "",
+            None,
+        )
+
+    monkeypatch.setattr(_webimg, "_official_pages", lambda *a, **k: [first, second])
+    monkeypatch.setattr(_webimg, "_photo_from_page", fake_photo_from_page)
+
+    photo, note, link = _webimg._from_pages(
+        "深圳深圳技术大学", "深圳技术大学", official_first=True
+    )
+
+    assert tried == [first, second]
+    assert photo is not None and photo["origin"].endswith("/ok.jpg")
+    assert link is None and note == ""
+
+
+def test_all_rejected_official_link_is_reported_as_no_usable_image(monkeypatch):
+    """所有来源都失败时，链接的 reason 要说“没有合适实拍图”，不能说成“分不清”。"""
+    monkeypatch.setattr(
+        travel,
+        "_spot_photos_ex",
+        lambda *a, **k: (
+            [],
+            "官网这一页的候选图没有通过实拍检查",
+            {**OFFICIAL_PAGE, "count": 3, "_all_rejected": True},
+        ),
+    )
+
+    payload = json.loads(
+        travel.spot_photos(points=[{"region": "深圳", "spot": "深圳技术大学"}])
+    )
+
+    assert payload["photos"] == []
+    link = payload["links"][0]
+    assert link["reason"] == "no_usable_image"
+    assert link["candidates"] == 3
+    assert "no_usable_image" in payload["hint"]
+    assert "no suitable" in payload["hint"]
+    assert "do NOT claim the pictures were ambiguous" in payload["hint"]
+    assert "no_usable_image" in payload["note"]
+
+
+def test_system_prompt_covers_some_images_and_nonempty_photos_must_be_attached():
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "能不能给我一些学校的图片" in prompt
+    assert "points=[{\"region\":\"深圳\",\"spot\":\"深圳技术大学\"}]" in prompt
+    assert "只要 `photos[]` 非空" in prompt
+    assert "不能只写文字介绍而不贴图" in prompt
+    assert "no_usable_image" in prompt
+    assert "不许说成“几张图分不清" in prompt
+    # 原有的硬约束仍在：不许编图、必须逐字复制工具 markdown
+    assert "逐字复制本轮工具" in prompt
+    assert "16 位哈希" in prompt
+
+
 def test_a_plain_scenic_spot_is_not_routed_to_the_official_site(monkeypatch):
     """西湖没有"官网"，别为它白跑一趟官网搜索。"""
     asked: list[str] = []
@@ -1596,4 +1763,3 @@ def test_names_without_city_tell_the_model_to_add_region():
     )
     assert "error" in out
     assert "region" in out["error"]
-

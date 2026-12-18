@@ -2546,10 +2546,21 @@ def _photo_from_page(
         )
         if photo:
             return photo, "", None
+        link: dict[str, Any] = {
+            "url": page,
+            "title": page_title(page),
+            "count": len(picked),
+        }
+        # 机构官网的多张候选**全部**被视觉闸判否（如首页是人物/室内/物品新闻图），
+        # 不是「几张都合格、分不清哪张」。留一个内部标记，让上层把它当兜底链接
+        # 继续试下一张官网页、百科、高德和其余来源；否则会把官网第一页的新闻图
+        # 当成最终结论，明明高德有校园实拍也不给用户看。
+        if trusted_official:
+            link["_all_rejected"] = True
         return (
             None,
             note,
-            {"url": page, "title": page_title(page), "count": len(picked)},
+            link,
         )
     if not picked:
         # 官方文章里常见"多张照片拼成一条长图"（实测 1170×2532 的拼图），
@@ -2623,6 +2634,7 @@ def _from_pages(
     )
     last_error = ""
     official_link: dict[str, Any] | None = None
+    rejected_error = ""
     for page in pages:
         # 官网这一层允许"静态为空时开浏览器"（见 ``_photo_from_page(browser=)``）：
         # 高校/图书馆站点普遍是 JS 渲染，不跑 JS 读不到任何正文图。
@@ -2639,17 +2651,25 @@ def _from_pages(
         )
         if photo:
             return photo, "", None
-        if link and int(link.get("count") or 0) >= _MAX_IMAGES_PER_POST:
+        all_rejected = bool(link and link.get("_all_rejected"))
+        if (
+            link
+            and int(link.get("count") or 0) >= _MAX_IMAGES_PER_POST
+            and not all_rejected
+        ):
             # 这一页好几张、视觉也挑不出唯一那张 —— 立刻降级，别换页再猜
             return None, error, link
         if link and official_link is None:
             official_link = link
-        if error:
+            if all_rejected and error:
+                rejected_error = error
+        if error and not all_rejected:
             last_error = error
     if official_link:
         return (
             None,
-            "网页图片：官网有这一页，但配图是一张拼图/无法对应到单个场景",
+            rejected_error
+            or "网页图片：官网有这一页，但配图是一张拼图/无法对应到单个场景",
             official_link,
         )
     blocked = _blocked_link(pool)
