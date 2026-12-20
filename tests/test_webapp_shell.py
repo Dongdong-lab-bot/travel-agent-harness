@@ -297,6 +297,58 @@ def test_version_table_is_fetched_only_once_per_open():
     load_fn = _fn(TABS, "load(", "    var list;")
     assert "seed === undefined" in load_fn
     assert "routeVersions = seed || []" in load_fn
+    assert "planVersions = prefetched.itinerary_versions || []" in load_fn
+
+
+# ----------------------------------------------------------------------
+# 行程版本：气泡下的「查看流程」+ 流程页版本条（与路线同一套机制）
+# ----------------------------------------------------------------------
+
+
+def test_plan_button_comes_from_the_versions_table():
+    assert 'data-plan="' in CHAT_SRC
+    assert "planVer[m.id]" in CHAT_SRC
+    assert "行程已生成" in CHAT_SRC and "行程已更新" in CHAT_SRC
+    assert "查看流程" in CHAT_SRC
+
+
+def test_plan_versions_are_loaded_before_rendering_messages():
+    open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
+    assert open_inner.index("applyPlanVersions") < open_inner.index("renderMessages()")
+    assert "pack.itinerary_versions" in open_inner
+    refresh = _fn(CHAT_SRC, "refreshAfterRun", "  /** 产物里、但**正文没贴**的图")
+    assert "applyPlanVersions" in refresh and "pack.itinerary_versions" in refresh
+
+
+def test_clicking_plan_button_pushes_the_panel_before_switching():
+    bind = _fn(CHAT_SRC, "bindMessageEvents", "  function scrollBottom")
+    assert "data-plan" in bind
+    assert bind.index("openPanel()") < bind.index("showPlanVersion")
+
+
+def test_plan_version_bar_only_when_there_are_several_versions():
+    bar = _fn(TABS, "planVerBarHtml", "  function renderFlow")
+    assert "total < 2" in bar
+    assert 'data-plan-ver="-1"' in bar and 'data-plan-ver="1"' in bar
+    assert "版 / 共 " in bar
+    flow = _fn(TABS, "renderFlow", "  function bindFlow")
+    assert "planVerBarHtml()" in flow
+
+
+def test_flow_version_bar_has_styles():
+    assert "var(--brand)" in _rule(".flow-ver button:not(:disabled):hover")
+    assert "place-items: center" in _rule(".flow-ver button")
+
+
+def test_switch_plan_version_only_replaces_itinerary():
+    """切行程版本只换 loaded.itinerary 并重绘流程页，不碰路线与其它产物。"""
+    show = _fn(TABS, "showPlanVersion", "  function clearDots")
+    assert "loaded.itinerary = art" in show
+    assert 'setTab("flow")' in show
+    assert "loaded.routes" not in show
+    bind = _fn(TABS, "bindFlow", "  // ------------------------------------------------------------ 来源")
+    assert "data-plan-ver" in bind
+    assert "showPlanVersion" in bind
 
 
 # ----------------------------------------------------------------------

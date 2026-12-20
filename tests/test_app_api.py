@@ -668,6 +668,39 @@ def test_route_versions_404_for_unknown_conversation(client):
     assert client.get("/api/conversations/c_nope/route_versions").status_code == 404
 
 
+def test_itinerary_versions_endpoint_lists_versions(client):
+    """每次重新规划一版，带 artifact_id 供前端按需取那一版正文。"""
+    from app import store
+
+    conv = store.create_conversation("u_demo")
+    m1 = store.append_message(conv["id"], "assistant", "第一版行程")
+    m2 = store.append_message(conv["id"], "assistant", "第二版行程")
+    a1 = store.add_artifact(
+        conv["id"], m1["id"], "itinerary",
+        {"days": 1, "itinerary": [{"day": 1}]},
+    )
+    a2 = store.add_artifact(
+        conv["id"], m2["id"], "itinerary",
+        {"days": 2, "itinerary": [{"day": 1}, {"day": 2}]},
+    )
+
+    res = client.get(f"/api/conversations/{conv['id']}/itinerary_versions")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] == 2
+    assert [v["message_id"] for v in body["items"]] == [m1["id"], m2["id"]]
+    assert [v["no"] for v in body["items"]] == [1, 2]
+    assert [v["artifact_id"] for v in body["items"]] == [a1["id"], a2["id"]]
+    assert [v["days"] for v in body["items"]] == [1, 2]
+    # 按 artifact_id 能取回那一版正文
+    old = client.get(f"/api/artifacts/{a1['id']}").json()
+    assert old["payload"]["days"] == 1
+
+
+def test_itinerary_versions_404_for_unknown_conversation(client):
+    assert client.get("/api/conversations/c_nope/itinerary_versions").status_code == 404
+
+
 # --------------------------------------------------------------------------- #
 # 产物自带的几何（2026-12-07）
 # --------------------------------------------------------------------------- #
@@ -965,6 +998,27 @@ def test_opening_returns_everything_in_one_request(client):
 
     assert body["route_versions"][0]["message_id"] == msg["id"]
     assert body["route_versions"][0]["seg_count"] == 2
+
+    assert body["itinerary_versions"][0]["message_id"] == msg["id"]
+    assert body["itinerary_versions"][0]["artifact_id"] == arts["latest"]["itinerary"]["id"]
+
+
+def test_opening_keeps_latest_itinerary_even_with_many_photos(client):
+    """默认 50 条产物是全部 kind 共用的：图多了不能把最新行程挤出去。"""
+    conv = _new_conv(client)
+    m1 = store.append_message(conv["id"], "assistant", "旧行程")
+    store.add_artifact(conv["id"], m1["id"], "itinerary", {"days": 1, "itinerary": [{"day": 1}]})
+    m2 = store.append_message(conv["id"], "assistant", "新行程")
+    newest = store.add_artifact(
+        conv["id"], m2["id"], "itinerary", {"days": 1, "itinerary": [{"day": 1}]}
+    )
+    for _ in range(60):
+        store.add_artifact(conv["id"], m2["id"], "photos", {"photos": []})
+
+    body = client.get(f"/api/conversations/{conv['id']}/opening").json()
+    arts = body["artifacts"]
+    assert arts["latest"]["itinerary"]["id"] == newest["id"]
+    assert [v["message_id"] for v in body["itinerary_versions"]] == [m1["id"], m2["id"]]
 
 
 def test_opening_only_carries_the_latest_route_batch(client):

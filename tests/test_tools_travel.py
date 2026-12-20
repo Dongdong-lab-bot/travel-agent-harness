@@ -354,6 +354,54 @@ def test_build_plan_themes_cycle_through_interests():
     assert [day["theme"] for day in plan["itinerary"]] == ["自然", "美食", "自然"]
 
 
+def test_build_plan_day_themes_take_priority():
+    """模型给的每日标题必须优先于 interests 轮转，且一天一个。"""
+    plan = travel.build_plan(
+        "深圳",
+        3,
+        ["自然"],
+        day_themes=["福田城市中轴", "海湾与文艺", "老城烟火"],
+    )
+    assert [day["theme"] for day in plan["itinerary"]] == [
+        "福田城市中轴",
+        "海湾与文艺",
+        "老城烟火",
+    ]
+
+
+def test_build_plan_day_themes_fall_back_when_missing():
+    """标题少给/给空串的天回退到 interests 轮转，再没有才是「综合」。"""
+    plan = travel.build_plan(
+        "杭州",
+        4,
+        ["自然", "美食"],
+        day_themes=["西湖漫步", ""],
+    )
+    assert [day["theme"] for day in plan["itinerary"]] == [
+        "西湖漫步",
+        "美食",
+        "自然",
+        "美食",
+    ]
+    plain = travel.build_plan("杭州", 2, None, day_themes=["", "  "])
+    assert [day["theme"] for day in plain["itinerary"]] == ["综合", "综合"]
+
+
+def test_plan_itinerary_accepts_day_themes(registry):
+    payload = _load(
+        registry.execute(
+            "plan_itinerary",
+            {
+                "destination": "深圳",
+                "days": 2,
+                "day_themes": ["福田城市中轴", "老城烟火"],
+                "must_see": ["市民中心", "东门老街"],
+            },
+        )
+    )
+    assert [day["theme"] for day in payload["itinerary"]] == ["福田城市中轴", "老城烟火"]
+
+
 def test_build_plan_without_must_see_leaves_placeholders():
     plan = travel.build_plan("杭州", 1, ["亲子"], "relaxed")
     assert "自由安排" in plan["itinerary"][0]["slots"]["morning"][0]
@@ -1021,6 +1069,15 @@ def test_plan_itinerary_schema_contract(registry):
     assert params["required"] == ["destination", "days"]
     assert params["properties"]["pace"]["enum"] == ["relaxed", "balanced", "intensive"]
     assert params["properties"]["must_see"]["type"] == "array"
+    assert params["properties"]["day_themes"]["type"] == "array"
+    assert params["properties"]["day_themes"]["items"]["type"] == "string"
+
+
+def test_prompt_requires_day_themes_for_plan_itinerary():
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT
+
+    assert "day_themes" in VACATION_SYSTEM_PROMPT
+    assert "「流程 / 路线」" in VACATION_SYSTEM_PROMPT
 
 
 def test_travel_tools_reject_unknown_arguments(registry):

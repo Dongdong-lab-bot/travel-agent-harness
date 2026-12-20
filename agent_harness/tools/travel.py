@@ -2755,6 +2755,7 @@ def build_plan(
     must_see: list[str] | None = None,
     arrive_minutes: int | None = None,
     depart_minutes: int | None = None,
+    day_themes: list[str] | None = None,
 ) -> dict[str, Any]:
     """行程编排的纯函数版本：把候选景点填进逐日时段槽位。
 
@@ -2762,9 +2763,13 @@ def build_plan(
     首日受前者约束、末日受后者约束，当天往返时两者同时生效。
     装不下的时段会**整段撤掉**，并在该日的 ``cuts`` 里写明原因 ——
     空槽位是"排不了"，不是"还没排"，这个区别必须让模型看得见。
+
+    ``day_themes`` 是模型为每天起的短标题（按天顺序，长度可少于 ``days``）。
+    某天没给标题/给了空串时，回退到 ``interests`` 轮转或「综合」。
     """
     days = max(int(days), 1)
     topics = [str(item).strip() for item in (interests or []) if str(item).strip()]
+    titles = [str(item).strip() for item in (day_themes or [])]
     spots = [str(item).strip() for item in (must_see or []) if str(item).strip()]
     pace_key = resolve_pace(pace)
     slots = _PACE_SLOTS[pace_key]
@@ -2774,7 +2779,11 @@ def build_plan(
     no_slot_days: list[int] = []
 
     for day in range(1, days + 1):
-        theme = topics[(day - 1) % len(topics)] if topics else "综合"
+        custom = titles[day - 1] if day - 1 < len(titles) else ""
+        if custom:
+            theme = custom
+        else:
+            theme = topics[(day - 1) % len(topics)] if topics else "综合"
 
         # 首日受到达时刻约束、末日受返程时刻约束；days == 1 时两个都生效（当天往返）。
         usable, cuts = usable_segments(
@@ -2881,7 +2890,9 @@ def build_plan(
         "Turn a list of places into a day-by-day skeleton (morning / afternoon / evening). "
         "Purely local -- it does not search or call a model. "
         "Give it the attractions you already decided on via `must_see`, plus the traveller's "
-        "interests and pace, and then refine the result in your final answer. "
+        "interests and pace, and give each day a short distinctive title via `day_themes` "
+        "(one per day, in order) instead of letting the theme repeat, and then refine the "
+        "result in your final answer. "
         "IMPORTANT: if you already know the real arrival / departure time (from `search_train` "
         "or `flight_deals`), pass them as `arrive_time` / `depart_time` -- the tool then drops "
         "the day-1 / last-day segments that no longer fit and explains why in `cuts`. "
@@ -2904,7 +2915,20 @@ def build_plan(
             "interests": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "interests to theme each day with, e.g. ['自然', '美食']",
+                "description": (
+                    "traveller's interest tags, e.g. ['自然', '美食']; also used as the "
+                    "fallback theme for days without an entry in `day_themes`"
+                ),
+            },
+            "day_themes": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "short title for each day in order (day 1 first), 4-10 Chinese characters, "
+                    "tailored to that day's places; e.g. ['福田城市中轴', '海湾与文艺', "
+                    "'老城烟火']. Should have `days` entries; missing/empty days fall back "
+                    "to `interests` cycling or '综合'"
+                ),
             },
             "pace": {
                 "type": "string",
@@ -2947,6 +2971,7 @@ def plan_itinerary(
     must_see: list[str] | None = None,
     arrive_time: str | None = None,
     depart_time: str | None = None,
+    day_themes: list[str] | None = None,
 ) -> str:
     """按天生成上午 / 下午 / 晚上的行程骨架（JSON 文本）。
 
@@ -2971,5 +2996,6 @@ def plan_itinerary(
         must_see,
         arrive_minutes=arrive_minutes,
         depart_minutes=depart_minutes,
+        day_themes=day_themes,
     )
     return json.dumps(result, ensure_ascii=False)

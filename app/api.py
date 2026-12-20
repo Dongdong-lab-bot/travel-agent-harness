@@ -675,6 +675,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         - ``conversation``：同 ``GET /api/conversations/{id}``（含 messages、running）；
         - ``route_versions``：同 ``/route_versions`` 的 items；
+        - ``itinerary_versions``：同 ``/itinerary_versions`` 的 items；
         - ``artifacts.list``：元数据列表（右侧"有内容"的小圆点用）；
         - ``artifacts.latest``：非 route/photos 的各 kind 最新一条完整产物；
         - ``artifacts.photos``：最多 12 条 photos 完整产物（聊天区图带 + 相册共用）；
@@ -692,6 +693,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         conv["running"] = manager.busy(conversation_id)
 
         versions = store.list_route_versions(uid, conversation_id)
+        plan_versions = store.list_itinerary_versions(uid, conversation_id)
 
         items = store.list_artifacts(uid, conversation_id)
         # 每种只取最新一条的完整内容：一堆历史行程全拉下来既慢又没用
@@ -714,23 +716,30 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             # 列表是 created_at DESC；取最后 N 条（=最早的那几段）再反转成调用顺序
             routes_meta = group[-_OPENING_MAX_ROUTE_ARTS:][::-1]
 
+        latest_plan_id = plan_versions[-1]["artifact_id"] if plan_versions else ""
         wanted = (
             [a["id"] for a in latest_meta.values()]
             + [a["id"] for a in photo_meta]
             + [a["id"] for a in routes_meta]
+            + ([latest_plan_id] if latest_plan_id else [])
         )
         full = store.get_artifacts_many(uid, wanted)
+        latest_payload = {
+            kind: full[a["id"]]
+            for kind, a in latest_meta.items()
+            if a["id"] in full
+        }
+        # 行程同样按块单独查：默认列表 50 条所有 kind 共用，图一多会把最新行程挤出
+        if latest_plan_id and latest_plan_id in full:
+            latest_payload["itinerary"] = full[latest_plan_id]
 
         return {
             "conversation": conv,
             "route_versions": versions,
+            "itinerary_versions": plan_versions,
             "artifacts": {
                 "list": items,
-                "latest": {
-                    kind: full[a["id"]]
-                    for kind, a in latest_meta.items()
-                    if a["id"] in full
-                },
+                "latest": latest_payload,
                 "photos": [full[a["id"]] for a in photo_meta if a["id"] in full],
                 "routes": [full[a["id"]] for a in routes_meta if a["id"] in full],
             },
@@ -885,6 +894,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not store.get_conversation(uid, conversation_id):
             raise HTTPException(status_code=404, detail="not_found")
         items = store.list_route_versions(uid, conversation_id)
+        return {"items": items, "total": len(items)}
+
+    @app.get("/api/conversations/{conversation_id}/itinerary_versions")
+    async def itinerary_versions(
+        conversation_id: str, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        """这条会话排过几版行程：一次重新规划 = 一版，按发生顺序从 1 编号。
+
+        只给元数据（``message_id`` / ``artifact_id`` / ``no`` / ``days`` / ``at``）。
+        具体那一版走 ``GET /api/artifacts/{artifact_id}`` —— 行程正文按需单条取。
+        """
+        if not store.get_conversation(uid, conversation_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        items = store.list_itinerary_versions(uid, conversation_id)
         return {"items": items, "total": len(items)}
 
     @app.get("/api/artifacts/{artifact_id}")

@@ -812,6 +812,45 @@ def test_route_versions_skip_artifacts_without_a_message(appdb):
     assert store.list_route_versions("u_demo", conv["id"]) == []
 
 
+def _itinerary_artifact(conv_id, message_id, days=1):
+    return store.add_artifact(
+        conv_id, message_id, "itinerary",
+        {"days": days, "itinerary": [{"day": i + 1} for i in range(days)]},
+    )
+
+
+def test_itinerary_versions_number_plans_in_order(appdb):
+    """版本粒度是**消息**：一条回复里多排一次只留最后那份，不另起一版。"""
+    conv = store.create_conversation("u_demo")
+    first = store.append_message(conv["id"], "assistant", "第一版")
+    second = store.append_message(conv["id"], "assistant", "改主意后的第二版")
+    a1 = _itinerary_artifact(conv["id"], first["id"], days=2)
+    _itinerary_artifact(conv["id"], first["id"], days=2)  # 同一条消息里的旧稿
+    a2 = _itinerary_artifact(conv["id"], second["id"], days=3)
+
+    versions = store.list_itinerary_versions("u_demo", conv["id"])
+
+    assert [v["no"] for v in versions] == [1, 2]
+    assert [v["message_id"] for v in versions] == [first["id"], second["id"]]
+    assert [v["days"] for v in versions] == [2, 3]
+    assert versions[1]["artifact_id"] == a2["id"]
+    # 同一消息下后写入的覆盖前一条，版本编号仍连续
+    first_latest = store.list_artifacts("u_demo", conv["id"], kind="itinerary")
+    same_msg = [a for a in first_latest if a["message_id"] == first["id"]]
+    assert versions[0]["artifact_id"] == same_msg[0]["id"]
+    assert versions[0]["artifact_id"] != a1["id"]
+
+
+def test_itinerary_versions_are_scoped_and_skip_orphans(appdb, other_user):
+    conv = store.create_conversation("u_demo")
+    msg = store.append_message(conv["id"], "assistant", "规划")
+    _itinerary_artifact(conv["id"], msg["id"])
+    _itinerary_artifact(conv["id"], None)
+
+    assert len(store.list_itinerary_versions("u_demo", conv["id"])) == 1
+    assert store.list_itinerary_versions(other_user, conv["id"]) == []
+
+
 # --------------------------------------------------------------------------- #
 # 几何的过期清理（P9）
 #

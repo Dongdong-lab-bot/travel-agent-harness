@@ -1,5 +1,5 @@
 /**
- * 右侧选项卡：规划 / 路线 / 预算 / 流程 / 来源。
+ * 右侧选项卡：流程 / 路线 / 图片 / 预算 / 来源。
  *
  * 数据全部来自 `artifacts` 表（契约 4.4）——**不重放 SSE**。这样刷新页面、
  * 换设备打开同一个对话，选项卡里的内容完全一致；重放 SSE 则要按事件顺序
@@ -15,7 +15,7 @@
   var esc = window.App.esc;
   var placeName = window.App.placeName;
 
-  var TABS = ["itinerary", "route", "photos", "budget", "flow", "sources"];
+  var TABS = ["flow", "route", "photos", "budget", "sources"];
   var loaded = {};        // kind -> 完整产物；photos / routes 是**数组**
   var currentConv = null;
   var currentSources = null;   // {message_id, items}
@@ -43,6 +43,11 @@
      打开的应该是新的那一版，而不是停在刚才回看的旧版上。 */
   var routeVersions = [];
   var viewMid = "";
+
+  /* 行程版本：一次重新规划 = 一版（按 message_id 归组），与路线版本互不影响。
+     ``planViewMid`` 语义同 ``viewMid``：空串 = 最新一版。 */
+  var planVersions = [];
+  var planViewMid = "";
 
   var MODE_CN = {
     driving: "驾车", walking: "步行", transit: "公交",
@@ -235,7 +240,7 @@
   };
 
   function setTab(name) {
-    if (TABS.indexOf(name) < 0) name = "itinerary";
+    if (TABS.indexOf(name) < 0) name = "flow";
     S.tab = name;
     $$("#tabs button").forEach(function (b) {
       b.classList.toggle("on", b.dataset.tab === name);
@@ -245,6 +250,7 @@
 
   function reset(convId) {
     loaded = {};
+    flowOpen = {};
     currentConv = convId;
     currentSources = null;
     lastAssistantId = null;
@@ -253,6 +259,8 @@
     // 版本表属于"上一条会话"，不清会让新会话的抽屉短暂显示旧会话的「第 2/3 版」
     routeVersions = [];
     viewMid = "";
+    planVersions = [];
+    planViewMid = "";
     // 方案选择跟着这一批数据走：换会话后旧下标可能指向不存在的方案
     optBySeg = {};
     loadSeq += 1;
@@ -264,7 +272,7 @@
     if (overlay) overlay.innerHTML = "";
     if (window.RouteMap) window.RouteMap.clear();
 
-    setTab("itinerary");
+    setTab("flow");
   }
 
   /**
@@ -284,9 +292,11 @@
     var seq = ++loadSeq;
     // 打开会话 / 新一轮跑完 → 回到最新一版（回看旧版只是临时视图，不是状态）
     viewMid = "";
+    planViewMid = "";
 
     if (prefetched) {
       routeVersions = seed || [];
+      planVersions = prefetched.itinerary_versions || [];
       loaded = {};
       var latestFull = prefetched.latest || {};
       Object.keys(latestFull).forEach(function (kind) {
@@ -353,6 +363,9 @@
     if (seq !== loadSeq) return;
     await versionsP;
     if (seq !== loadSeq) return;
+    var pvers = await loadPlanVersions(convId);
+    if (seq !== loadSeq) return;
+    planVersions = pvers;
 
     updateDots(items);
     renderTab();
@@ -456,6 +469,95 @@
     setTab("route");     // 内部 renderRouteLayer()，读的就是刚换上去的这一批
   }
 
+  /**
+   * 行程版本表：一次重新规划（一条新的助手消息）= 一版。
+   * 与路线版本分开取、分开记，两边各自切换互不影响。
+   */
+  async function loadPlanVersions(convId) {
+    if (!convId) {
+      planVersions = [];
+      return [];
+    }
+    try {
+      var data = await api("/conversations/" + convId + "/itinerary_versions");
+      var items = data.items || [];
+      if (convId === currentConv) planVersions = items;
+      return items;
+    } catch (e) {
+      if (convId === currentConv) planVersions = [];
+      return [];
+    }
+  }
+
+  /** 某条消息对应第几版行程。找不到就 ``null``。 */
+  function planVersionOf(mid) {
+    var want = String(mid || "");
+    for (var i = 0; i < planVersions.length; i++) {
+      if (String(planVersions[i].message_id) === want) {
+        return {
+          no: planVersions[i].no,
+          total: planVersions.length,
+          index: i,
+          artifact_id: planVersions[i].artifact_id,
+        };
+      }
+    }
+    return null;
+  }
+
+  /** 正在看的行程是第几版。``planViewMid`` 为空 = 最新一版。 */
+  function currentPlanVersion() {
+    if (planViewMid) return planVersionOf(planViewMid);
+    if (!planVersions.length) return null;
+    var last = planVersions.length - 1;
+    return {
+      no: planVersions[last].no,
+      total: planVersions.length,
+      index: last,
+      artifact_id: planVersions[last].artifact_id,
+    };
+  }
+
+  /**
+   * 切到某一版行程（气泡下的「查看流程」按钮、流程页顶部的上一版/下一版都走这里）。
+   * 只换 ``loaded.itinerary`` 再重绘流程页；路线、图片、预算原样不动。
+   */
+  async function showPlanVersion(mid) {
+    var convId = currentConv;
+    if (!convId) return;
+    if (!planVersions.length) await loadPlanVersions(convId);
+    var v = planVersionOf(mid);
+    if (!v) return;
+
+    var seq = ++loadSeq;
+    planViewMid = String(mid || "");
+    var art = null;
+    try {
+      if (v.artifact_id) {
+        art = await api("/artifacts/" + v.artifact_id);
+      } else {
+        // 老响应没有 artifact_id 时按 kind 列表兜底找这一版
+        var list = await api(
+          "/conversations/" + convId + "/artifacts?kind=itinerary"
+        );
+        var hit = (list.items || []).filter(function (a) {
+          return String(a.message_id) === String(mid || "");
+        })[0];
+        if (hit) art = await api("/artifacts/" + hit.id);
+      }
+    } catch (e) {
+      if (seq === loadSeq) planViewMid = "";
+      return;
+    }
+    if (seq !== loadSeq) return;
+    if (!art || !art.payload) {
+      planViewMid = "";
+      return;
+    }
+    loaded.itinerary = art;
+    setTab("flow");
+  }
+
   function clearDots() {
     $$("#tabs button .dot").forEach(function (d) { d.remove(); });
   }
@@ -465,7 +567,6 @@
     var kinds = {};
     (items || []).forEach(function (a) { kinds[a.kind] = true; });
     var mapping = {
-      itinerary: "itinerary",
       photos: "photos",
       budget: "budget",
       flow: "itinerary",
@@ -515,10 +616,9 @@
     if (wrap) wrap.classList.toggle("map-mode", mapMode);
     if (mapMode) { renderRouteLayer(); return; }
 
-    if (name === "itinerary") body.innerHTML = renderItinerary();
+    if (name === "flow") { body.innerHTML = renderFlow(); bindFlow(); }
     else if (name === "photos") body.innerHTML = renderPhotos();
     else if (name === "budget") body.innerHTML = renderBudget();
-    else if (name === "flow") { body.innerHTML = renderFlow(); bindFlow(); }
     else if (name === "sources") renderSourcesTab();
   }
 
@@ -526,7 +626,7 @@
     return '<div class="empty-tab">' + esc(msg) + "</div>";
   }
 
-  // ------------------------------------------------------------ 规划
+  // ------------------------------------------------------------ 行程数据
 
   function itineraryData() {
     var art = loaded.itinerary;
@@ -534,36 +634,6 @@
     var p = art.payload;
     if (!p.itinerary || !p.itinerary.length) return null;
     return p;
-  }
-
-  function renderItinerary() {
-    var p = itineraryData();
-    if (!p) {
-      return empty("这一段对话还没有行程。说一句「深圳三天怎么玩」，日程就会排到这里。");
-    }
-    var html = [];
-    p.itinerary.forEach(function (day) {
-      html.push('<div class="itin-day"><h4>第 ' + day.day + " 天" +
-        (day.theme ? ' · <span style="color:var(--muted);font-weight:400">' + esc(day.theme) + "</span>" : "") +
-        "</h4>");
-      var slots = day.slots || {};
-      ["morning", "afternoon", "evening"].forEach(function (key) {
-        var arr = slots[key] || [];
-        if (!arr.length) return;
-        html.push(
-          '<div class="itin-slot"><span class="k">' + SLOT_LABEL[key] + "</span>" +
-          '<span class="v">' + arr.map(esc).join(" · ") + "</span></div>"
-        );
-      });
-      html.push("</div>");
-    });
-
-    if (p.unplaced && p.unplaced.length) {
-      html.push(
-        '<div class="bud-note">没排进去：' + p.unplaced.map(esc).join("、") + "</div>"
-      );
-    }
-    return html.join("");
   }
 
   // ------------------------------------------------------------ 路线（地图 + 抽屉）
@@ -1722,7 +1792,10 @@
     return html.join("");
   }
 
-  // ------------------------------------------------------------ 流程（SVG）
+  // ------------------------------------------------------------ 流程（垂直时间线）
+
+  /* 每一天的展开状态：{ "1": true }。每天独立开合、互不影响，不设「选中天」。 */
+  var flowOpen = {};
 
   function flowModel() {
     var p = itineraryData();
@@ -1733,7 +1806,7 @@
       var slots = day.slots || {};
       ["morning", "afternoon", "evening"].forEach(function (k) {
         (slots[k] || []).forEach(function (name) {
-          nodes.push({ name: name, slot: SLOT_LABEL[k] });
+          nodes.push({ name: name, slot: SLOT_LABEL[k], key: k });
         });
       });
       if (nodes.length) days.push({ day: day.day, theme: day.theme, nodes: nodes });
@@ -1741,73 +1814,84 @@
     return days.length ? days : null;
   }
 
-  function renderFlow() {
-    var days = flowModel();
-    if (!days) return empty("这一段对话还没有行程。排好后这里会画出每天的参观顺序。");
-
-    var NODE_W = 132, NODE_H = 34, GAP_X = 34, GAP_Y = 26, LEFT = 54, TOP = 16;
-    var maxCols = 1;
-    days.forEach(function (d) { maxCols = Math.max(maxCols, d.nodes.length); });
-
-    var width = LEFT + maxCols * (NODE_W + GAP_X) + 20;
-    var height = TOP + days.length * (NODE_H + GAP_Y + 18) + 10;
-
-    var parts = [];
-    parts.push(
-      '<svg class="flow-svg" width="' + width + '" height="' + height +
-      '" viewBox="0 0 ' + width + " " + height + '" role="img" aria-label="参观流程">'
-    );
-
-    days.forEach(function (d, di) {
-      var y = TOP + di * (NODE_H + GAP_Y + 18);
-
-      // 天标签
-      parts.push(
-        '<text x="0" y="' + (y + 22) + '" font-size="12" fill="#8a95a5">第' + d.day + "天</text>"
-      );
-
-      d.nodes.forEach(function (n, ni) {
-        var x = LEFT + ni * (NODE_W + GAP_X);
-        var fill = ni === 0 ? "#eaf2ff" : "#f6f8fb";
-        var stroke = ni === 0 ? "#bcd7ff" : "#e5eaf1";
-        parts.push(
-          '<rect x="' + x + '" y="' + y + '" rx="9" width="' + NODE_W +
-          '" height="' + NODE_H + '" fill="' + fill + '" stroke="' + stroke + '"/>'
-        );
-        parts.push(
-          '<text x="' + (x + 10) + '" y="' + (y + 15) + '" font-size="10" fill="#8a95a5">' +
-          esc(n.slot) + "</text>"
-        );
-        parts.push(
-          '<text x="' + (x + 10) + '" y="' + (y + 28) + '" font-size="12.5" fill="#17202e">' +
-          esc(cut(n.name, 9)) + "</text>"
-        );
-
-        if (ni < d.nodes.length - 1) {
-          var ax = x + NODE_W, ay = y + NODE_H / 2;
-          parts.push(
-            '<line x1="' + ax + '" y1="' + ay + '" x2="' + (ax + GAP_X - 6) + '" y2="' + ay +
-            '" stroke="#c7d3e3" stroke-width="1.4"/>'
-          );
-          parts.push(
-            '<path d="M' + (ax + GAP_X - 8) + " " + (ay - 4) + " l6 4 l-6 4 z" + '" fill="#c7d3e3"/>'
-          );
-        }
-      });
-    });
-
-    parts.push("</svg>");
-    return '<div class="flow-wrap">' + parts.join("") + "</div>" +
-      '<div class="bud-note">横轴是同一天的游览顺序，纵轴是第几天。节点数与行程条目一致。</div>';
+  /** 流程页顶部的版本条：只有一版时不出现，样式与路线抽屉的版本条一致。 */
+  function planVerBarHtml() {
+    var total = planVersions.length;
+    if (total < 2) return "";
+    var cur = currentPlanVersion();
+    var no = cur ? cur.no : 1;
+    return '<div class="ver-bar flow-ver">' +
+      '<button type="button" data-plan-ver="-1" aria-label="上一版"' +
+      (no <= 1 ? " disabled" : "") + ">&#8249;</button>" +
+      "<span>第 " + no + " 版 / 共 " + total + " 版</span>" +
+      '<button type="button" data-plan-ver="1" aria-label="下一版"' +
+      (no >= total ? " disabled" : "") + ">&#8250;</button>" +
+      "</div>";
   }
 
-  function cut(s, n) {
-    s = String(s || "");
-    return s.length > n ? s.slice(0, n) + "…" : s;
+  function renderFlow() {
+    var days = flowModel();
+    var bar = planVerBarHtml();
+    if (!days) return bar + empty("这一段对话还没有行程。排好后这里会画出每天的参观顺序。");
+
+    var html = [bar, '<div class="flow-list">'];
+    days.forEach(function (d) {
+      var open = !!flowOpen[String(d.day)];
+      html.push(
+        '<section class="flow-day' + (open ? " open" : "") + '" data-day="' + esc(String(d.day)) + '">',
+        '<button class="flow-day-head" type="button" aria-expanded="' + (open ? "true" : "false") + '">',
+        '<span class="flow-day-no">第 ' + esc(String(d.day)) + ' 天</span>',
+        '<span class="flow-day-main">',
+        (d.theme ? '<span class="flow-day-theme">' + esc(d.theme) + "</span>" : ""),
+        '<span class="flow-day-meta">' + d.nodes.length + " 个地点</span>",
+        "</span>",
+        '<span class="flow-day-chev" aria-hidden="true">' +
+          '<svg width="14" height="14" viewBox="0 0 14 14"><path d="M3 5.5 7 9.5l4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+          "</span>",
+        "</button>",
+        '<div class="flow-day-body"><div class="flow-day-inner"><ol class="flow-stops">'
+      );
+      d.nodes.forEach(function (n) {
+        html.push(
+          '<li class="flow-stop" data-slot="' + esc(n.key) + '">',
+          '<span class="flow-stop-rail" aria-hidden="true"><i class="flow-stop-dot"></i></span>',
+          '<span class="flow-stop-card">',
+          '<span class="flow-stop-slot">' + esc(n.slot) + "</span>",
+          '<span class="flow-stop-name">' + esc(n.name) + "</span>",
+          "</span>",
+          "</li>"
+        );
+      });
+      html.push("</ol></div></div></section>");
+    });
+    html.push("</div>");
+    html.push('<div class="flow-hint">点击某一天展开当天安排，每天可单独展开或收起。</div>');
+    return html.join("");
   }
 
   function bindFlow() {
-    /* 预留：节点点击定位地图（M5） */
+    /* 行程版本切换：按次序走，不按 no 加减（与路线版本条同一口径）。 */
+    $$(".flow-ver [data-plan-ver]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var cur = currentPlanVersion();
+        if (!cur) return;
+        var idx = cur.index + Number(btn.dataset.planVer);
+        if (idx < 0 || idx >= planVersions.length) return;
+        showPlanVersion(planVersions[idx].message_id);
+      });
+    });
+    /* 每天各自独立开合：不互斥、不设选中态。 */
+    $$(".flow-day-head").forEach(function (head) {
+      head.addEventListener("click", function () {
+        var day = head.closest ? head.closest(".flow-day") : head.parentNode;
+        if (!day) return;
+        var isOpen = day.classList.toggle("open");
+        head.setAttribute("aria-expanded", isOpen ? "true" : "false");
+        var key = day.dataset ? day.dataset.day : day.getAttribute("data-day");
+        if (isOpen) flowOpen[key] = true;
+        else delete flowOpen[key];
+      });
+    });
   }
 
   // ------------------------------------------------------------ 来源
@@ -1883,7 +1967,7 @@
     $$("#tabs button").forEach(function (b) {
       b.addEventListener("click", function () { setTab(b.dataset.tab); });
     });
-    window.addEventListener("DOMContentLoaded", function () { setTab("itinerary"); });
+    window.addEventListener("DOMContentLoaded", function () { setTab("flow"); });
   }
 
   window.Tabs = {
@@ -1895,6 +1979,9 @@
     loadVersions: loadVersions,
     showVersion: showVersion,
     versionOf: versionOf,
+    loadPlanVersions: loadPlanVersions,
+    showPlanVersion: showPlanVersion,
+    planVersionOf: planVersionOf,
   };
 
   init();

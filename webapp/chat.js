@@ -27,6 +27,8 @@
   // message_id -> {no, total}：这条回复是第几次规划。有值就在气泡下挂
   // 「查看路线」按钮 —— 只认**已经入库**的产物，所以它不会在流式过程中闪一下。
   var routeVer = {};
+  // message_id -> {no, total}：行程版本表，用来挂「查看流程」按钮。
+  var planVer = {};
 
   var TOOL_LABEL = {
     search: "搜索网页",
@@ -138,6 +140,9 @@
     // 按钮与图集一次成型，不会先出文字后补按钮。
     applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
     var routeVers = applyVersions(pack.route_versions || []);
+    applyPlanVersions(pack.itinerary_versions || []);
+    (pack.artifacts || (pack.artifacts = {})).itinerary_versions =
+      pack.itinerary_versions || [];
     renderMessages();
     scrollBottom(true);
 
@@ -203,6 +208,17 @@
     return list;
   }
 
+  /** 灌行程版本表，用来给气泡挂「查看流程」按钮（每版一个按钮，与路线一致）。 */
+  function applyPlanVersions(list) {
+    planVer = {};
+    list = list || [];
+    var total = list.length;
+    list.forEach(function (v) {
+      planVer[v.message_id] = { no: v.no, total: total };
+    });
+    return list;
+  }
+
   /**
    * 回复结束后刷新图带 / 版本表 / 右侧面板 —— 同样只发**一个** ``/opening``。
    *
@@ -231,6 +247,9 @@
     }
     applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
     var vers = applyVersions(pack.route_versions || []);
+    applyPlanVersions(pack.itinerary_versions || []);
+    (pack.artifacts || (pack.artifacts = {})).itinerary_versions =
+      pack.itinerary_versions || [];
     renderMessages();
     await window.Tabs.load(convId, vers, pack.artifacts);
   }
@@ -303,7 +322,7 @@
     }
 
     return '<div class="bubble-bot"><div class="body">' + body + "</div>" +
-      routeCtaHtml(m) + metaBar(m) + "</div>";
+      routeCtaHtml(m) + planCtaHtml(m) + metaBar(m) + "</div>";
   }
 
   /**
@@ -322,6 +341,20 @@
       // 箭头用实体：源文件必须能存成 cp936（中文 cmd 里不乱码），
       // U+203A 这个字符在 GBK 里没有码位，写进去就编不出来
       head + "，查看路线" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
+      "</button></div>";
+  }
+
+  /**
+   * 气泡下的「查看流程」：与「查看路线」同一套机制，挂在这一条回复的
+   * 行程版本上。每一次重新规划都是一个独立按钮，各自切到自己的那一版。
+   */
+  function planCtaHtml(m) {
+    var v = planVer[m.id];
+    if (!v) return "";
+    var head = v.no > 1 ? "行程已更新" : "行程已生成";
+    var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
+    return '<div class="route-cta plan-cta"><button type="button" data-plan="' + esc(m.id) + '">' +
+      head + "，查看流程" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
       "</button></div>";
   }
 
@@ -750,6 +783,13 @@
       el.addEventListener("click", function () {
         window.App.openPanel();
         window.Tabs.showVersion(el.dataset.route);
+      });
+    });
+    // 「查看流程」同理：先推面板再切到那一版行程。
+    $$("[data-plan]", root).forEach(function (el) {
+      el.addEventListener("click", function () {
+        window.App.openPanel();
+        window.Tabs.showPlanVersion(el.dataset.plan);
       });
     });
   }

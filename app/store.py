@@ -36,6 +36,7 @@ __all__ = [
     "list_artifacts",
     "get_artifact",
     "list_route_versions",
+    "list_itinerary_versions",
     "geometry_get",
     "geometry_put",
     "geometry_stats",
@@ -509,6 +510,56 @@ def list_route_versions(user_id: str, conversation_id: str) -> list[dict[str, An
         }
         for no, row in enumerate(rows, start=1)
     ]
+
+
+def list_itinerary_versions(
+    user_id: str, conversation_id: str
+) -> list[dict[str, Any]]:
+    """这条会话排过几次行程，按发生顺序从 1 编号。
+
+    版本粒度同样是**消息**（一次重新规划 = 一条新的助手回复）。一条回复里
+    如果调了多次 ``plan_itinerary``，只保留最后一次 —— 用户看到的最终结果是
+    最后一次，前面那些中间稿不该各占一个"版本"。
+
+    返回元数据 + 这一版最新产物的 ``artifact_id``：行程正文很小，但版本多了
+    同样没必要全部随列表返回；前端切版本时按 ``artifact_id`` 单条取。
+    """
+    rows = db.get_conn().execute(
+        "SELECT a.id AS artifact_id, a.message_id AS message_id,"
+        "       a.created_at AS at, a.payload_json AS payload_json"
+        " FROM artifacts a"
+        " JOIN conversations c ON c.id = a.conversation_id"
+        " JOIN messages m ON m.id = a.message_id"
+        " WHERE a.conversation_id = ? AND c.user_id = ? AND a.kind = 'itinerary'"
+        " ORDER BY m.seq ASC, a.created_at ASC, a.rowid ASC",
+        (conversation_id, user_id),
+    ).fetchall()
+    versions: list[dict[str, Any]] = []
+    index_by_msg: dict[str, int] = {}
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (json.JSONDecodeError, ValueError):
+            payload = {}
+        days = payload.get("days") if isinstance(payload, dict) else None
+        if not days and isinstance(payload, dict):
+            days = len(payload.get("itinerary") or [])
+        entry = {
+            "message_id": row["message_id"],
+            "artifact_id": row["artifact_id"],
+            "no": len(versions) + 1,
+            "days": int(days or 0),
+            "at": row["at"],
+        }
+        mid = row["message_id"]
+        if mid in index_by_msg:
+            # 同一条回复里的中间稿被最后一次覆盖，编号不跳
+            entry["no"] = versions[index_by_msg[mid]]["no"]
+            versions[index_by_msg[mid]] = entry
+        else:
+            index_by_msg[mid] = len(versions)
+            versions.append(entry)
+    return versions
 
 
 # ------------------------------------------------ 路线几何的持久缓存

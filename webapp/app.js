@@ -16,7 +16,7 @@
     messages: [],
     artifacts: [],
     running: false,
-    tab: "itinerary",
+    tab: "flow",
     searchTimer: 0,
     // 用户拖出来的输入框高度（px）。0 = 没拖过，跟着内容长。
     inputMin: 0,

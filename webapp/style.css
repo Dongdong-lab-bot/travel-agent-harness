@@ -427,6 +427,7 @@ body.lb-open { overflow: hidden; }
 .route-cta button:hover { background: #dbe9ff; border-color: var(--brand); }
 .route-cta button:active { transform: scale(.985); }
 .route-cta .arrow { font-style: normal; font-size: 15px; line-height: 1; }
+.route-cta.plan-cta { margin-top: 6px; }
 
 .meta-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
@@ -573,12 +574,6 @@ body.lb-open { overflow: hidden; }
 @keyframes sk-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
 @media (prefers-reduced-motion: reduce) { .open-skeleton i { animation: none; } }
 
-.itin-day { margin-bottom: 18px; }
-.itin-day h4 { margin: 0 0 8px; font-size: 13.5px; }
-.itin-slot { display: flex; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--line); }
-.itin-slot .k { width: 44px; color: var(--muted); font-size: 12px; flex: none; }
-.itin-slot .v { font-size: 13.5px; }
-
 .bud-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
 .bud-row .n { width: 84px; color: var(--ink-2); flex: none; }
 .bud-row .bar { flex: 1; height: 8px; background: var(--bg); border-radius: 99px; overflow: hidden; }
@@ -604,8 +599,114 @@ body.lb-open { overflow: hidden; }
 }
 .photo-grid figcaption { font-size: 12px; color: var(--muted); margin-top: 4px; }
 
-.flow-wrap { overflow-x: auto; }
-.flow-svg text { font-family: inherit; }
+/* ---------------- 流程（垂直时间线 · 按天折叠） ---------------- */
+
+.flow-list { display: flex; flex-direction: column; gap: 10px; }
+
+.flow-day {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  overflow: hidden;
+  transition: border-color .15s ease;
+}
+.flow-day:hover { border-color: #d5e0ee; }
+
+.flow-day-head {
+  width: 100%;
+  display: flex; align-items: center; gap: 10px;
+  padding: 11px 12px;
+  border: 0; background: transparent;
+  color: var(--ink); text-align: left; cursor: pointer;
+}
+.flow-day-head:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; border-radius: 12px; }
+
+.flow-day-no {
+  flex: none;
+  padding: 1px 9px; border-radius: 999px;
+  background: var(--brand-soft); color: var(--brand);
+  font-size: 12px; font-weight: 600; line-height: 1.7;
+}
+.flow-day-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.flow-day-theme {
+  font-size: 13.5px; font-weight: 600; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.flow-day-meta { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.flow-day-chev { flex: none; display: inline-flex; color: var(--muted); transition: transform .2s ease; }
+.flow-day.open .flow-day-chev { transform: rotate(180deg); }
+
+.flow-day-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows .22s ease;
+}
+.flow-day.open .flow-day-body { grid-template-rows: 1fr; }
+.flow-day-inner { overflow: hidden; min-height: 0; }
+
+.flow-stops { list-style: none; margin: 0; padding: 2px 12px 12px; }
+.flow-stop { display: flex; align-items: stretch; gap: 10px; }
+
+.flow-stop-rail { position: relative; flex: none; width: 18px; display: flex; justify-content: center; }
+.flow-stop-rail::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 50%;
+  width: 2px; margin-left: -1px; background: var(--line);
+}
+.flow-stop:first-child .flow-stop-rail::before { top: 50%; }
+.flow-stop:last-child .flow-stop-rail::before { bottom: 50%; }
+.flow-stop:only-child .flow-stop-rail::before { display: none; }
+.flow-stop-dot {
+  position: relative; z-index: 1; align-self: center;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft);
+}
+.flow-stop[data-slot="morning"] .flow-stop-dot { background: #f59e0b; box-shadow: 0 0 0 3px #fef3e2; }
+.flow-stop[data-slot="evening"] .flow-stop-dot { background: #6366f1; box-shadow: 0 0 0 3px #eef0ff; }
+
+.flow-stop-card {
+  flex: 1; min-width: 0;
+  display: flex; align-items: center; gap: 8px;
+  margin: 4px 0; padding: 8px 11px;
+  background: #f8fafc;
+  border: 1px solid #eef2f7;
+  border-radius: 10px;
+  transition: background .15s ease, border-color .15s ease;
+}
+.flow-stop-card:hover { background: #f2f7ff; border-color: #d9e6f8; }
+
+.flow-stop-slot {
+  flex: none;
+  padding: 0 8px; border-radius: 999px;
+  font-size: 11.5px; line-height: 1.75;
+  background: var(--panel); color: var(--ink-2); border: 1px solid var(--line);
+}
+.flow-stop[data-slot="morning"] .flow-stop-slot { color: #b45309; background: #fff7ea; border-color: #f6e3c2; }
+.flow-stop[data-slot="afternoon"] .flow-stop-slot { color: #1f6fd0; background: #eef6ff; border-color: #d6e8fb; }
+.flow-stop[data-slot="evening"] .flow-stop-slot { color: #4f46e5; background: #f1f2ff; border-color: #dfe1fb; }
+
+.flow-stop-name {
+  flex: 1; min-width: 0; font-size: 13.5px; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.flow-hint { font-size: 12px; color: var(--muted); margin-top: 10px; }
+
+/* 流程页顶部的版本条：与路线抽屉同一套观感，多版时才出现 */
+.flow-ver {
+  display: flex; align-items: center; justify-content: center;
+  gap: 10px; margin-bottom: 12px; font-size: 12px; color: var(--ink-2);
+  user-select: none;
+}
+.flow-ver button {
+  width: 26px; height: 26px; padding: 0; border-radius: 8px;
+  border: 1px solid var(--line); background: #fff; color: var(--ink-2);
+  font: inherit; font-size: 15px; line-height: 1; cursor: pointer;
+  display: grid; place-items: center;
+}
+.flow-ver button:not(:disabled):hover {
+  border-color: var(--brand); color: var(--brand);
+}
+.flow-ver button:disabled { opacity: .32; cursor: default; }
 
 /* ---------------- 路线地图（面板铺满 + 底部抽屉） ---------------- */
 
