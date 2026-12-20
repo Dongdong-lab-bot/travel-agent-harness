@@ -23,6 +23,12 @@ services:
       - "8001"
     # 2 G 内存的机器：留 400 MB 给系统与 Caddy，超了优先杀这个容器
     mem_limit: 1400m
+    # 日志轮转：默认 json-file 不限制大小，长跑会把 40 G 系统盘写满
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
   caddy:
     image: caddy:2-alpine
@@ -42,6 +48,11 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   caddy_data:
