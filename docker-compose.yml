@@ -23,6 +23,8 @@ services:
       - "8001"
     # 2 G 内存的机器：留 400 MB 给系统与 Caddy，超了优先杀这个容器
     mem_limit: 1400m
+    # 防止 Chromium 崩漏时把宿主机的进程/线程数吃光（一个浏览器约几十个进程/线程）
+    pids_limit: 256
     # 日志轮转：默认 json-file 不限制大小，长跑会把 40 G 系统盘写满
     logging:
       driver: json-file

@@ -1000,7 +1000,8 @@ def _looks_institutional(name: str, city: str = "") -> bool:
 #: ``地名``，再叠上"锚点分档"，同一句查询可能被用两三次 —— 每用一次起一个浏览器
 #: 就是 2~5 秒。10 分钟内同一句查询直接复用结果。
 _BROWSER_SEARCH_TTL_S = 10 * 60
-_BROWSER_CACHE_MAX = 96
+#: 浏览器图搜缓存只留 16 条：每条最多 35 个候选 URL，96 条常驻内存没必要。
+_BROWSER_CACHE_MAX = 16
 _BROWSER_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
 _BROWSER_LOCK = threading.Lock()
 
@@ -2177,7 +2178,7 @@ def _photo_from_many(
         keep, why = photo_gate.check(photo)
         return (photo, "") if keep else (None, f"这一页的图刚给过（{why}）")
 
-    with ThreadPoolExecutor(max_workers=min(4, len(indexed))) as pool:
+    with ThreadPoolExecutor(max_workers=min(2, len(indexed))) as pool:
         results = list(pool.map(_one, indexed))
     matched = [photo for photo, _error in results if photo]
     # 先过闸再判"是不是恰好一张"：判重之后只剩一张，仍然是"能确定"的
@@ -2474,7 +2475,7 @@ def _static_page_images(url: str) -> tuple[list[dict[str, Any]], str]:
     # 图标/站标虽然探得出尺寸，但不占名额 —— 否则它们又把正文图挤出前 6 个。
     limit = min(len(sources), _STATIC_IMAGE_PROBES)
     images: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         cursor = 0
         while cursor < limit and len(images) < _STATIC_PHOTO_TARGET:
             batch = sources[cursor : min(cursor + _STATIC_PROBE_BATCH, limit)]
@@ -2939,7 +2940,7 @@ def _photos_from_many(
             index=index,
         )
 
-    with ThreadPoolExecutor(max_workers=min(4, len(probes))) as pool:
+    with ThreadPoolExecutor(max_workers=min(2, len(probes))) as pool:
         results = list(pool.map(_one, list(enumerate(probes))))
 
     photos: list[dict[str, Any]] = []

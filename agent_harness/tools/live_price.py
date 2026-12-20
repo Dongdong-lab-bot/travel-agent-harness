@@ -264,31 +264,38 @@ def _render_live_page(url: str, selector: str) -> tuple[str, str, str, str]:
         ) from exc
 
     with _BROWSER_LOCK:
-        _prepare_browser_env()
-        with sync_playwright() as driver:
-            context = _launch_persistent_context(driver)
-            try:
-                context.add_init_script(fetch_js._INIT_SCRIPT)
-                page = context.pages[0] if context.pages else context.new_page()
-                page.goto(url, timeout=45000, wait_until="domcontentloaded")
+        # 与 fetch_js 共用同一个全进程浏览器名额：实时价用的也是有头 Chromium，
+        # 不能和配图页渲染同时开，否则 2 GiB 容器直接被叠爆。
+        if not fetch_js._BROWSER_SLOTS.acquire(timeout=fetch_js._BROWSER_SLOT_WAIT_S):
+            raise RuntimeError("browser busy: another page is still rendering")
+        try:
+            _prepare_browser_env()
+            with sync_playwright() as driver:
+                context = _launch_persistent_context(driver)
                 try:
-                    page.wait_for_selector(selector, timeout=25000)
-                except Exception:  # noqa: BLE001 —— 可能无结果/验证页/页面改版，下面按空结果处理
-                    pass
-                page.wait_for_timeout(1200)
-                html = page.content()
-                final_url = page.url
-                title = page.title()
-                try:
-                    text = _clean_text(page.locator("body").inner_text(timeout=3000))
-                except Exception:  # noqa: BLE001
-                    text = ""
-                return html, final_url, title, text
-            finally:
-                try:
-                    context.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                    context.add_init_script(fetch_js._INIT_SCRIPT)
+                    page = context.pages[0] if context.pages else context.new_page()
+                    page.goto(url, timeout=45000, wait_until="domcontentloaded")
+                    try:
+                        page.wait_for_selector(selector, timeout=25000)
+                    except Exception:  # noqa: BLE001 —— 可能无结果/验证页/页面改版，下面按空结果处理
+                        pass
+                    page.wait_for_timeout(1200)
+                    html = page.content()
+                    final_url = page.url
+                    title = page.title()
+                    try:
+                        text = _clean_text(page.locator("body").inner_text(timeout=3000))
+                    except Exception:  # noqa: BLE001
+                        text = ""
+                    return html, final_url, title, text
+                finally:
+                    try:
+                        context.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            fetch_js._BROWSER_SLOTS.release()
 
 
 def _looks_blocked(text: str, title: str = "") -> bool:

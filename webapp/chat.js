@@ -697,7 +697,7 @@
       setState("已就绪", true);
       removeRunningCard();
       renderMessages();
-      window.App.toast(e.status === 409 ? "这一条还在回复中，等一下呀" : e.message || "发送失败");
+      window.App.toast(e.status === 409 ? (e.message || "这一条还在回复中，等一下呀") : e.message || "发送失败");
     }
   }
 

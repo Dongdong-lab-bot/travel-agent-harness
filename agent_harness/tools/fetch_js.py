@@ -77,6 +77,13 @@ _LAUNCH_ARGS = (
     "--no-sandbox",
 )
 
+#: 整个进程同时最多渲染几个页面。每个渲染就是一个 Chromium + Xvfb 下的一堆子进程，
+#: 内存几百 MB；2 GiB 的线上容器并发两个就可能把整机拖死，所以默认严格串行。
+#: 名额要等 driver/browser 都关掉之后才释放，否则新旧浏览器会在收尾阶段重叠。
+_MAX_BROWSER_RENDERS = 1
+_BROWSER_SLOT_WAIT_S = 30.0
+_BROWSER_SLOTS = threading.BoundedSemaphore(_MAX_BROWSER_RENDERS)
+
 #: 注入脚本：把最常被检测的几个自动化特征抹掉。
 #: 这不是"对抗反爬"，只是让无头浏览器看起来像普通浏览器，
 #: 否则连正常页面都会被拒。真要拦的站（验证码）仍然拦得住。
@@ -297,8 +304,16 @@ def _render(
     调用（从别的线程去 ``close()`` 会立刻抛错，反而关不掉、泄漏进程）。
     这也是"整段放进一个线程"而不是"只把 close 挪出去"的原因。
     """
-    _prepare_browser_temp()
-    from playwright.sync_api import sync_playwright
+    # 全局浏览器并发闸：拿不到名额就直接抛错，让上层走 fetch/HTTP 降级，
+    # 绝不在 2 GiB 机器上叠第二个 Chromium。
+    if not _BROWSER_SLOTS.acquire(timeout=_BROWSER_SLOT_WAIT_S):
+        raise TimeoutError("browser busy: another page is still rendering")
+    try:
+        _prepare_browser_temp()
+        from playwright.sync_api import sync_playwright
+    except BaseException:
+        _BROWSER_SLOTS.release()
+        raise
 
     box: dict[str, Any] = {}
     ready = threading.Event()
@@ -363,8 +378,14 @@ def _render(
             # 先停驱动（它会连带回收浏览器进程），再关浏览器（此时通常立即失败）。
             _close_quietly(driver)
             _close_quietly(browser)
+            # 浏览器进程都收完了才归还名额，下一个渲染才能开始。
+            _BROWSER_SLOTS.release()
 
-    threading.Thread(target=_worker, daemon=True, name="fetch-js-render").start()
+    try:
+        threading.Thread(target=_worker, daemon=True, name="fetch-js-render").start()
+    except BaseException:
+        _BROWSER_SLOTS.release()
+        raise
 
     if not ready.wait(timeout_ms / 1000.0 + _RENDER_WAIT_MARGIN_S):
         raise TimeoutError(

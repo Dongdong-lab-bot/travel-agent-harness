@@ -36,9 +36,22 @@ from app.project import RunAccumulator, artifact_from_tool, citations_from_tool
 
 __all__ = ["RunManager", "Busy", "manager"]
 
-#: 同一个进程里保留几个会话的上下文。50 个会话 × 几十条消息，内存可忽略；
-#: 太小会让老会话频繁"失忆"，太大没必要 —— 历史还能从库里恢复。
-HARNESS_CACHE = 50
+#: 同一个进程里保留几个会话的上下文。2 GiB 的线上容器里 50 个 harness 会把
+#: 历史消息、工具对象常驻在内存里；留 4 个最热的会话足够接上话，
+#: 其余会话下次用时再从库里恢复纯文本历史。
+HARNESS_CACHE = 4
+
+#: 整个进程同时最多跑几个 run。每个 run 都可能起 Chromium/Xvfb（几百 MB），
+#: 并发两个就可能把 2 GiB 机器拖死 —— 名额满了直接 409，让用户稍后再发。
+MAX_CONCURRENT_RUNS = 1
+
+#: 单轮 run 的总时长上限（秒）。到点自动置 stop_requested，harness 在下一次
+#: 模型/工具调用前检查 should_stop 并停下收尾；0 表示不限。
+RUN_TIMEOUT_S = 240
+
+#: SSE 最后一个订阅者断开后，无人看的 run 再等这么多秒就自动停止；期间用户
+#: 刷新/重连会取消定时器。避免用户关了页面任务还在后台空转烧 CPU。
+IDLE_STOP_GRACE_S = 60
 
 #: 从库里恢复多少条历史（倒序取最近 N 条）。20 条 ≈ 10 轮，足够接上话。
 HISTORY_LIMIT = 20
@@ -52,7 +65,11 @@ _IMG_RE = re.compile(r"/assets/spots/([A-Za-z0-9._%-]+)")
 
 
 class Busy(Exception):
-    """同一会话已有 run 在跑。"""
+    """同一会话已有 run 在跑，或全局并发名额已满。"""
+
+    def __init__(self, key: str = "", reason: str = "conversation") -> None:
+        super().__init__(key)
+        self.reason = reason
 
 
 def _location_note(location: dict[str, Any] | None) -> str:
@@ -106,6 +123,7 @@ class Run:
     assistant_message_id: str
     started_at: float = field(default_factory=time.time)
     stop_requested: bool = False
+    timed_out: bool = False
     acc: RunAccumulator | None = None
     citations: list[dict[str, Any]] = field(default_factory=list)
     artifacts: list[dict[str, Any]] = field(default_factory=list)
@@ -169,6 +187,10 @@ class RunManager:
         self._runs: dict[str, Run] = {}
         self._harnesses: "OrderedDict[str, AgentHarness]" = OrderedDict()
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
+        self._idle_timers: dict[str, threading.Timer] = {}
+        #: 全局并发闸：每个 run 占一个名额，worker 收尾（或线程启动失败）时释放。
+        #: 用 BoundedSemaphore 而不是计数器：多释放会直接报错，便于测试抓住漏释放。
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._llm: LLMClient | None = None
         self._registry = None
@@ -215,57 +237,79 @@ class RunManager:
         with self._lock:
             if conversation_id in self._runs:
                 raise Busy(conversation_id)
-
-            # **先恢复 harness，再写库**：顺序反了的话，恢复出来的历史里会包含
-            # 本轮这条 user 消息，而 ``harness.run()`` 还会再加一次 —— 同一条
-            # 提问出现两遍，模型会以为用户催了一次。
-            harness = self._harness_for(user_id, conversation_id)
-
-            # 画像与记忆每轮重拼（契约 9）：/me 里刚删掉的那条，这一轮就不能再出现。
+            if not self._slots.acquire(blocking=False):
+                # 全局名额已满：不是这一条的问题，而是别的会话在跑。
+                raise Busy(conversation_id, reason="system")
             try:
-                harness.set_persona(persona.for_user(user_id))
-            except Exception:  # noqa: BLE001 —— 个性化失败不能挡住对话
-                harness.set_persona("")
+                # **先恢复 harness，再写库**：顺序反了的话，恢复出来的历史里会包含
+                # 本轮这条 user 消息，而 ``harness.run()`` 还会再加一次 —— 同一条
+                # 提问出现两遍，模型会以为用户催了一次。
+                harness = self._harness_for(user_id, conversation_id)
 
-            user_message = store.append_message(conversation_id, "user", text)
+                # 画像与记忆每轮重拼（契约 9）：/me 里刚删掉的那条，这一轮就不能再出现。
+                try:
+                    harness.set_persona(persona.for_user(user_id))
+                except Exception:  # noqa: BLE001 —— 个性化失败不能挡住对话
+                    harness.set_persona("")
 
-            # run_id 先定下来，并写进 assistant 消息的 meta：前端要靠它把
-            # SSE 事件流里的"本轮进度"与"历史回放"分开。否则打开一个跑过十轮
-            # 的老会话，页面会把十轮的步骤全画一遍。
-            run_id = store.new_id("r")
-            assistant = store.append_message(
-                conversation_id,
-                "assistant",
-                "",
-                status="running",
-                meta={"run_id": run_id},
-            )
+                user_message = store.append_message(conversation_id, "user", text)
 
-            run = Run(
-                run_id=run_id,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                assistant_message_id=assistant["id"],
-                acc=RunAccumulator(
-                    price_in_per_m=(self._app_config.price_in_per_m if self._app_config else 0.0),
-                    price_out_per_m=(self._app_config.price_out_per_m if self._app_config else 0.0),
-                ),
-            )
-            run.acc.started_at = run.started_at
-            self._runs[conversation_id] = run
+                # run_id 先定下来，并写进 assistant 消息的 meta：前端要靠它把
+                # SSE 事件流里的"本轮进度"与"历史回放"分开。否则打开一个跑过十轮
+                # 的老会话，页面会把十轮的步骤全画一遍。
+                run_id = store.new_id("r")
+                assistant = store.append_message(
+                    conversation_id,
+                    "assistant",
+                    "",
+                    status="running",
+                    meta={"run_id": run_id},
+                )
 
-        threading.Thread(
-            target=self._worker,
-            args=(run, harness, _with_location(text, location), text),
-            name=f"run-{run.run_id}",
-            daemon=True,
-        ).start()
+                run = Run(
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    assistant_message_id=assistant["id"],
+                    acc=RunAccumulator(
+                        price_in_per_m=(self._app_config.price_in_per_m if self._app_config else 0.0),
+                        price_out_per_m=(self._app_config.price_out_per_m if self._app_config else 0.0),
+                    ),
+                )
+                run.acc.started_at = run.started_at
+                self._runs[conversation_id] = run
+            except BaseException:
+                self._runs.pop(conversation_id, None)
+                self._slots.release()
+                raise
+
+        try:
+            threading.Thread(
+                target=self._run_in_slot,
+                args=(run, harness, _with_location(text, location), text),
+                name=f"run-{run.run_id}",
+                daemon=True,
+            ).start()
+        except BaseException:
+            with self._lock:
+                self._runs.pop(conversation_id, None)
+            self._slots.release()
+            raise
 
         return {
             "run_id": run.run_id,
             "user_message_id": user_message["id"],
             "assistant_message_id": assistant["id"],
         }
+
+    def _run_in_slot(
+        self, run: Run, harness: AgentHarness, prompt: str, text: str
+    ) -> None:
+        """线程入口：无论 worker 正常/异常退出，都归还全局并发名额。"""
+        try:
+            self._worker(run, harness, prompt, text)
+        finally:
+            self._slots.release()
 
     def stop(self, user_id: str, conversation_id: str) -> bool:
         with self._lock:
@@ -286,20 +330,51 @@ class RunManager:
     def subscribe(self, conversation_id: str) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAX)
         with self._lock:
+            # 用户回来了：取消"无人观看自动停止"的倒计时。
+            idle = self._idle_timers.pop(conversation_id, None)
+            if idle is not None:
+                idle.cancel()
             self._subscribers.setdefault(conversation_id, []).append(q)
         return q
 
     def unsubscribe(self, conversation_id: str, q: asyncio.Queue) -> None:
+        timer: threading.Timer | None = None
         with self._lock:
             items = self._subscribers.get(conversation_id)
-            if not items:
+            if items is not None:
+                try:
+                    items.remove(q)
+                except ValueError:
+                    pass
+                if not items:
+                    self._subscribers.pop(conversation_id, None)
+                    # 最后一个订阅者走了：给个重连窗口，到点还没人回来就停下
+                    # 空转的 run，别让它在后台继续抓图/烧 CPU。
+                    if conversation_id in self._runs and IDLE_STOP_GRACE_S > 0:
+                        old = self._idle_timers.pop(conversation_id, None)
+                        if old is not None:
+                            old.cancel()
+                        timer = threading.Timer(
+                            IDLE_STOP_GRACE_S,
+                            self._stop_if_abandoned,
+                            args=(conversation_id,),
+                        )
+                        timer.daemon = True
+                        self._idle_timers[conversation_id] = timer
+        if timer is not None:
+            timer.start()
+
+    def _stop_if_abandoned(self, conversation_id: str) -> None:
+        """倒计时到点：若仍无订阅者，就停止这一轮（只停自己那一个定时器）。"""
+        with self._lock:
+            if self._idle_timers.get(conversation_id) is not threading.current_thread():
                 return
-            try:
-                items.remove(q)
-            except ValueError:
-                pass
-            if not items:
-                self._subscribers.pop(conversation_id, None)
+            self._idle_timers.pop(conversation_id, None)
+            if self._subscribers.get(conversation_id):
+                return
+            run = self._runs.get(conversation_id)
+            if run is not None:
+                run.stop_requested = True
 
     # ------------------------------------------------------------------ #
     # 内部：跑
@@ -315,6 +390,18 @@ class RunManager:
         started = time.perf_counter()
         answer = ""
         error = ""
+        # 总时长看门狗：到点只置 stop_requested，由 harness 在下一步检查
+        # should_stop 后自然收尾；线程不强行 kill（Python 也做不到）。
+        watchdog: threading.Timer | None = None
+        if RUN_TIMEOUT_S > 0:
+
+            def _expire() -> None:
+                run.timed_out = True
+                run.stop_requested = True
+
+            watchdog = threading.Timer(RUN_TIMEOUT_S, _expire)
+            watchdog.daemon = True
+            watchdog.start()
         try:
             answer = harness.run(prompt)
             # 第二道兜底：harness 的生成端校验之外，写库/广播前再清一次。
@@ -323,6 +410,8 @@ class RunManager:
         except Exception as exc:  # noqa: BLE001 —— 绝不能让线程静默死掉
             error = f"{type(exc).__name__}: {exc}"
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             total_ms = int((time.perf_counter() - started) * 1000)
             status = "stopped" if run.stop_requested else ("error" if error else "done")
 
@@ -347,6 +436,8 @@ class RunManager:
             meta = run.acc.meta(run_id=run.run_id, total_ms=total_ms) if run.acc else {}
             if error:
                 meta["error"] = error
+            if run.timed_out:
+                meta["timed_out"] = True
             try:
                 store.update_message(
                     run.assistant_message_id,
@@ -387,6 +478,9 @@ class RunManager:
 
             with self._lock:
                 self._runs.pop(run.conversation_id, None)
+                idle = self._idle_timers.pop(run.conversation_id, None)
+            if idle is not None:
+                idle.cancel()
 
     def _make_handler(self, run: Run):
         def handle(event: Any) -> None:

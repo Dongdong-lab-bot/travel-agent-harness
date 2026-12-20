@@ -439,7 +439,7 @@ def localize(
 #: 指纹缓存：文件路径 -> (sha1, ahash, dhash)。文件名本身是 sha1(地址)，文件不会变。
 _FP_CACHE: dict[str, tuple[str, str, str]] = {}
 _FP_LOCK = threading.Lock()
-_FP_CACHE_MAX = 2000
+_FP_CACHE_MAX = 500
 
 
 def _pixels(img: Any) -> list[int]:

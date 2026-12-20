@@ -408,11 +408,12 @@ def describe(local: str) -> dict[str, Any]:
     return tags
 
 
-def describe_many(locals_: Iterable[str], workers: int = 4) -> list[dict[str, Any]]:
+def describe_many(locals_: Iterable[str], workers: int = 2) -> list[dict[str, Any]]:
     """并发标注多张图（顺序与入参一致）。
 
     为什么要并发：一次配图查询里一个页面就有 4~6 张候选，串行判定是
-    4~6 秒乘以每次调用，用户看到的就是"卡住了"。4 路并发把它压到 2 秒内。
+    4~6 秒乘以每次调用，用户看到的就是"卡住了"。2 路并发把它压到 3 秒左右，
+    同时把同时在途的图片字节与多模态请求减半（2 GiB 线上容器保命）。
     失败的项返回 ``{}``，不影响其他项。
     """
     items = list(locals_)
