@@ -264,16 +264,35 @@ _RENDER_WAIT_MARGIN_S = 20.0
 
 
 def _close_quietly(obj: Any) -> None:
-    """关闭一个 Playwright 对象，失败也不抛。
+    """关闭一个 Playwright 对象（context / browser），失败也不抛。
 
-    ``browser.close()`` / ``driver.stop()`` 在某些受限环境（容器、安全策略
-    拦截进程收尾）里会**先卡几十秒，再抛异常**。收尾失败不该影响已经拿到的
-    页面内容，所以这里一律吞掉。
+    ``browser.close()`` 在某些受限环境（容器、安全策略拦截进程收尾）里会
+    **先卡几十秒，再抛异常**。收尾失败不该影响已经拿到的页面内容，
+    所以这里一律吞掉。**注意 Playwright 驱动对象不归它管**（驱动只有
+    ``stop()``，没有 ``close()``），要停驱动用 ``_stop_driver_quietly``。
     """
     if obj is None:
         return
     try:
         obj.close()
+    except Exception:  # noqa: BLE001 —— 收尾是尽力而为，失败不影响已取到的数据
+        pass
+
+
+def _stop_driver_quietly(driver: Any) -> None:
+    """停掉 Playwright 驱动（node 子进程），失败也不抛。
+
+    **必须是 ``stop()``，不是 ``close()``**：``sync_playwright().start()`` 返回的
+    Playwright 对象只有 ``stop()``，没有 ``close()``。2026-12-21 线上事故：
+    这里以前走 ``_close_quietly(driver)`` 调了 ``driver.close()``，AttributeError
+    被吞掉 → 每次 ``_render`` 都留下一个 node 驱动（11 个线程）和它没关掉的
+    chrome-headless 子进程；16 次渲染后 node×16 + chrome + 31 个僵尸把容器
+    pids_limit=256 顶满，全站 500 ``can't start new thread``。
+    """
+    if driver is None:
+        return
+    try:
+        driver.stop()
     except Exception:  # noqa: BLE001 —— 收尾是尽力而为，失败不影响已取到的数据
         pass
 
@@ -321,6 +340,7 @@ def _render(
     def _worker() -> None:
         driver = None
         browser = None
+        context = None
         try:
             driver = sync_playwright().start()
             browser = _launch(driver)
@@ -368,16 +388,18 @@ def _render(
                     box["script_result"] = page.evaluate(script)
                 except Exception:  # noqa: BLE001 —— 取不到就当空列表
                     box["script_result"] = []
-            _close_quietly(context)  # 毫秒级：释放页面与渲染进程资源
         except BaseException as exc:  # noqa: BLE001 —— 交给主线程决定怎么报
             box["error"] = exc
         finally:
             # 先放行主线程：数据（或错误）已经就绪，收尾慢不该让调用方等。
             ready.set()
             # 慢收尾：在**创建它自己的线程**里做，所以合法。
-            # 先停驱动（它会连带回收浏览器进程），再关浏览器（此时通常立即失败）。
-            _close_quietly(driver)
+            # 顺序：先关上下文/浏览器，再停驱动（driver.stop() 会连带回收 node
+            # 与浏览器进程）。**驱动只能 stop()，不能 close()** —— 见
+            # _stop_driver_quietly 的注释（2026-12-21 线程泄漏事故）。
+            _close_quietly(context)  # 毫秒级：释放页面与渲染进程资源
             _close_quietly(browser)
+            _stop_driver_quietly(driver)
             # 浏览器进程都收完了才归还名额，下一个渲染才能开始。
             _BROWSER_SLOTS.release()
 

@@ -174,3 +174,67 @@ def test_render_rejects_when_browser_slot_is_busy(monkeypatch):
             fetch_js._render("http://127.0.0.1:9/", 1000)
     finally:
         fetch_js._BROWSER_SLOTS.release()
+
+
+def test_compose_pids_limit_has_thread_headroom():
+    """2026-12-21 线上 pids_limit=256 被 Chromium + 并发请求顶满导致全站 500。
+
+    理由：一个 Chromium 上百线程 + FastAPI 线程池 + 静态文件读取。256 太紧，
+    至少要留到 384 以上，同时不能取消上限（否则崩漏会吃光宿主机）。
+    """
+    import re
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    m = re.search(r"^\s*pids_limit:\s*(\d+)\s*$", text, re.M)
+    assert m, "compose 必须保留 pids_limit 护栏"
+    assert int(m.group(1)) >= 384
+
+
+def test_render_stops_playwright_driver_with_stop():
+    """Playwright 驱动只有 stop()，没有 close()（2026-12-21 线程泄漏根因）。
+
+    以前 ``_close_quietly(driver)`` 调的是 ``driver.close()``，AttributeError
+    被吞 → 每次渲染漏一个 node 驱动（11 线程）和它的 chrome 子进程，
+    16 次渲染就把 pids_limit=256 顶满、全站 500。
+    """
+    import inspect
+
+    class FakeDriver:
+        def __init__(self):
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    d = FakeDriver()
+    fetch_js._stop_driver_quietly(d)
+    assert d.stopped
+
+    src = inspect.getsource(fetch_js._render)
+    assert "_stop_driver_quietly(driver)" in src
+    assert "_close_quietly(driver)" not in src
+
+
+def test_container_reaps_zombies_only_as_pid1():
+    """容器 PID 1 要 waitpid 收僵尸（线上 31 个僵尸占 pids 名额）。"""
+    import inspect
+
+    from app import api as app_api
+
+    src = inspect.getsource(app_api._reap_zombies_forever)
+    assert "waitpid(-1, os.WNOHANG)" in src
+    assert "getpid() != 1" in src
+
+
+def test_anyio_threadpool_is_capped_below_default():
+    """lifespan 会把 AnyIO 默认线程池从 40 收到 _THREADPOOL_TOKENS（12）。"""
+    import inspect
+
+    from app import api as app_api
+
+    assert 1 <= app_api._THREADPOOL_TOKENS < 40
+    assert "current_default_thread_limiter" in inspect.getsource(app_api.create_app)
+

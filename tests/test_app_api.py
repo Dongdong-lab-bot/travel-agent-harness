@@ -927,6 +927,22 @@ def test_ask_without_location_passes_none(client, monkeypatch):
     assert seen["location"] is None
 
 
+def test_ask_returns_friendly_503_when_thread_cannot_start(client, monkeypatch):
+    """容器线程数到顶（2026-12-21 线上）→ 503 + 人话，而不是裸 500。"""
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(manager, "start", boom)
+    conv = _new_conv(client)
+
+    res = client.post(f"/api/conversations/{conv['id']}/messages", json={"text": "你好"})
+
+    assert res.status_code == 503
+    body = res.json()
+    assert body["error"] == "busy"
+    assert "再试" in body["message"]
+
+
 def test_ask_rejects_out_of_range_location(client):
     """脏坐标不流到逆地理和提示词里：模型层直接 422。"""
     conv = _new_conv(client)

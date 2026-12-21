@@ -14,6 +14,7 @@ import asyncio
 import ipaddress
 import json
 import mimetypes
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -49,6 +50,13 @@ __all__ = ["create_app"]
 #: 前端拿到 pre-fetched 数据后不再截断，服务端多给或少给都会和旧路径不一致。
 _OPENING_MAX_ROUTE_ARTS = 12
 _OPENING_MAX_PHOTOS = 12
+
+#: FastAPI/Starlette 的同步依赖（鉴权）与静态文件读取都跑在 AnyIO 默认线程池里，
+#: 默认 40 个线程。线上容器 pids_limit=256（浏览器一开就占掉几十上百个线程）时，
+#: 并发一高线程池就把额度吃光，连静态 js 都 500（2026-12-21 实测
+#: ``RuntimeError: can't start new thread``）。压到 12：请求排队等线程，
+#: 而不是把容器线程额度顶满。
+_THREADPOOL_TOKENS = 12
 
 
 def _sanitize_history_for_display(messages: list[dict[str, Any]]) -> None:
@@ -210,6 +218,30 @@ def _store_route_geometry(
         return False
 
 
+async def _reap_zombies_forever() -> None:
+    """容器里 PID 1 是 Python：收掉没人 wait 的僵尸进程。
+
+    Playwright 的 node 驱动 / chrome-headless、入口脚本拉起的 Xvfb 退出后，
+    若父进程已不在，会被 reparent 到 PID 1；Python 默认不会给它们收尸，
+    于是以 ``Z`` 状态永久占着容器 pids_limit 名额（2026-12-21 线上 31 个
+    僵尸 + 16 个泄漏的 node 驱动把 256 顶满）。只在 PID 1 时启用，
+    本地开发/测试进程不参与，免得抢收 subprocess 的退出状态。
+    """
+    if os.name != "posix" or os.getpid() != 1:
+        return
+    while True:
+        try:
+            while True:
+                pid, _status = os.waitpid(-1, os.WNOHANG)
+                if pid == 0:
+                    break
+        except ChildProcessError:
+            pass  # 当前没有可收的子进程
+        except Exception:  # noqa: BLE001 —— 收尸失败不能拖垮服务
+            pass
+        await asyncio.sleep(30)
+
+
 def create_app(config: AppConfig | None = None) -> FastAPI:
     cfg = config or AppConfig.from_env(ROOT / ".env")
 
@@ -242,7 +274,22 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         # 工作线程要把事件推回事件循环，必须先把 loop 记下来
         manager.set_loop(asyncio.get_running_loop())
-        yield
+        # 收紧 AnyIO 默认线程池（见 _THREADPOOL_TOKENS 注释）。RunVar 按事件循环
+        # 共享，在 lifespan 里改一次就对所有请求任务生效。
+        try:
+            import anyio.to_thread
+
+            anyio.to_thread.current_default_thread_limiter().total_tokens = (
+                _THREADPOOL_TOKENS
+            )
+        except Exception:  # noqa: BLE001 —— 老版本 anyio 没有这接口也不能拦住启动
+            pass
+        # 收僵尸进程（只在容器 PID 1 生效；见 _reap_zombies_forever）
+        reaper = asyncio.create_task(_reap_zombies_forever())
+        try:
+            yield
+        finally:
+            reaper.cancel()
 
     app = FastAPI(
         title="旅小游",
@@ -339,6 +386,27 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             status_code=409,
             content={"error": "busy", "message": message},
         )
+
+    @app.exception_handler(RuntimeError)
+    async def _runtime_error_handler(
+        _request: Request, exc: RuntimeError
+    ) -> JSONResponse:
+        """线程数到顶（``can't start new thread``）时给 503 人话，而不是裸 500。
+
+        2026-12-21 线上：多人同时访问 + 浏览器渲染把容器 pids_limit 顶满，
+        FastAPI 线程池、静态文件读取、起 run 线程全都抛这个 RuntimeError，
+        前端只显示"请求失败 500"。这类过载是可恢复的，回 503 + 提示让用户
+        过几秒重试；其余 RuntimeError 保持原样（重新抛出仍走 500）。
+        """
+        if "can't start new thread" in str(exc):
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "busy",
+                    "message": "当前访问的人有点多，服务器忙不过来，请过几秒再试一次",
+                },
+            )
+        raise exc
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
