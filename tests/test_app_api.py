@@ -943,6 +943,81 @@ def test_ask_returns_friendly_503_when_thread_cannot_start(client, monkeypatch):
     assert "再试" in body["message"]
 
 
+def test_ask_thread_start_failure_marks_placeholder_error(client, monkeypatch):
+    """线程起不来时除了 503，还要把刚写的空 running 占位收成 error。
+
+    否则用户重发一次就多一对「问题 + 永远转圈的正在想一想」（2026-12-21 截图）。
+    """
+    import threading
+    import types
+
+    class BoomThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    # 只换 ``app.runs`` 这个模块命名空间里的 threading（真线程启动失败），
+    # 不能全局改 threading.Thread.start —— 那样 TestClient/AnyIO 自己也起不了线程。
+    fake_threading = types.SimpleNamespace(
+        **{k: getattr(threading, k) for k in dir(threading) if not k.startswith("__")}
+    )
+    fake_threading.Thread = BoomThread
+    monkeypatch.setattr("app.runs.threading", fake_threading)
+    conv = _new_conv(client)
+
+    res = client.post(
+        f"/api/conversations/{conv['id']}/messages", json={"text": "漳州有什么好玩的"}
+    )
+
+    assert res.status_code == 503
+    got = client.get(f"/api/conversations/{conv['id']}").json()
+    assert [m["role"] for m in got["messages"]] == ["user", "assistant"]
+    ai = got["messages"][-1]
+    assert ai["status"] == "error"
+    assert "can't start new thread" in (ai["meta"].get("error") or "")
+    assert got["running"] is False
+
+    manager._runs.clear()
+
+
+def test_opening_settles_orphan_running_message_on_display(client):
+    """库里残留的 running（线程没起来/进程重启）在读取时按中断展示，不转圈。"""
+    conv = _new_conv(client)
+    msg = store.append_message(
+        conv["id"], "assistant", "", status="running", meta={"run_id": "r_old"}
+    )
+
+    pack = client.get(f"/api/conversations/{conv['id']}/opening").json()
+    assert pack["conversation"]["running"] is False
+    assert pack["conversation"]["messages"][-1]["status"] == "error"
+
+    got = client.get(f"/api/conversations/{conv['id']}").json()
+    assert got["messages"][-1]["status"] == "error"
+    # 展示层兜底只改返回副本，不写库：库里仍是原状，由启动清理/跑完的 run 负责
+    assert store.get_message("u_demo", msg["id"])["status"] == "running"
+
+
+def test_startup_closes_messages_left_running_by_previous_process(tmp_path, monkeypatch):
+    """进程重启后：上次留下的 running 孤儿在启动时统一收成 error。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    cfg = replace(AppConfig(), db_path=tmp_path / "stale.db", dev_auto_login=True)
+    db.init_db(cfg)
+    conv = store.create_conversation("u_demo")
+    stale = store.append_message(conv["id"], "assistant", "", status="running")
+
+    from app.api import create_app
+
+    create_app(cfg)  # 模拟进程重启：启动清理在 create_app 里跑
+
+    back = store.get_message("u_demo", stale["id"])
+    assert back["status"] == "error"
+    assert back["meta"]["interrupted"] is True
+    manager._runs.clear()
+    manager._harnesses.clear()
+
+
 def test_ask_rejects_out_of_range_location(client):
     """脏坐标不流到逆地理和提示词里：模型层直接 422。"""
     conv = _new_conv(client)

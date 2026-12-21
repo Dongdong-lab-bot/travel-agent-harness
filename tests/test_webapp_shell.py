@@ -174,6 +174,20 @@ def test_route_button_comes_from_the_versions_table():
     assert "路线已生成" in CHAT_SRC and "路线已更新" in CHAT_SRC
 
 
+def test_orphan_running_message_is_not_rendered_as_spinner():
+    """服务端遗留的 status="running" 孤儿不能一直转圈（2026-12-21 截图）。
+
+    服务重启/线程起不来会在库里留下没有 run 的 running 占位：前端只有
+    内存里确实在跑（S.running）且是当前那条时才画转圈卡片，其余按「中断」显示。
+    """
+    render = _fn(CHAT_SRC, "renderMessage", "  /** 产物里、但**正文没贴**的图。贴过的不能再补一遍。 */")
+    assert "isLiveRunning(m)" in render
+    live = _fn(CHAT_SRC, "isLiveRunning", "  function renderMessages()")
+    assert "!S.running" in live and 'status !== "running"' in live
+    bot = _fn(CHAT_SRC, "botHtml", "  function routeCtaHtml")
+    assert 'm.status === "running"' in bot and "中断" in bot
+
+
 def test_route_versions_are_loaded_before_rendering_messages():
     """``message_done`` 不会为历史消息回放，按钮只能静态渲染出来。
 

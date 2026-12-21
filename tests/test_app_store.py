@@ -123,6 +123,25 @@ def test_meta_round_trips_as_json(appdb):
     assert back["meta"]["tokens"]["total"] == 12
 
 
+def test_close_stale_running_messages_marks_orphans_as_error(appdb):
+    """线程没起来 / 进程重启留下的 running 占位必须收尾（2026-12-21 永远转圈）。"""
+    conv = store.create_conversation("u_demo")
+    stale = store.append_message(
+        conv["id"], "assistant", "", status="running", meta={"run_id": "r_old"}
+    )
+    done = store.append_message(conv["id"], "assistant", "好了", status="done")
+
+    assert store.close_stale_running_messages() == 1
+
+    back = store.get_message("u_demo", stale["id"])
+    assert back["status"] == "error"
+    assert back["meta"]["run_id"] == "r_old"  # 原 meta 字段保留
+    assert back["meta"]["interrupted"] is True
+    assert store.get_message("u_demo", done["id"])["status"] == "done"
+    # 幂等：第二次没有可收的
+    assert store.close_stale_running_messages() == 0
+
+
 # --------------------------------------------------------------------------- #
 # 搜索
 # --------------------------------------------------------------------------- #

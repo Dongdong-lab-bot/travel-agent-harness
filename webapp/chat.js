@@ -272,6 +272,18 @@
     return null;
   }
 
+  /**
+   * 这条消息是不是"此刻真在跑"的那一条。
+   *
+   * 服务端重启 / 线程启动失败会在库里留下永远 status="running" 的空占位
+   * （2026-12-21 线上事故）。内存里没有 run（S.running=false）时绝不能再画
+   * 转圈卡片，否则打开旧会话就是永远「正在想一想」—— 收尾事件永远不会来。
+   */
+  function isLiveRunning(m) {
+    if (!m || m.status !== "running" || !S.running) return false;
+    return !currentAssistantId || m.id === currentAssistantId;
+  }
+
   // ------------------------------------------------------------ 渲染
 
   function renderMessages() {
@@ -301,7 +313,7 @@
         "</div></div>"
       );
     }
-    if (m.status === "running") {
+    if (isLiveRunning(m)) {
       return '<div class="msg-wrap bot" data-mid="' + esc(m.id) + '">' + runningCardHtml() + "</div>";
     }
     return '<div class="msg-wrap bot" data-mid="' + esc(m.id) + '">' + botHtml(m) + "</div>";
@@ -311,6 +323,7 @@
   function botHtml(m) {
     var body = "";
     if (m.content) body = window.MD.render(m.content);
+    else if (m.status === "running") body = '<p style="color:var(--muted)">这次回复中断了，要不再问一次？</p>';
     else if (m.status === "error") body = '<p style="color:var(--danger)">这次没答上来，要不再问一次？</p>';
     else if (m.status === "stopped") body = '<p style="color:var(--muted)">已经停下了。</p>';
     else body = '<p style="color:var(--muted)">（没有内容）</p>';

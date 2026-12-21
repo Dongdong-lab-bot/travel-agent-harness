@@ -290,10 +290,27 @@ class RunManager:
                 name=f"run-{run.run_id}",
                 daemon=True,
             ).start()
-        except BaseException:
+        except BaseException as exc:
             with self._lock:
                 self._runs.pop(conversation_id, None)
             self._slots.release()
+            # 线程没起来（典型：容器线程数到顶 `can't start new thread`）：
+            # 刚写的 user + 空 running 占位已经落库，不在这里收尾的话这条
+            # assistant 永远停在 running —— 用户一刷新就是永远转圈的「正在想一想」
+            # （2026-12-21 线上事故遗留，见 store.close_stale_running_messages）。
+            try:
+                store.update_message(
+                    assistant["id"],
+                    content="",
+                    status="error",
+                    meta={
+                        "run_id": run.run_id,
+                        "error": f"{type(exc).__name__}: {exc}"[:300],
+                    },
+                )
+                store.touch_conversation(conversation_id)
+            except Exception:  # noqa: BLE001 —— 收尾失败不能盖住原始异常（要报给前端 503）
+                pass
             raise
 
         return {

@@ -27,6 +27,7 @@ __all__ = [
     "touch_conversation",
     "append_message",
     "update_message",
+    "close_stale_running_messages",
     "list_messages",
     "get_message",
     "next_seq",
@@ -279,6 +280,40 @@ def update_message(
     args.append(message_id)
     with db.tx() as conn:
         conn.execute(f"UPDATE messages SET {', '.join(sets)} WHERE id = ?", args)
+
+
+def close_stale_running_messages(reason: str = "服务重启或启动失败，这一轮回复已中断") -> int:
+    """把所有仍停在 ``running`` 的 assistant 消息标记为 ``error``，返回处理条数。
+
+    为什么需要：消息先以 ``status='running'`` 入库，等工作线程跑完再改状态。
+    两种情况下收尾代码没机会执行，这条空消息就会永远 ``running``：
+
+    1. 线程根本没起来（2026-12-21 线上 ``can't start new thread``）；
+    2. 进程被杀 / 容器重建，正在跑的 run 随进程一起消失。
+
+    之后打开会话，前端看到 ``status='running'`` 就画「正在想一想」转圈，
+    但服务端内存里早已没有这个 run（SSE 不会再来 ``message_done``），
+    于是永远转圈。**启动时内存里一个 run 都没有，此时残留的 running 全是孤儿**，
+    统一收成 ``error``（前端显示"这次没答上来"，而不是转圈）。
+    """
+    with db.tx() as conn:
+        rows = conn.execute(
+            "SELECT id, meta_json FROM messages WHERE role = 'assistant' AND status = 'running'"
+        ).fetchall()
+        for row in rows:
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta["interrupted"] = True
+            meta.setdefault("error", reason)
+            conn.execute(
+                "UPDATE messages SET status = 'error', meta_json = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), row["id"]),
+            )
+    return len(rows)
 
 
 def list_messages(

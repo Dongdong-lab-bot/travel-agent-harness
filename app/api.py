@@ -76,6 +76,21 @@ def _sanitize_history_for_display(messages: list[dict[str, Any]]) -> None:
             item["content"] = cleaned
 
 
+def _settle_orphan_running(messages: list[dict[str, Any]], running: bool) -> None:
+    """展示层兜底：内存里没有在跑的 run，却还标着 ``running`` 的消息按中断展示。
+
+    正常情况启动时 ``store.close_stale_running_messages`` 已把上次进程留下的孤儿
+    收成 error；这里再兜一层（收尾写库失败等极端情况），只改本次响应的副本、
+    不写库，免得前端看到 ``status='running'`` 却永远等不到 ``message_done``
+    —— 页面就一直是「正在想一想」的转圈（2026-12-21 线上事故遗留）。
+    """
+    if running:
+        return
+    for item in messages:
+        if item.get("role") == "assistant" and item.get("status") == "running":
+            item["status"] = "error"
+
+
 # --------------------------------------------------------------------------- #
 # 入参模型
 # --------------------------------------------------------------------------- #
@@ -266,6 +281,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     try:
         store.geometry_sweep()
     except Exception:  # noqa: BLE001 —— 清理失败不能拦住服务启动
+        pass
+
+    # 上次进程留下的「正在跑」占位消息：线程没起来（2026-12-21 线程耗尽）或进程被
+    # 重启/容器重建时，收尾代码没机会执行，这些空消息就永远停在 running，前端打开
+    # 会话会一直画「正在想一想」转圈。启动这一刻内存里没有任何 run，残留的全是孤儿。
+    try:
+        store.close_stale_running_messages()
+    except Exception:  # noqa: BLE001 —— 清理失败不能拦住服务启动（展示层还会兜底）
         pass
 
     manager.configure(cfg)
@@ -726,6 +749,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         _sanitize_history_for_display(messages)
         conv["messages"] = messages
         conv["running"] = manager.busy(conversation_id)
+        _settle_orphan_running(messages, conv["running"])
         return conv
 
     @app.get("/api/conversations/{conversation_id}/opening")
@@ -759,6 +783,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         _sanitize_history_for_display(messages)
         conv["messages"] = messages
         conv["running"] = manager.busy(conversation_id)
+        _settle_orphan_running(messages, conv["running"])
 
         versions = store.list_route_versions(uid, conversation_id)
         plan_versions = store.list_itinerary_versions(uid, conversation_id)
