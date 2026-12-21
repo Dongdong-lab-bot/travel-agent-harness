@@ -697,6 +697,20 @@
 
   // ------------------------------------------------------------ 发送
 
+  /**
+   * 把没发出去的话放回输入框。
+   *
+   * 发送时输入框会先被清空（回车/点发送都是），服务端明确没接收（409 忙 /
+   * 503 过载）时要把原话还给用户，免得重打。用户已经开始打新内容就不覆盖。
+   */
+  function restoreDraft(text) {
+    var input = $("#chat-input");
+    if (!input || input.value.trim()) return;
+    input.value = text;
+    window.App.autoGrow(input);
+    input.focus();
+  }
+
   async function send(text) {
     text = (text || "").trim();
     if (!text || !S.currentId) return;
@@ -743,6 +757,9 @@
       setState("已就绪", true);
       removeRunningCard();
       renderMessages();
+      // 服务端明确没接住（409 忙 / 503 过载）→ 回填输入框；网络超时等不确定的
+      // 情况不回填（服务端可能已经收下了，回填会让用户重发两遍）。
+      if (e.status === 409 || e.status === 503) restoreDraft(text);
       window.App.toast(e.status === 409 ? (e.message || "这一条还在回复中，等一下呀") : e.message || "发送失败");
     }
   }

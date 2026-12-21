@@ -64,28 +64,41 @@ def _wait_idle(m, conv_id, timeout=5.0):
     raise AssertionError("run slot not released")
 
 
-def test_global_concurrency_limit_rejects_second_conversation(appdb, uid, monkeypatch):
-    started = threading.Event()
+def test_global_concurrency_limit_rejects_only_when_full(appdb, uid, monkeypatch):
+    """并发上限：前 3 个会话可同时跑，第 4 个才 409（system）。
+
+    以前是 1，用户开第二个聊天就「系统正忙」（2026-12-21 线上）；浏览器渲染
+    另有 ``_BROWSER_SLOTS=1`` 串行闸，不需要整轮只许一个 run。
+    """
+    lock = threading.Lock()
+    state = {"started": 0}
+    all_started = threading.Event()
     release = threading.Event()
 
     class BlockingHarness(AgentHarness):
         def run(self, text):
-            started.set()
+            with lock:
+                state["started"] += 1
+                if state["started"] == app_runs.MAX_CONCURRENT_RUNS:
+                    all_started.set()
             release.wait(5)
             return "好呀"
 
     m = _manager(monkeypatch, BlockingHarness)
-    c1 = store.create_conversation(uid, title="一")
-    c2 = store.create_conversation(uid, title="二")
+    assert app_runs.MAX_CONCURRENT_RUNS == 3, "并发上限被改动了，同步改注释与容量评估"
+    convs = [store.create_conversation(uid, title=f"并发{i}") for i in range(4)]
     try:
-        m.start(uid, c1["id"], "在吗")
-        assert started.wait(5)
+        for c in convs[:3]:
+            m.start(uid, c["id"], "在吗")
+        assert all_started.wait(5), "前 3 个会话应能同时跑起来"
+        assert all(m.busy(c["id"]) for c in convs[:3])
         with pytest.raises(app_runs.Busy) as exc:
-            m.start(uid, c2["id"], "在吗")
+            m.start(uid, convs[3]["id"], "在吗")
         assert exc.value.reason == "system"
     finally:
         release.set()
-        _wait_idle(m, c1["id"])
+        for c in convs[:3]:
+            _wait_idle(m, c["id"])
 
 
 def test_run_watchdog_stops_and_marks_timed_out(appdb, uid, monkeypatch):

@@ -401,7 +401,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     @app.exception_handler(Busy)
     async def _busy_handler(_request: Request, exc: Busy) -> JSONResponse:
         message = (
-            "系统正忙：前面还有回答没结束，稍等一下再发呀"
+            "系统正忙：现在同时在回答的问题有点多，稍等几秒再发呀"
             if getattr(exc, "reason", "") == "system"
             else "这一条还在回复中，稍等一下呀"
         )

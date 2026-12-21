@@ -188,6 +188,15 @@ def test_orphan_running_message_is_not_rendered_as_spinner():
     assert 'm.status === "running"' in bot and "中断" in bot
 
 
+def test_busy_reply_restores_the_draft():
+    """409 忙 / 503 过载没被服务端接住时，把刚清空的输入框回填（发送时已清空）。"""
+    send = _fn(CHAT_SRC, "send(text)", "  /** 本地占位 → 服务端消息")
+    assert "e.status === 409 || e.status === 503" in send
+    assert "restoreDraft(text)" in send
+    draft = _fn(CHAT_SRC, "restoreDraft", "  async function send")
+    assert "input.value = text" in draft and "input.value.trim()" in draft
+
+
 def test_route_versions_are_loaded_before_rendering_messages():
     """``message_done`` 不会为历史消息回放，按钮只能静态渲染出来。
 
