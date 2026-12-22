@@ -1080,6 +1080,40 @@ def test_prompt_requires_day_themes_for_plan_itinerary():
     assert "「流程 / 路线」" in VACATION_SYSTEM_PROMPT
 
 
+def test_prompt_fixes_when_routes_are_given(registry):
+    """排行程不等于要路线：明确要才给，否则结尾问一句，不要随机给。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT
+
+    assert "路线什么时候给（固定规则" in VACATION_SYSTEM_PROMPT
+    assert "用户**明确要路线**" in VACATION_SYSTEM_PROMPT
+    assert "不要顺手调用 `plan_route`" in VACATION_SYSTEM_PROMPT
+    assert "要不要我把每天的路线画到地图上？" in VACATION_SYSTEM_PROMPT
+    route_desc = registry.get("plan_route").description
+    assert "explicitly asks for a route" in route_desc
+    assert "Do NOT call it merely while planning" in route_desc
+    plan_desc = registry.get("plan_itinerary").description
+    assert "do not call `plan_route` unless" in plan_desc
+
+
+def test_prompt_puts_each_multi_spot_photo_under_its_own_spot():
+    """推荐多个景点时，每个景点的图贴在自己那个景点下面，顺序与介绍顺序一致。
+
+    2026-12-22 用户定稿：逐张插在对应景点标题下面 —— 不是整组挪到回复开头，
+    也不是全部堆在第一个景点下面。前端 gallery.js 另有按景点名归位的兜底。
+    """
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT
+
+    assert "每个景点的图贴在自己那个景点下面" in VACATION_SYSTEM_PROMPT
+    assert "一个景点一张、图上文下" in VACATION_SYSTEM_PROMPT
+    assert "不要全部" in VACATION_SYSTEM_PROMPT
+    assert "堆在回复开头" in VACATION_SYSTEM_PROMPT
+    assert "全部堆在第一个景点下面" in VACATION_SYSTEM_PROMPT
+    assert "必须与景点介绍的先后顺序一致" in VACATION_SYSTEM_PROMPT
+    # 上一版「整组图统一放回复开头、不要逐张插在标题下」的规则已作废
+    assert "统一放在回复开头" not in VACATION_SYSTEM_PROMPT
+    assert "不要逐张插在各景点标题下面" not in VACATION_SYSTEM_PROMPT
+
+
 def test_travel_tools_reject_unknown_arguments(registry):
     payload = _load(registry.execute("get_weather", {"location": "杭州", "nope": 1}))
     assert "UnknownArguments" in payload["error"]

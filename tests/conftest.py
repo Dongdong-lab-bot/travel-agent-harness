@@ -84,6 +84,30 @@ def _disable_map_key(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _disable_stayapi_key(monkeypatch):
+    """离线测试一律把 StayAPI Key 当成没配（不联网、不扣真实额度）。
+
+    和 ``_disable_map_key`` 同一个原因：本机 ``.env`` 里真配了 ``STAYAPI_KEY`` /
+    ``_2`` / ``_3`` 之后，``search_live_hotels`` 的兜底分支会真的打到
+    ``api.stayapi.com`` —— 测试变慢、结果随余额变化，还会把 Key 泄露进请求。
+    需要验证轮换/兜底的用例自己把 ``get_stayapi_keys`` 换掉、把 ``_http_get``
+    换成假响应。缓存与额度状态是进程级全局，每个用例前清一次防串状态。
+    """
+    from agent_harness.tools import _stayapi
+
+    _real_get_env = _stayapi.get_env
+
+    def _no_stayapi_env(name, default=""):
+        if name.startswith("STAYAPI_KEY"):
+            return ""
+        return _real_get_env(name, default)
+
+    monkeypatch.setattr(_stayapi, "get_env", _no_stayapi_env)
+    _stayapi.reset_state()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _disable_spot_images(monkeypatch, tmp_path):
     """离线测试一律掐掉"景点配图"这条链路（百科查询 + 图片下载）。
 

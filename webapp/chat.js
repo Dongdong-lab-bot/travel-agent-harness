@@ -328,8 +328,8 @@
     else if (m.status === "stopped") body = '<p style="color:var(--muted)">已经停下了。</p>';
     else body = '<p style="color:var(--muted)">（没有内容）</p>';
 
-    // 一条回复只出一个图集：正文里贴的图 + 产物里漏贴的图都收进同一个容器
-    // （见 gallery.js）。以前是每张一个 figure 竖着排，五张就占两三屏。
+    // 图片交给 gallery.js 收拢：单张 / 单景点多图合成一个图集，多景点推荐时
+    // 逐张插到对应景点标题下面（见 gallery.js 与前后端契约 5.2.1）。
     if (body && window.Gallery) {
       body = window.Gallery.decorate(body, photoByMsg[m.id] || []);
     }

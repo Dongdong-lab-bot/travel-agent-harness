@@ -2896,7 +2896,11 @@ def build_plan(
         "IMPORTANT: if you already know the real arrival / departure time (from `search_train` "
         "or `flight_deals`), pass them as `arrive_time` / `depart_time` -- the tool then drops "
         "the day-1 / last-day segments that no longer fit and explains why in `cuts`. "
-        "Call it without them only when the traveller's transport is genuinely unknown."
+        "Call it without them only when the traveller's transport is genuinely unknown. "
+        "After presenting a concrete multi-stop itinerary when the user did not ask for "
+        "a route, end your reply by asking once whether they want the daily route drawn "
+        "on the map; do not call `plan_route` unless the user explicitly asks for it or "
+        "accepts that offer."
     ),
     parameters={
         "type": "object",

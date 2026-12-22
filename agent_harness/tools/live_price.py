@@ -41,7 +41,7 @@ from bs4 import BeautifulSoup
 
 from agent_harness import tool_cache
 from agent_harness.registry import tool
-from agent_harness.tools import fetch_js
+from agent_harness.tools import _stayapi, fetch_js
 from agent_harness.tools._http import USER_AGENT, clamp_int, err
 
 __all__ = [
@@ -760,17 +760,99 @@ def _hotel_cache_key(
     )
 
 
+def _stayapi_fallback_json(
+    city: str,
+    *,
+    city_id: int | None,
+    checkin: str,
+    checkout: str,
+    nights: int,
+    adults: int,
+    rooms: int,
+    limit: int,
+    min_price: int,
+    max_price: int,
+    reason: str,
+) -> tuple[str | None, str | None]:
+    """Trip.com 没查到有价酒店时的 StayAPI（Booking.com）兜底。
+
+    只有真正返回了带价酒店才交回 JSON；否则 ``(None, 失败原因)``，调用方保留
+    原来的 Trip.com 错误/空结果，不把"兜底也失败"伪装成正常数据。
+    """
+    if not _stayapi.has_keys():
+        return None, "no STAYAPI_KEY configured"
+    try:
+        result, fb_err = _stayapi.search_booking_hotels(
+            city,
+            checkin,
+            checkout,
+            adults=adults,
+            rooms=rooms,
+            limit=limit,
+            min_price=min_price,
+            max_price=max_price,
+        )
+    except Exception as exc:  # noqa: BLE001 —— 兜底永远不能把主路径错误盖成崩溃
+        return None, f"{type(exc).__name__}: {exc}"[:200]
+    if fb_err is not None or not isinstance(result, dict):
+        return None, fb_err or "StayAPI search failed"
+    rows = result.get("hotels") or []
+    if not rows:
+        return None, "StayAPI returned no priced hotels"
+
+    payload: dict[str, Any] = {
+        "city": _clean_text(city),
+        "city_id": city_id,
+        "checkin": checkin,
+        "checkout": checkout,
+        "nights": nights,
+        "adults": adults,
+        "rooms": rooms,
+        "min_price": min_price,
+        "max_price": max_price,
+        "hotels": rows,
+        "count": len(rows),
+        "source": "StayAPI · Booking.com 公开搜索（Trip.com 没查到时的兜底）",
+        "source_url": result.get("source_url") or "",
+        "fetched_at": _now_iso(),
+        "currency": "CNY",
+        "is_live": True,
+        "read_method": "stayapi_booking",
+        "fallback": True,
+        "fallback_reason": reason,
+        "stayapi_dest_id": result.get("dest_id"),
+        "stayapi_dest_label": result.get("dest_label") or "",
+        "price_note": (
+            "价格来自 StayAPI 读取的 Booking.com 公开搜索页（本轮查询时页面展示价，"
+            "不是官方 API 锁价）。total_price_cny 是页面展示的整段住宿总价，"
+            "price_per_night_cny 按总价 ÷ 晚数 ÷ 房间数折算；页面展示总价通常含"
+            "税费但**不保证包含每一笔费用**（total_includes_taxes 为 null）。"
+            "房价/房态会实时波动，最终以 Booking.com 预订页支付金额为准；"
+            "请同时告诉用户查询时间。"
+        ),
+        "note": (
+            "Trip.com 公开页没查到有价酒店后，自动改查 StayAPI（Booking.com 公开数据）"
+            "兜底；只包含返回了展示价的酒店。若 hotels 为空，不要断言当地没酒店，"
+            "请打开 source_url 确认。booking_url 是 Booking 搜索结果页链接。"
+        ),
+    }
+    return json.dumps(payload, ensure_ascii=False), None
+
+
 @tool(
     name="search_live_hotels",
     description=(
-        "个人自用：读取 Trip.com 中文酒店公开搜索页的**当前展示价**。"
+        "个人自用：读取 Trip.com 中文酒店公开搜索页的**当前展示价**；Trip.com 查不到"
+        "（内置城市表没有该城市、页面无有价酒店/被验证/解析失败）时，自动用 StayAPI "
+        "读取 Booking.com 公开搜索价兜底，返回体里 `fallback: true` 且 `source` 标明来源。"
         "仅在用户给出目的地城市、入住日期、离店日期（以及人数/房间数若有）时调用。"
-        "返回真实酒店名、页面每晚展示价、连住总价（含税费时标注）、免费取消信息和详情链接；"
-        "默认按总价从低到高返回最多 5 家。`city` 可传常见中文城市名（内置约一百个热门城市）"
-        "或 Trip.com 数字城市 ID；`checkin`/`checkout` 格式 YYYY-MM-DD；"
-        "`adults` 默认 2、`rooms` 默认 1、`limit` 最多 5；`max_price` 可限制每晚预算（CNY）。"
-        "结果来自公开页而不是官方实时 API，价格/房态会变，必须注明参考价与查询时间、"
-        "以预订页支付金额为准；失败时不得用模拟价或猜测价冒充。"
+        "返回真实酒店名、页面每晚展示价、连住总价（Booking 兜底时 `total_includes_taxes` "
+        "为 null，不要当成已确认含税）、免费取消信息和详情链接；"
+        "默认按总价从低到高返回最多 5 家。`city` 可传常见中文城市名或 Trip.com 数字城市 ID；"
+        "`checkin`/`checkout` 格式 YYYY-MM-DD；`adults` 默认 2、`rooms` 默认 1、`limit` 最多 5；"
+        "`max_price` 可限制每晚预算（CNY）。结果来自公开页而不是官方实时 API，"
+        "价格/房态会变，必须注明参考价、来源与查询时间，以预订页支付金额为准；"
+        "失败时不得用模拟价或猜测价冒充。"
     ),
     parameters={
         "type": "object",
@@ -801,18 +883,13 @@ def search_live_hotels(
     min_price: int = 0,
     max_price: int = 0,
 ) -> str:
-    """读取 Trip.com 公开酒店搜索页的当前展示价（JSON 文本）。"""
+    """读取 Trip.com 公开酒店搜索页的当前展示价（JSON 文本）。
+
+    Trip.com 没查到（内置城市表不认识的国内小城市、页面无价、被验证、解析失败）
+    时，自动改用 StayAPI 的 Booking.com 公开搜索兜底；两边都没结果时保留原错误/
+    空结果，仍不编价格。
+    """
     try:
-        city_id = resolve_hotel_city_id(city)
-        if city_id is None:
-            return err(
-                "LiveHotelError: unknown city",
-                city=str(city),
-                hint=(
-                    "内置城市名主要覆盖热门城市；请换用中文城市名，或直接传 Trip.com 数字城市 ID"
-                    "（例如杭州=17、上海=2），不要猜价格。"
-                ),
-            )
         start = _parse_date(checkin, "checkin")
         end = _parse_date(checkout, "checkout")
         today = _china_today()
@@ -843,10 +920,53 @@ def search_live_hotels(
     except Exception as exc:  # noqa: BLE001
         return err(f"LiveHotelError: {type(exc).__name__}: {exc}")
 
+    city_id = resolve_hotel_city_id(city)
+    if city_id is None:
+        # 内置城市表主要覆盖热门城市（约 117 个）：茂名、漳州这类城市直接走
+        # StayAPI 兜底；没配 Key / 兜底也失败时仍给原来的 unknown city 错误。
+        fb, _fb_err = _stayapi_fallback_json(
+            city,
+            city_id=None,
+            checkin=start.isoformat(),
+            checkout=end.isoformat(),
+            nights=nights,
+            adults=pax,
+            rooms=room_count,
+            limit=lim,
+            min_price=low,
+            max_price=high,
+            reason="trip_unknown_city",
+        )
+        if fb is not None:
+            return fb
+        return err(
+            "LiveHotelError: unknown city",
+            city=str(city),
+            hint=(
+                "内置城市名主要覆盖热门城市；请换用中文城市名，或直接传 Trip.com 数字城市 ID"
+                "（例如杭州=17、上海=2），不要猜价格。"
+            ),
+        )
+
     url = _hotel_url(city_id, start.isoformat(), end.isoformat(), pax, room_count)
     try:
         html, final_url, method = _fetch_hotel_html(url)
     except Exception as exc:  # noqa: BLE001
+        fb, _fb_err = _stayapi_fallback_json(
+            city,
+            city_id=city_id,
+            checkin=start.isoformat(),
+            checkout=end.isoformat(),
+            nights=nights,
+            adults=pax,
+            rooms=room_count,
+            limit=lim,
+            min_price=low,
+            max_price=high,
+            reason="trip_fetch_error",
+        )
+        if fb is not None:
+            return fb
         return err(
             f"LiveHotelError: 读取酒店公开页失败：{type(exc).__name__}: {exc}"[:500],
             source_url=url,
@@ -857,6 +977,21 @@ def search_live_hotels(
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.I | re.S)
     page_title = _clean_text(title_match.group(1)) if title_match else ""
     if _looks_blocked(plain_text[:20000], page_title):
+        fb, _fb_err = _stayapi_fallback_json(
+            city,
+            city_id=city_id,
+            checkin=start.isoformat(),
+            checkout=end.isoformat(),
+            nights=nights,
+            adults=pax,
+            rooms=room_count,
+            limit=lim,
+            min_price=low,
+            max_price=high,
+            reason="trip_blocked",
+        )
+        if fb is not None:
+            return fb
         return err(
             "LiveHotelError: 酒店页面要求人机验证，已停止自动读取",
             source_url=final_url or url,
@@ -883,10 +1018,44 @@ def search_live_hotels(
             row["rank"] = idx
             rows.append(row)
     except Exception as exc:  # noqa: BLE001
+        fb, _fb_err = _stayapi_fallback_json(
+            city,
+            city_id=city_id,
+            checkin=start.isoformat(),
+            checkout=end.isoformat(),
+            nights=nights,
+            adults=pax,
+            rooms=room_count,
+            limit=lim,
+            min_price=low,
+            max_price=high,
+            reason="trip_parse_error",
+        )
+        if fb is not None:
+            return fb
         return err(
             f"LiveHotelError: 页面解析失败：{type(exc).__name__}: {exc}"[:300],
             source_url=final_url or url,
         )
+
+    if not rows:
+        # 页面没读到有价酒店（无房/筛选后为空/改版）→ 用 StayAPI 兜底；
+        # 兜底也没有就返回原来的 Trip.com 空结果（保留 source_url 可人工确认）。
+        fb, _fb_err = _stayapi_fallback_json(
+            city,
+            city_id=city_id,
+            checkin=start.isoformat(),
+            checkout=end.isoformat(),
+            nights=nights,
+            adults=pax,
+            rooms=room_count,
+            limit=lim,
+            min_price=low,
+            max_price=high,
+            reason="trip_no_priced_hotels",
+        )
+        if fb is not None:
+            return fb
 
     payload: dict[str, Any] = {
         "city": _clean_text(city),

@@ -10,9 +10,14 @@
  *   - **多张**：第一张不出左箭头，最后一张不出右箭头。到边界就消失，不是置灰。
  *
  * 实现上走"先渲染再收拢"：``MD.render`` 仍然逐张输出 ``figure.ph``（Markdown
- * 渲染器不该知道图集长什么样），这里把同一条回复里的 ``figure`` 摘出来合成一个
- * 容器，插在第一张图原来的位置 —— 阅读顺序不乱，正文里"上图/下图"还指得对。
- * 产物里有、正文没贴的图（模型漏抄 markdown）也并进同一个图集，按 URL 去重。
+ * 渲染器不该知道图集长什么样），这里把同一条回复里的 ``figure`` 摘出来合成图集。
+ * 单张图 / 单景点多图：合成**一个**容器，插在第一张图原来的位置 —— 阅读顺序
+ * 不乱，正文里"上图/下图"还指得对。产物里有、正文没贴的图（模型漏抄 markdown）
+ * 也并进同一个图集，按 URL 去重。
+ *
+ * 多景点推荐（图集里有 >= 2 个不同的景点名，用户 2026-12-22 定的规则）：一景点
+ * 一张图，**逐张插到对应景点的标题下面**（按正文 1、2、3… 的推荐顺序），不再
+ * 把整组图堆在第一个景点下或挪到回复开头。定位与插入见 ``placePerSpot``。
  */
 (function () {
   "use strict";
@@ -108,6 +113,203 @@
     return wrap;
   }
 
+  /**
+   * 一条回复是否在推荐「多个景点」（图集里有 >= 2 个不同的景点名）。
+   * 多景点时逐张插到对应景点下面；单景点/单张图维持原来的图集与位置。
+   */
+  function isMultiSpot(items) {
+    var seen = {};
+    var n = 0;
+    for (var i = 0; i < items.length; i++) {
+      var key = String((items[i] && items[i].caption) || "").trim();
+      if (!key || key === "景点图片" || seen[key]) continue;
+      seen[key] = 1;
+      n++;
+    }
+    return n >= 2;
+  }
+
+  /** 去掉图片后的正文纯文本：景点名在这段文字里出现的先后 = 介绍顺序。 */
+  function plainText(box) {
+    var copy = box.cloneNode(true);
+    var figs = copy.querySelectorAll("figure.ph");
+    for (var i = 0; i < figs.length; i++) {
+      if (figs[i].parentNode) figs[i].parentNode.removeChild(figs[i]);
+    }
+    return String(copy.textContent || "").replace(/\s+/g, " ");
+  }
+
+  /** 景点名（含「父 · 子」写法）在正文里首次出现的位置；找不到给 Infinity。 */
+  function textIndex(caption, plain) {
+    var name = String(caption || "").trim();
+    if (!name || !plain) return Infinity;
+    var names = [name];
+    var parts = name.split(" · ");
+    if (parts.length > 1) {
+      names.push(parts[0], parts.slice(1).join(" · "));
+    }
+    var best = Infinity;
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i].trim();
+      if (!n) continue;
+      var at = plain.indexOf(n);
+      if (at >= 0 && at < best) best = at;
+    }
+    return best;
+  }
+
+  /**
+   * 按「景点名在正文介绍的先后」重排图片；正文里找不到的保持原相对顺序排最后。
+   * 纯函数（不碰 DOM），便于测试。
+   */
+  function orderByText(items, plain) {
+    return items
+      .map(function (item, i) {
+        return { item: item, at: textIndex(item && item.caption, plain), i: i };
+      })
+      .sort(function (a, b) {
+        if (a.at === b.at) return a.i - b.i;
+        if (a.at === Infinity) return 1;
+        if (b.at === Infinity) return -1;
+        return a.at - b.at;
+      })
+      .map(function (row) { return row.item; });
+  }
+
+  // ------------------------------------------------------------ 多景点逐张插到对应位置
+  //
+  // 用户要求（2026-12-22）：推荐多个景点时通常一景点一张图，图要逐张放在
+  // **对应景点标题下面**，顺序跟着正文 1、2、3… 的推荐顺序走；不能再把整组
+  // 图堆在第一个景点下面，也不能整组挪到开头。
+  //
+  // 做法：先按景点名在正文的块级元素里找「锚点」，再把每张图（或同一景点
+  // 的多张图）单独建一个小图集插在锚点后面。图片原先贴在哪不重要 —— 模型
+  // 贴乱序、全堆一处、漏贴（由 extras 补）最后都会落到对应景点位置上。
+
+  /** 归并空白（含全角空格）。 */
+  function norm(text) {
+    return String(text == null ? "" : text).replace(/\s+/g, " ").trim();
+  }
+
+  /** 图片标题可能写法：全名、父景点、子点位（「父 · 子」）。 */
+  function spotNames(caption) {
+    var name = norm(caption);
+    if (!name || name === "景点图片") return [];
+    var names = [name];
+    var parts = name.split(" · ");
+    if (parts.length > 1) {
+      names.push(norm(parts[0]), norm(parts.slice(1).join(" · ")));
+    }
+    return names.filter(function (n) { return !!n; });
+  }
+
+  /** 去掉行首编号 / 项目符号 / # 号：「1. 中国第一滩」→「中国第一滩」。 */
+  function stripLead(text) {
+    return norm(text)
+      .replace(/^#{1,4}\s*/, "")
+      .replace(/^\d+\s*[.、)）:：]\s*/, "")
+      .replace(/^[-*•·]\s*/, "")
+      .replace(/^[\s\u3000]+/, "");
+  }
+
+  /**
+   * 以景点名开头时，返回景点名之后的剩余文字（去掉紧贴的「（电白）」这类
+   * 括号注释与一个分隔标点）；不是以它开头则返回 null。
+   */
+  function titleRest(lead, name) {
+    if (lead.indexOf(name) !== 0) return null;
+    return lead
+      .slice(name.length)
+      .replace(/^\s*[（(][^）)]*[）)]/, "")
+      .replace(/^\s*[:：\-—·、.。,，]?\s*/, "");
+  }
+
+  /**
+   * 这个块是不是「该景点的标题块」：
+   * - 正文标题（h2~h6）里出现景点名；
+   * - 块文本去掉编号后以景点名开头，后面只剩括号注释/标点或很短（如
+   *   「1. 中国第一滩（电白）」），带长介绍的段落不算；
+   * - 块里 <strong>/<b> 的开头就是景点名（如「**1. 断桥残雪**：免费…」）。
+   */
+  function isTitleBlock(block, text, name) {
+    var tag = String(block.tagName || "").toUpperCase();
+    if (/^H[1-6]$/.test(tag)) return text.indexOf(name) >= 0;
+    var rest = titleRest(stripLead(text), name);
+    if (rest !== null) return rest.length <= 16;
+    var strong = block.querySelector ? block.querySelector("strong,b") : null;
+    if (!strong) return false;
+    return titleRest(stripLead(strong.textContent || ""), name) !== null;
+  }
+
+  // 不含 td/th：表格单元格里塞块级容器会破坏表格结构；景点列在表格里时
+  // 这些图会走「找不到锚点 → 放末尾」的兜底。
+  var BLOCK_TAGS = "h2,h3,h4,h5,h6,p,li";
+
+  /** 正文的块级元素（图片摘干净后再取，免得 figcaption 里的景点名冒充正文）。 */
+  function textBlocks(box) {
+    var all = Array.prototype.slice.call(box.querySelectorAll(BLOCK_TAGS));
+    return all.filter(function (el) {
+      var anc = el.parentNode;
+      while (anc && anc !== box) {
+        if (anc.nodeType === 1 && anc.matches && anc.matches(BLOCK_TAGS)) return false;
+        anc = anc.parentNode;
+      }
+      return true;
+    });
+  }
+
+  /**
+   * 给一张图找正文里对应的景点块：先找标题块（跳过开头「推荐 1、2、3…」
+   * 这种导语列举），找不到再退回任意包含景点名的块；都没有给 null。
+   */
+  function findAnchor(blocks, caption) {
+    var names = spotNames(caption);
+    if (!names.length) return null;
+    for (var pass = 0; pass < 2; pass++) {
+      for (var i = 0; i < blocks.length; i++) {
+        var text = norm(blocks[i].textContent);
+        for (var j = 0; j < names.length; j++) {
+          if (pass === 0 ? isTitleBlock(blocks[i], text, names[j]) : text.indexOf(names[j]) >= 0) {
+            return blocks[i];
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 多景点：每张图单独插到对应景点块下面，按正文介绍顺序排；同一景点的多张
+   * 图合成一组轮播插在同一处；对不上号的图按原顺序放到回复末尾。
+   */
+  function placePerSpot(box, items) {
+    var blocks = textBlocks(box);
+    var groups = [];
+    var tail = [];
+    items.forEach(function (item) {
+      var anchor = findAnchor(blocks, item.caption);
+      if (!anchor) { tail.push(item); return; }
+      for (var i = 0; i < groups.length; i++) {
+        if (groups[i].anchor === anchor) { groups[i].items.push(item); return; }
+      }
+      groups.push({ anchor: anchor, items: [item] });
+    });
+    groups.forEach(function (g) {
+      var node = build(g.items);
+      var tag = String(g.anchor.tagName || "").toUpperCase();
+      if (tag === "LI") {
+        // <li> 里面允许放块级容器：放在条目末尾（标题/介绍文字下面）
+        g.anchor.appendChild(node);
+      } else {
+        // 段落/标题/单元格里不能塞块级容器（会被重新解析踢出来）：插在块后面。
+        // 标题是单独一段时，这就是「标题下面、介绍上面」。
+        g.anchor.parentNode.insertBefore(node, g.anchor.nextSibling);
+      }
+    });
+    if (tail.length) box.appendChild(build(tail));
+    return groups.length;
+  }
+
   /** 摘掉图之后留下的空段落与行尾 ``<br>``。 */
   function tidy(box) {
     var ps = box.querySelectorAll("p");
@@ -160,6 +362,18 @@
     });
 
     if (!items.length) return source;
+
+    // 多景点推荐：逐张放到对应景点标题下面（顺序跟着正文 1、2、3… 的推荐顺序）。
+    // 模型贴乱序、全堆在第一个景点下、或漏贴（extras 补）都会在这里归位。
+    // 单景点多图 / 单张图：保持原来的图集与位置，与旧行为一致。
+    if (isMultiSpot(items)) {
+      figs.forEach(function (fig) {
+        if (fig.parentNode) fig.parentNode.removeChild(fig);
+      });
+      placePerSpot(box, items);
+      tidy(box);
+      return box.innerHTML;
+    }
 
     var gallery = build(items);
     var first = figs.filter(function (fig) { return fig.parentNode; })[0];
@@ -330,5 +544,11 @@
     { passive: true }
   );
 
-  window.Gallery = { decorate: decorate, open: openLightbox, close: closeLightbox };
+  window.Gallery = {
+    decorate: decorate,
+    open: openLightbox,
+    close: closeLightbox,
+    // 纯函数，导出给单测用（见 tests/test_webapp_gallery.py）
+    orderByText: orderByText,
+  };
 })();
