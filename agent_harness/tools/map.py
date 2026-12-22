@@ -749,6 +749,36 @@ def _haversine_meters(
     return 2 * earth_radius * math.asin(min(1.0, math.sqrt(a)))
 
 
+_STAY_TYPES = {
+    "公寓": ("酒店式公寓", "公寓酒店", "公寓式酒店", "短租公寓", "服务式公寓"),
+    "青年旅舍": ("青年旅舍", "青旅", "青年旅社"),
+    "民宿": ("民宿", "客栈"),
+    "宾馆": ("宾馆", "旅馆", "招待所"),
+    "酒店": ("酒店",),
+}
+
+
+def _stay_type(title: str, category: str) -> str:
+    """先排除非住宿，再用具体店名纠正腾讯的泛类目（如「其它酒店宾馆」）。"""
+    if category and not category.startswith(("住宿", "酒店", "宾馆", "民宿", "旅馆", "客栈", "青旅", "青年旅舍", "公寓式酒店")):
+        return ""
+    detail = category.split(":")[-1]
+    if detail in ("酒店宾馆", "其它酒店宾馆", "其他酒店宾馆"):
+        detail = ""
+    for text in (title, detail):
+        # 名称中的“酒店”不如民宿、青旅等明确，留到最后兜底。
+        for kind in ("民宿", "青年旅舍", "宾馆"):
+            if any(word in text for word in _STAY_TYPES[kind]):
+                return kind
+        if "公寓" in text and category.startswith(("住宿", "酒店")):
+            return "公寓"
+        if any(word in text for word in _STAY_TYPES["公寓"]):
+            return "公寓"
+    if "酒店" in title or "酒店" in detail or category.startswith("酒店"):
+        return "酒店"
+    return "住宿" if category.startswith("住宿") else ""
+
+
 def _nearby_matches_keyword(title: str, category: str, keyword: str) -> bool:
     """名称或腾讯类别包含关键字才算命中。
 
@@ -786,7 +816,10 @@ def _nearby_fallback(center_name: str, keyword: str, reason: str) -> dict[str, A
         "browser location coordinates from the message) or as `city` (a place name or "
         "address such as '深圳技术大学' / '创景路' that can be geocoded). "
         "`radius` is in metres (10-1000, default 1000); Tencent automatically expands "
-        "the area when results are sparse. For a normal nearby question keep `limit` "
+        "the area when results are sparse. For lodging use 酒店, 民宿, 宾馆, 青年旅舍, "
+        "公寓 or 住宿 (all types). Lodging uses a strict straight-line cutoff "
+        "(default 1000 m); report the cutoff and ask before expanding. "
+        "For a normal nearby question keep `limit` "
         "at 3 (do NOT raise it to 5 unless the user explicitly asks for more than "
         "three candidates; hard max 5) "
         "places sorted by real straight-line distance, each with name, address, "
@@ -794,10 +827,11 @@ def _nearby_fallback(center_name: str, keyword: str, reason: str) -> dict[str, A
         "Results carry NO prices: never attach hotel prices from another tool "
         "(e.g. search_live_hotels) to these POI names, and do not claim these are "
         "the cheapest or price-ranked places. "
-        "After this, call plan_route for the nearest 2-3 results in ONE assistant turn "
+        "For lodging only call plan_route if directions are requested. "
+        "For other places call plan_route for the nearest 2-3 results in ONE assistant turn "
         "(parallel tool calls) to get real travel distance/time; do NOT call poi_info "
         "for each candidate during nearby discovery. If results is empty or the map "
-        "fails, fall back to the web `search` tool instead of guessing."
+        "fails, fall back to web search only for non-lodging queries."
     ),
     parameters={
         "type": "object",
@@ -833,7 +867,8 @@ def _nearby_fallback(center_name: str, keyword: str, reason: str) -> dict[str, A
                 "type": "integer",
                 "description": (
                     "nearby search radius in metres, 10-1000 (default 1000). "
-                    "The map may auto-expand when fewer results are found."
+                    "For lodging pass the user's full distance in metres even above 1000; "
+                    "coverage beyond 1000 depends on map expansion."
                 ),
                 "default": NEARBY_DEFAULT_RADIUS,
             },
@@ -861,6 +896,14 @@ def search_nearby(
             hint="Pass a concrete category to look for, e.g. '公园' or '博物馆'.",
         )
     keyword = keyword.strip()
+    keyword = {"青旅": "青年旅舍", "旅馆": "宾馆", "客栈": "民宿"}.get(keyword, keyword)
+    lodging = keyword == "住宿" or keyword in _STAY_TYPES
+    fallback_hint = (
+        "请说明本次无法核实附近住宿和距离，不要用网页或全城结果补齐。"
+        if lodging else "Fall back to the web `search` tool for candidates; never invent nearby places or distances."
+    )
+    if lodging and (type(radius) is not int or radius <= 0):
+        return err("NearbyError: 住宿搜索范围必须是正整数，单位为米")
     if len(keyword.encode("utf-8")) > 96:
         return err(
             "NearbyError: keyword too long",
@@ -870,10 +913,7 @@ def search_nearby(
     if not _geo.has_any_key():
         return err(
             "NearbyError: no map API key configured",
-            hint=(
-                _geo.NO_KEY_HINT
-                + " 在此之前可以先用 search 网页搜索找候选，并如实告诉用户距离暂时无法核实。"
-            ),
+            hint=_geo.NO_KEY_HINT + " " + fallback_hint,
         )
 
     lat_value = _nearby_float(lat) if lat is not None else None
@@ -911,14 +951,14 @@ def search_nearby(
             )
         origin, origin_error = _resolve_end(city_key, "city", "")
         if origin_error or not origin:
-            # 地理编码失败时明确报错并指路网页搜索；模型据此降级，不猜地点。
+            # 无法确定中心点时优先请求坐标。
             return err(
                 "NearbyError: could not resolve the center place",
                 city=city_key,
                 hint=(
                     "Map geocoding could not locate that place. If the user's lat/lng "
                     "is available, call search_nearby again with coordinates; otherwise "
-                    "fall back to the web `search` tool for candidates."
+                    + fallback_hint
                 ),
             )
         center = {
@@ -938,13 +978,13 @@ def search_nearby(
     center_lng = float(center_location["lng"])
 
     # 周边检索官方 boundary：nearby(lat,lng,radius[,auto_extend])。
-    # 显式传 auto_extend=1（官方默认值）：1 公里内不够时按 1/2/5 公里扩大，
-    # 这样「附近」不会因为中心点周边恰好没有关键词地点而直接空手而归。
+    # 腾讯单次半径上限 1000 米。更远的住宿只从扩圈候选中选，仍按用户上限过滤。
+    auto_extend = not lodging or radius > NEARBY_RADIUS_MAX
     boundary = (
-        f"nearby({center_lat:.6f},{center_lng:.6f},{radius_used},1)"
+        f"nearby({center_lat:.6f},{center_lng:.6f},{radius_used},{int(auto_extend)})"
     )
     payload, request_error = _geo.poi_search(
-        keyword,
+        "公寓式酒店" if keyword == "公寓" else keyword,
         boundary,
         page_size=20,
         page_index=1,
@@ -953,15 +993,12 @@ def search_nearby(
     if request_error:
         return err(
             f"NearbyError: place search failed ({request_error})",
-            hint=(
-                "Tencent nearby search could not be reached. Fall back to the web "
-                "`search` tool for candidates; never invent nearby places or distances."
-            ),
+            hint=fallback_hint,
         )
     if payload is None:
         return err(
             "NearbyError: place search returned no payload",
-            hint="Fall back to the web `search` tool for candidates.",
+            hint=fallback_hint,
         )
 
     message, hint = _geo.check_status(payload)
@@ -971,10 +1008,7 @@ def search_nearby(
             f"NearbyError: place search rejected: {message}",
             status=(payload or {}).get("status"),
             **_geo.error_extra(payload),
-            hint=(
-                (hint + " " if hint else "")
-                + "Fall back to the web `search` tool for candidates; do not guess."
-            ),
+            hint=(hint + " " if hint else "") + fallback_hint,
         )
 
     raw_items = (payload or {}).get("data")
@@ -985,7 +1019,13 @@ def search_nearby(
             continue
         title = str(item.get("title") or "").strip()
         category = str(item.get("category") or "").strip()
-        if not title or not _nearby_matches_keyword(title, category, keyword):
+        if not title:
+            continue
+        if lodging:
+            kind = _stay_type(title, category)
+            if not kind or keyword not in ("住宿", kind):
+                continue
+        elif not _nearby_matches_keyword(title, category, keyword):
             continue
         location = item.get("location") or {}
         if not isinstance(location, dict):
@@ -999,6 +1039,8 @@ def search_nearby(
         if distance is None or distance < 0:
             distance = _haversine_meters(center_lat, center_lng, item_lat, item_lng)
             distance_from = "calculated_straight_line"
+        if lodging and distance > radius:
+            continue
         candidates.append(
             {
                 "name": title,
@@ -1007,6 +1049,7 @@ def search_nearby(
                 "distance_meters": round(distance, 1),
                 "category": category,
                 "distance_source": distance_from,
+                **({"stay_type": kind} if lodging else {}),
                 **(
                     {"poi_id": str(item.get("id"))}
                     if item.get("id") is not None
@@ -1023,7 +1066,7 @@ def search_nearby(
         "keyword": keyword,
         "center": center,
         "radius_meters": radius_used,
-        "auto_extend": True,
+        "auto_extend": auto_extend,
         "limit": limit_used,
         "total_candidates": len(candidates),
         "results": results,
@@ -1031,6 +1074,21 @@ def search_nearby(
         "source": _geo.source_name(payload),
         **_geo.source_extra(payload),
     }
+    if lodging:
+        base["max_distance_meters"] = radius
+        base["note"] = (
+            f"请说明搜索中心和直线距离上限 {radius} 米，按实际命中数量列出类型和距离。"
+            "没有匹配时只说明本次未查到并询问是否扩大范围或放宽类型，不列举任何历史或范围外的店名。"
+            "不提供房价，仅在用户要求路线时调用 plan_route。"
+        )
+        if auto_extend:
+            base["note"] += "回复必须注明「地图从1公里起搜，不保证覆盖整个指定范围」。"
+        if not results:
+            base["note"] += (
+                f"本轮请直接回答：本次在该地点直线 {radius} 米内未查到符合要求的{keyword}，"
+                "是否扩大搜索范围？不要补充历史距离、店名或推测。"
+            )
+        return json.dumps(base, ensure_ascii=False)
     if not results:
         base["fallback"] = _nearby_fallback(
             str(center.get("name") or city_key or "当前位置"), keyword, "no_result"

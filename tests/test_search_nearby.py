@@ -40,6 +40,78 @@ def _poi(name: str, distance: float, *, category: str = "旅游景点:公园", l
     }
 
 
+def test_stay_radius_and_type_are_strict_before_limiting(monkeypatch):
+    def search(keyword, boundary, **kwargs):
+        assert boundary.endswith(",500,0)")
+        return {"status": 0, "data": [
+            _poi("酒店停车场", 50, category="交通设施:停车场"),
+            _poi("海滨酒店", 80, category="住宿服务:民宿"),
+            _poi("超出范围酒店", 500.01, category="酒店:经济型酒店"),
+            _poi("中心店", 500, category="住宿服务:酒店"),
+            _poi("无距离酒店", None, category="酒店:星级酒店"),
+        ]}, None
+
+    monkeypatch.setattr(_geo, "poi_search", search)
+    data = json.loads(search_nearby("酒店", *CENTER, radius=500, limit=1))
+    assert data["max_distance_meters"] == 500 and not data["auto_extend"]
+    assert data["total_candidates"] == 1
+    assert data["results"][0]["name"] == "中心店"
+
+
+def test_general_stays_sort_across_types_and_exclude_housing(monkeypatch):
+    rows = [
+        _poi("普通公寓", 10, category="房产小区:住宅区"),
+        _poi("山水客栈", 700, category="住宿服务:民宿"),
+        _poi("湖边宾馆", 500, category="酒店:宾馆"),
+        _poi("星光青旅", 300, category="酒店:青年旅舍"),
+        _poi("远处酒店", 1100, category="住宿:酒店"),
+        _poi("短租公寓", 120, category="住宿:公寓"),
+    ]
+    monkeypatch.setattr(_geo, "poi_search", lambda *a, **k: ({"status": 0, "data": rows}, None))
+    data = json.loads(search_nearby("住宿", *CENTER))
+    assert data["max_distance_meters"] == 1000
+    assert [r["stay_type"] for r in data["results"]] == ["公寓", "青年旅舍", "宾馆"]
+    assert data["total_candidates"] == 4
+    assert json.loads(search_nearby("民宿", *CENTER))["count"] == 1
+    empty = json.loads(search_nearby("酒店", *CENTER))
+    assert empty["results"] == [] and "fallback" not in empty
+    assert "未查到" in empty["note"]
+
+
+def test_tencent_lodging_categories_keep_specific_names(monkeypatch):
+    rows = [
+        _poi("岚珊酒店", 536, category="酒店宾馆:酒店宾馆"),
+        _poi("中银花园的民宿", 799, category="酒店宾馆:其它酒店宾馆"),
+        _poi("投资大厦宾馆", 838, category="酒店宾馆:星级酒店"),
+        _poi("美梨民宿", 865, category="酒店宾馆:经济型酒店"),
+        _poi("海蓝青年旅舍", 895, category="酒店宾馆:公寓式酒店"),
+    ]
+    monkeypatch.setattr(_geo, "poi_search", lambda *a, **k: ({"status": 0, "data": rows}, None))
+    data = json.loads(search_nearby("住宿", *CENTER, limit=5))
+    assert [r["stay_type"] for r in data["results"]] == ["酒店", "民宿", "宾馆", "民宿", "青年旅舍"]
+
+
+def test_stay_search_failure_does_not_suggest_unverified_web_results(monkeypatch):
+    monkeypatch.setattr(_geo, "poi_search", lambda *a, **k: (None, "timeout"))
+    data = json.loads(search_nearby("酒店", *CENTER))
+    assert "error" in data and "无法核实附近住宿" in data["hint"]
+
+
+def test_stays_beyond_map_radius_keep_user_cutoff(monkeypatch):
+    def search(keyword, boundary, **kwargs):
+        assert boundary.endswith(",1000,1)")
+        return {"status": 0, "data": [
+            _poi("甲酒店", 1500, category="酒店"),
+            _poi("乙酒店", 2010, category="酒店"),
+        ]}, None
+
+    monkeypatch.setattr(_geo, "poi_search", search)
+    data = json.loads(search_nearby("酒店", *CENTER, radius=2000))
+    assert data["count"] == 1 and data["max_distance_meters"] == 2000
+    assert "不保证覆盖" in data["note"]
+    assert "error" in json.loads(search_nearby("酒店", *CENTER, radius=-1))
+
+
 def test_unordered_poi_is_sorted_filtered_limited_and_uses_official_params(monkeypatch):
     calls: list[dict] = []
 
