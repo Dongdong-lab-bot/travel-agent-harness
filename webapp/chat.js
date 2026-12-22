@@ -36,6 +36,7 @@
     plan_itinerary: "排行程",
     estimate_budget: "算预算",
     search_hotels: "找酒店",
+    search_nearby_prices: "核对附近住宿报价",
     find_stay: "找住宿",
     flight_deals: "查机票",
     search_train: "查火车",

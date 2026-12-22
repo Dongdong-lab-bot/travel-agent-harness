@@ -124,7 +124,8 @@ _TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
 _YUAN_PRICE_RE = re.compile(r"[\u00a5￥]\s*([0-9][0-9,]*)")
 _CNY_PRICE_RE = re.compile(r"(?:CNY|RMB)\s*([0-9][0-9,]*)", re.I)
 _HOTEL_TOTAL_RE = re.compile(
-    r"(?:Total price:|總額：|总额：|總價：|总价：)\s*(?:CNY|RMB)?\s*([0-9][0-9,]*)",
+    r"(?:Total price|總額|总额|總價|总价)\s*(?:[（(][^()（）]{1,40}[）)])?"
+    r"\s*[:：]\s*(?:CNY|RMB)?\s*([0-9][0-9,]*)",
     re.I,
 )
 _BLOCKED_HINTS = (
@@ -644,6 +645,43 @@ def _parse_money_int(match: re.Match[str] | None) -> int | None:
     return value if value > 0 else None
 
 
+def _trip_locations(soup: BeautifulSoup) -> dict[str, dict[str, float]]:
+    """只读公开页 JSON 中同一酒店编号下的 GCJ02 坐标，不执行网页脚本。"""
+    locations = {}
+    decoder = json.JSONDecoder()
+    for script in soup.find_all("script"):
+        text = (script.string or "").strip()
+        if not text.startswith("self.__next_f.push(") or "mapCoordinate" not in text:
+            continue
+        try:
+            chunk = decoder.raw_decode(text, text.index("(") + 1)[0][1]
+            stack = [decoder.raw_decode(chunk.partition(":")[2])[0]]
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+            continue
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, list):
+                stack.extend(obj)
+            elif isinstance(obj, dict):
+                stack.extend(obj.values())
+                info, summary = obj.get("positionInfo"), obj.get("summary")
+                if not isinstance(info, dict) or not isinstance(summary, dict):
+                    continue
+                hid, coords = summary.get("hotelId"), info.get("mapCoordinate")
+                if not hid or not isinstance(coords, list):
+                    continue
+                for pt in coords:
+                    if not isinstance(pt, dict) or pt.get("gcoordType") != "GCJ02":
+                        continue
+                    try:
+                        lat, lng = float(pt["latitude"]), float(pt["longitude"])
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    if 3 < lat < 54 and 73 < lng < 136:
+                        locations[str(hid)] = {"lat": lat, "lng": lng}
+    return locations
+
+
 def parse_trip_hotels_html(
     html: str,
     *,
@@ -660,6 +698,7 @@ def parse_trip_hotels_html(
     """解析 Trip.com 酒店卡片：店名、每晚展示价、连住含税总价。"""
     soup = BeautifulSoup(html or "", "html.parser")
     host = urlsplit(final_url or "").netloc or HOTEL_HOST
+    locations = _trip_locations(soup)
     rows: list[dict[str, Any]] = []
     for card in soup.select(".hotel-card-versionb"):
         name_el = card.select_one(".hotelName")
@@ -673,9 +712,11 @@ def parse_trip_hotels_html(
         sale_el = card.select_one(".sale")
         sale_text = _clean_text(sale_el.get_text(" ", strip=True)) if sale_el is not None else ""
         nightly = _parse_money_int(_CNY_PRICE_RE.search(sale_text) or _YUAN_PRICE_RE.search(sale_text))
+        total_match = _HOTEL_TOTAL_RE.search(room_text)
         if nightly is None:
-            nightly = _parse_money_int(_CNY_PRICE_RE.search(room_text) or _YUAN_PRICE_RE.search(room_text))
-        total = _parse_money_int(_HOTEL_TOTAL_RE.search(room_text))
+            before_total = room_text[:total_match.start()] if total_match else room_text
+            nightly = _parse_money_int(_CNY_PRICE_RE.search(before_total) or _YUAN_PRICE_RE.search(before_total))
+        total = _parse_money_int(total_match)
         if nightly is None and total is None:
             continue
         if min_price > 0 and (nightly is None or nightly < min_price):
@@ -718,6 +759,7 @@ def parse_trip_hotels_html(
                 "free_cancellation": free_cancel,
                 "hotel_id": hotel_id,
                 "booking_url": detail_url,
+                **({"location": locations[hotel_id]} if hotel_id in locations else {}),
             }
         )
 
@@ -845,7 +887,7 @@ def _stayapi_fallback_json(
         "个人自用：读取 Trip.com 中文酒店公开搜索页的**当前展示价**；Trip.com 查不到"
         "（内置城市表没有该城市、页面无有价酒店/被验证/解析失败）时，自动用 StayAPI "
         "读取 Booking.com 公开搜索价兜底，返回体里 `fallback: true` 且 `source` 标明来源。"
-        "仅在用户给出目的地城市、入住日期、离店日期（以及人数/房间数若有）时调用。"
+        "附近酒店询价请改用 search_nearby_prices。本工具仅在用户给出目的地城市、入住日期、离店日期（以及人数/房间数若有）时调用。"
         "返回真实酒店名、页面每晚展示价、连住总价（Booking 兜底时 `total_includes_taxes` "
         "为 null，不要当成已确认含税）、免费取消信息和详情链接；"
         "默认按总价从低到高返回最多 5 家。`city` 可传常见中文城市名或 Trip.com 数字城市 ID；"
@@ -892,6 +934,12 @@ def search_live_hotels(
     时，自动改用 StayAPI 的 Booking.com 公开搜索兜底；两边都没结果时保留原错误/
     空结果，仍不编价格。
     """
+    return _hotel_search(city, checkin, checkout, adults, rooms,
+                         clamp_int(limit, 1, 5, 5), min_price, max_price)
+
+
+def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, max_price=0):
+    """展示只取前五，匹配可用同一次响应中所有有价酒店。"""
     try:
         start = _parse_date(checkin, "checkin")
         end = _parse_date(checkout, "checkout")
@@ -913,7 +961,7 @@ def search_live_hotels(
             )
         pax = clamp_int(adults, 1, 9, 2)
         room_count = clamp_int(rooms, 1, 5, 1)
-        lim = clamp_int(limit, 1, 5, 5)
+        lim = clamp_int(limit, 1, 200, 5)
         low = max(0, clamp_int(min_price, 0, 100000, 0))
         high = max(0, clamp_int(max_price, 0, 100000, 0))
         if high and low and high < low:

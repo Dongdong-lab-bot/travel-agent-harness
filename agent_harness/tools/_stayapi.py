@@ -512,7 +512,8 @@ def search_booking_hotels(
 
     pax = clamp_int(adults, 1, 9, 2)
     room_count = clamp_int(rooms, 1, 5, 1)
-    lim = clamp_int(limit, 1, 5, 5)
+    # 对外展示上限由 search_live_hotels 控制；核对分店时需要整页候选。
+    lim = clamp_int(limit, 1, 200, 5)
     low = max(0, clamp_int(min_price, 0, 100000, 0))
     high = max(0, clamp_int(max_price, 0, 100000, 0))
 

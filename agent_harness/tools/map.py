@@ -760,6 +760,8 @@ _STAY_TYPES = {
 
 def _stay_type(title: str, category: str) -> str:
     """先排除非住宿，再用具体店名纠正腾讯的泛类目（如「其它酒店宾馆」）。"""
+    if any(word in title for word in ("餐厅", "自助餐", "停车场", "宴会厅", "会议室", "健身房")):
+        return ""
     if category and not category.startswith(("住宿", "酒店", "宾馆", "民宿", "旅馆", "客栈", "青旅", "青年旅舍", "公寓式酒店")):
         return ""
     detail = category.split(":")[-1]
@@ -1041,6 +1043,13 @@ def search_nearby(
             distance_from = "calculated_straight_line"
         if lodging and distance > radius:
             continue
+        # 同一门店可能有多个地图条目。仅合并同名且坐标几乎重合的记录。
+        if lodging and any(
+            prev["name"] == title and _haversine_meters(
+                prev["location"]["lat"], prev["location"]["lng"], item_lat, item_lng
+            ) < 15 for prev in candidates
+        ):
+            continue
         candidates.append(
             {
                 "name": title,
@@ -1049,7 +1058,9 @@ def search_nearby(
                 "distance_meters": round(distance, 1),
                 "category": category,
                 "distance_source": distance_from,
-                **({"stay_type": kind} if lodging else {}),
+                **({"stay_type": kind, "city": item["ad_info"].get("city", "")
+                    if isinstance(item.get("ad_info"), dict) else ""}
+                   if lodging else {}),
                 **(
                     {"poi_id": str(item.get("id"))}
                     if item.get("id") is not None

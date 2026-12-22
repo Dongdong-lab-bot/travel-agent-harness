@@ -22,6 +22,8 @@ rich>=13.7
 # ===== 真实联网（免付费 Key） =====
 ddgs>=9.0
 beautifulsoup4>=4.12
+# Trip.com 的中文结果可能是繁体，匹配时统一为简体
+opencc-python-reimplemented>=0.1.7
 lxml>=5.0
 
 # 正文抽取首选；若安装困难可移除，web_fetch 会自动降级到 bs4
