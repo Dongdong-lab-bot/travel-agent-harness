@@ -235,3 +235,25 @@ def test_live_price_tools_are_registered_and_prompt_describes_them():
     assert "以预订页" in prompt
     assert "页面展示价，以支付页为准" in prompt
     assert "绝不拿模拟价" in prompt
+
+
+def test_prompt_and_descriptions_keep_nearby_poi_and_live_prices_separate():
+    """附近地图 POI 与实时价是两套数据：规则层必须明说不可拼接（防店名对不上）。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+    from agent_harness.tools import build_default_registry
+
+    assert "附近位置与实时价是两套互相独立的数据，绝不能混着报" in prompt
+    assert "没有共同编号，同一家店写法也可能" in prompt
+    assert "未按离你的距离筛选" in prompt
+    assert "禁止把地图店名和实时价金额合成一行" in prompt
+    assert 'search_nearby(keyword="酒店")' in prompt
+
+    registry = build_default_registry()
+    live_desc = registry.get("search_live_hotels").description
+    assert "只按**城市**整城搜索" in live_desc
+    assert "不要把这些价格挂到" in live_desc
+    nearby_desc = registry.get("search_nearby").description
+    assert "NO prices" in nearby_desc
+    assert "search_live_hotels" in nearby_desc
+    find_stay_desc = registry.get("find_stay").description
+    assert "NO prices" in find_stay_desc
