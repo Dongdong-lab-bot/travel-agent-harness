@@ -517,13 +517,14 @@ def list_route_versions(user_id: str, conversation_id: str) -> list[dict[str, An
 
     版本粒度是**消息**，不是产物：一次规划会在同一个 ``message_id`` 下落几行
     ``kind='route'``（一段一行），它们属于同一版。所以这里按 ``message_id``
-    分组，段数用 ``COUNT(*)`` 带出来。
+    分组。单点版本没有路段，仍占一个版本号。
 
     只返回元数据，不带 payload —— 一版几十 KB，二十版就是几 MB，而列表只需要
     "第几版、几段、什么时候"。具体那版路线仍走 ``list_artifacts(kind='route')``。
     """
     rows = db.get_conn().execute(
-        "SELECT a.message_id AS message_id, COUNT(*) AS seg_count,"
+        "SELECT a.message_id AS message_id,"
+        " SUM(CASE WHEN json_extract(a.payload_json, '$.mode') = 'point' THEN 0 ELSE 1 END) AS seg_count,"
         "       MIN(m.seq) AS seq, MIN(a.created_at) AS at"
         " FROM artifacts a"
         " JOIN conversations c ON c.id = a.conversation_id"
@@ -541,6 +542,7 @@ def list_route_versions(user_id: str, conversation_id: str) -> list[dict[str, An
             "message_id": row["message_id"],
             "no": no,
             "seg_count": int(row["seg_count"]),
+            "is_point": row["seg_count"] == 0,
             "at": row["at"],
         }
         for no, row in enumerate(rows, start=1)

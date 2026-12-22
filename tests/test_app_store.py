@@ -798,6 +798,23 @@ def _route_artifact(conv_id, message_id, mode="driving"):
     )
 
 
+def test_point_shares_route_history_without_creating_a_segment(appdb):
+    from app.project import artifact_from_tool
+
+    conv = store.create_conversation("u_demo")["id"]
+    first = store.append_message(conv, "assistant", "路线已生成")
+    _route_artifact(conv, first["id"])
+    second = store.append_message(conv, "assistant", "已标记")
+    assert artifact_from_tool("mark_location", '{"error":"not found"}') is None
+    art = artifact_from_tool("mark_location", '{"mode":"point","name":"市民中心","location":{"lat":22.54,"lng":114.05}}')
+    store.add_artifact(conv, second["id"], art["kind"], art["payload"])
+    versions = store.list_route_versions("u_demo", conv)
+    assert [(v["no"], v["seg_count"], v["is_point"]) for v in versions] == [
+        (1, 1, False), (2, 0, True)
+    ]
+    assert versions[1]["message_id"] == second["id"]
+
+
 def test_route_versions_number_plans_in_order(appdb):
     """版本粒度是**消息**：同一句话拆成两段（驾车 + 公交）仍然只是第 1 版。"""
     conv = store.create_conversation("u_demo")

@@ -980,7 +980,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         """这条会话的路线版本：一次规划 = 一版，按发生顺序从 1 编号。
 
-        只给元数据（``message_id`` / ``no`` / ``seg_count`` / ``at``）。
+        只给元数据（``message_id`` / ``no`` / ``seg_count`` / ``is_point`` / ``at``）。
         具体那一版的路线仍然走 ``/artifacts?kind=route``，前端按 ``message_id``
         筛 —— 版本内容本来就是 append-only 的产物，这里不需要再存一份。
         """

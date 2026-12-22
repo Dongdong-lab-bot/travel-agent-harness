@@ -30,6 +30,7 @@ __all__ = [
 TOOL_KIND = {
     "plan_itinerary": "itinerary",
     "plan_route": "route",
+    "mark_location": "route",
     # 跨城规划也进"路线"：地图读的字段（from/to/mode）与 plan_route 一致，
     # 前端不需要为它单开一条通路。
     "plan_intercity": "route",
@@ -135,6 +136,11 @@ def artifact_from_tool(
     except (json.JSONDecodeError, ValueError, TypeError):
         return None
     if not isinstance(payload, (dict, list)) or not payload:
+        return None
+    if tool == "mark_location" and (
+        not isinstance(payload, dict) or payload.get("mode") != "point"
+        or not payload.get("location") or payload.get("error")
+    ):
         return None
 
     title = ""

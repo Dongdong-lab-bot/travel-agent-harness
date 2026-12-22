@@ -57,6 +57,7 @@ from agent_harness.tools._tencent import ROUTE_MODES
 
 __all__ = [
     "plan_route",
+    "mark_location",
     "search_nearby",
     "parse_route_payload",
     "resolve_mode",
@@ -482,10 +483,45 @@ def _resolve_end(
 
 
 @tool(
+    name="mark_location",
+    description=(
+        "Show one place on the map without directions. Use for '在哪里' or '标出来' "
+        "for a single place. Never invent another stop. For directions use plan_route."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "place": {"type": "string", "description": "Full place name or GCJ-02 lat,lng"},
+            "city": {"type": "string", "description": "City if known, e.g. 深圳"},
+        },
+        "required": ["place"],
+    },
+)
+def mark_location(place: str, city: str = "") -> str:
+    """复用路线端点解析，只保存一个地点，不请求路径。"""
+    if not isinstance(place, str) or not place.strip():
+        return err("MapError: place is required")
+    city = city.strip() if isinstance(city, str) else ""
+    if not _tencent.parse_lat_lng(place.strip()) and not _geo.has_any_key():
+        return err("MapError: no map API key configured", hint=_geo.NO_KEY_HINT)
+    try:
+        point, error = _resolve_end(place, "place", city)
+        if error:
+            return error
+        loc = point["location"]
+        if not (3 < loc["lat"] < 54 and 73 < loc["lng"] < 136):
+            return err("MapError: location outside supported map area")
+    except (KeyError, TypeError, ValueError):
+        return err("MapError: invalid location")
+    return json.dumps({"mode": "point", **point}, ensure_ascii=False)
+
+
+@tool(
     name="plan_route",
     description=(
         "Measure the real distance and travel time between two places using a map "
         "service (Tencent first, Amap as a fallback). "
+        "For a single map pin use mark_location instead. "
         "Call it when the user explicitly asks for a route / how to get between two "
         "places / how far or how long, when they accept your offer to draw a planned "
         "itinerary on the map, or when another tool's flow requires route checks "

@@ -823,6 +823,8 @@ body.lb-open { overflow: hidden; }
   overscroll-behavior: contain;
 }
 #route-sheet[data-snap="peek"] { height: 96px; }
+#route-sheet.point-sheet[data-snap="peek"] { height: 132px; max-height: 42%; }
+#route-sheet .point-address { padding: 0 14px 10px; font-size: 13px; color: var(--ink-2); overflow-y: auto; }
 #route-sheet[data-snap="half"] { height: 44%; }
 #route-sheet[data-snap="full"] { height: 82%; }
 /* free = 用户拖到哪儿就停在哪儿（内联 height 生效，上面三条不参与）。

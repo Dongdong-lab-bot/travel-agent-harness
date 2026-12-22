@@ -100,6 +100,7 @@
     dataKey: "",
     conv: "",         // 当前会话 id：只用于几何归属（删会话时清库），不影响画图
     segs: [],
+    point: null,
     lines: [],
     active: -1,
     // 每段选中的方案号（公交一段可能带回 3 套走法）。缺省 = 0，也就是
@@ -590,10 +591,10 @@
       // **不画点**：这里的坐标是城市级（IP 质心或城市中心），误差几十公里。
       // 画个圆点等于说"你就站在这里"，比不画更误导。只有精确定位才落点，
       // 见下面 getCurrentPosition 的成功分支。
-      if (!st.segs.length) { centerOn(me.bd, 11); }
+      if (!st.point && !st.segs.length) { centerOn(me.bd, 11); }
       // 只在**空面板**上说这句话：有路线时视野由 fitAll 决定，定位兜底没有
       // 改变用户看到的东西，再提示一句就是噪音。
-      if (!st.segs.length) {
+      if (!st.point && !st.segs.length) {
         if (hit.via === "ip") {
           if (!cityName && hit.city) cityName = hit.city;
           // 短一点：这是地图上的窄条，长句会挤成两行、还会盖住「全览/定位」。
@@ -788,7 +789,7 @@
     if (me.circle) { try { me.circle.setGeometries([]); } catch (e) { /* ignore */ } }
 
     placeMe();
-    if (!st.segs.length) centerOn(me.bd, 16);
+    if (!st.point && !st.segs.length) centerOn(me.bd, 16);
     stopPick();
     saveMine(pt, label);
     emit(
@@ -839,12 +840,12 @@
     if (me.manual && me.bd) {
       me.tried = true;
       placeMe();
-      if (!st.segs.length) centerOn(me.bd, 16);
+      if (!st.point && !st.segs.length) centerOn(me.bd, 16);
       return Promise.resolve(me.bd);
     }
 
     if (!force && me.tried) {
-      if (!st.segs.length && me.bd) { centerOn(me.bd, zoomFor()); }
+      if (!st.point && !st.segs.length && me.bd) { centerOn(me.bd, zoomFor()); }
       return Promise.resolve(me.bd);
     }
 
@@ -852,9 +853,9 @@
 
     // 先按 IP 把视野落到你所在的城市（**只挪视野，不画点、不提示**），
     // 免得在全国视图上干等浏览器定位超时。定位成功后会再精确到街道。
-    if (!st.segs.length && !me.bd) {
+    if (!st.point && !st.segs.length && !me.bd) {
       ipCity().then(function (hit) {
-        if (hit && hit.point && !me.bd && !st.segs.length) centerOn(hit.point, 11);
+        if (hit && hit.point && !me.bd && !st.point && !st.segs.length) centerOn(hit.point, 11);
       });
     }
 
@@ -877,7 +878,7 @@
           me.tried = true;
           me.precise = true;
           placeMe();
-          if (!st.segs.length) { centerOn(me.bd, 15); }
+          if (!st.point && !st.segs.length) { centerOn(me.bd, 15); }
           retract("locate");
           // 蓝点外面那个圈是**误差半径**（``me.accuracy``，单位米），不是装饰。
           // 不说明的话，用户看到"点外面套一个大圈"只会觉得地图坏了 ——
@@ -1458,11 +1459,11 @@
     placeMe();          // 位置已知就补上；已存在则只更新坐标
 
     // 站点标记：起点绿、终点橙、中间带序号
-    var nodes = collectNodes(st.segs);
+    var nodes = st.point ? [st.point] : collectNodes(st.segs);
     nodes.forEach(function (p, i) {
       var isStart = i === 0;
       var isEnd = i === nodes.length - 1 && nodes.length > 1;
-      var text = isStart ? "起" : isEnd ? "终" : String(i + 1);
+      var text = st.point ? "●" : isStart ? "起" : isEnd ? "终" : String(i + 1);
       var cls = "route-stop" + (isEnd ? " end" : isStart ? " start" : "");
       addPin(
         '<span class="' + cls + '">' + esc(text) + "</span>",
@@ -1520,6 +1521,7 @@
   }
 
   function pathPoints() {
+    if (st.point) return [toPoint(st.point.lat, st.point.lng)];
     var pts = [];
     st.segs.forEach(function (seg, i) {
       segPointsOf(seg, i).forEach(function (p) { pts.push(p); });
@@ -1926,6 +1928,11 @@
   function fitAll() {
     if (!map) return;
     var pts = pathPoints();
+    if (st.point) {
+      autoFit = true;
+      focusPoints(pts);
+      return;
+    }
     if (!pts.length) {
       if (me.bd) { centerOn(me.bd, 15); }
       return;
@@ -2309,6 +2316,11 @@
         // 同一批数据：只校正尺寸，不重绘、不跳视野
         if (dataKey && dataKey === st.dataKey && st.segs.length === segs.length) {
           resize();
+          // 再点同一条聊天按钮时，抽屉重建会连同标记 DOM 一起替换。
+          if (st.point && (!PINS.length || PINS[0].el.parentNode !== pinHost())) {
+            drawAll();
+            fitAll();
+          }
           // 城市/定位晚到（先点路线页、后打开会话）时补一次；试过就不再试
           if (!me.bd && !me.tried) locate(false);
           return { ok: true, reused: true };
@@ -2321,6 +2333,7 @@
 
         st.dataKey = dataKey;
         st.segs = segs;
+        st.point = payload.point || null;
         st.active = -1;
         // 换一批数据（切版本/重新规划）→ 方案选择回到第一套。
         // 留着上一批的下标，新数据段数更少时会指向不存在的方案。
@@ -2329,7 +2342,7 @@
         st.seq += 1;
 
         drawAll();
-        if (segs.length) fitAll();
+        if (segs.length || st.point) fitAll();
 
         // 蓝点在后台补，不抢视野。
         // **空路线时定位失败不提示**：面板本来就是空的，一条"定位不可用"只会被
@@ -2434,6 +2447,7 @@
       st.dataKey = "";
       st.conv = "";
       st.segs = [];
+      st.point = null;
       st.lines = [];
       st.active = -1;
       st.activeOpt = [];

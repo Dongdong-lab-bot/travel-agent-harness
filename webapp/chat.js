@@ -40,6 +40,7 @@
     flight_deals: "查机票",
     search_train: "查火车",
     plan_route: "算路线",
+    mark_location: "标记位置",
     get_weather: "查天气",
     poi_info: "查景点",
     fetch: "读取网页",
@@ -203,7 +204,7 @@
     list = list || [];
     var total = list.length;
     list.forEach(function (v) {
-      routeVer[v.message_id] = { no: v.no, total: total };
+      routeVer[v.message_id] = { no: v.no, total: total, point: v.is_point };
     });
     return list;
   }
@@ -349,11 +350,12 @@
     var v = routeVer[m.id];
     if (!v) return "";
     var head = v.no > 1 ? "路线已更新" : "路线已生成";
+    if (v.point) head = "位置已标记";
     var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
     return '<div class="route-cta"><button type="button" data-route="' + esc(m.id) + '">' +
       // 箭头用实体：源文件必须能存成 cp936（中文 cmd 里不乱码），
       // U+203A 这个字符在 GBK 里没有码位，写进去就编不出来
-      head + "，查看路线" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
+      head + (v.point ? "，查看位置" : "，查看路线") + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
       "</button></div>";
   }
 

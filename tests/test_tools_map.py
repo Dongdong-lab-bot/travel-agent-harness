@@ -24,6 +24,28 @@ import pytest
 from agent_harness.tools import _geo, _tencent
 from agent_harness.tools import map as map_tools
 
+
+def test_mark_location_resolves_one_place(monkeypatch):
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+    loc = {"lat": 22.5437, "lng": 114.0596}
+
+    def search(name, boundary, **kwargs):
+        assert (name, boundary) == ("市民中心", "region(深圳,0)")
+        return {"status": 0, "data": [{"title": "深圳市民中心", "location": loc}]}, None
+
+    monkeypatch.setattr(_geo, "poi_search", search)
+    data = json.loads(map_tools.mark_location("市民中心", "深圳"))
+    assert data["mode"] == "point" and data["location"] == loc
+    assert data["name"] == "深圳市民中心"
+    assert not {"from", "to", "distance_meters", "duration_minutes"} & data.keys()
+
+
+def test_mark_location_rejects_missing_place_and_invalid_coordinates(monkeypatch):
+    monkeypatch.setattr(map_tools, "_readable_place", lambda *args: "")
+    assert "error" in json.loads(map_tools.mark_location(" "))
+    assert "error" in json.loads(map_tools.mark_location("1.1,2.2"))
+    assert json.loads(map_tools.mark_location("22.54,114.05"))["location"]["lng"] == 114.05
+
 # ----------------------------------------------------------------------
 # 假对象
 # ----------------------------------------------------------------------

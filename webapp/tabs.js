@@ -893,12 +893,21 @@
 
   function renderRouteLayer() {
     var segs = routeSegments();
+    // 同轮有实际路线时优先展示路线；重复标记则取最后一次成功的结果。
+    var point = null;
+    if (!segs.length) (loaded.routes || []).forEach(function (art) {
+      var p = art && art.payload;
+      if (p && p.mode === "point" && validLoc(p.location)) {
+        point = { lat: p.location.lat, lng: p.location.lng, name: p.name,
+                  address: p.address, artId: art.id };
+      }
+    });
     lastSegs = segs;
     // 版本号进 dataKey：切版本时哪怕分段一模一样也得重绘 —— 选中态、班次缓存
     // 都挂在这一批上，沿用上一批会画出"第 2 版的样子、第 1 版的高亮"。
     var dataKey = (viewMid || "latest") + "@" + (segs.length
       ? segs.map(function (s) { return s.artId + "@" + s.key; }).join("|")
-      : "empty");
+      : point ? "point@" + point.artId : "empty");
 
     if (window.RouteMap) {
       window.RouteMap.onStatus(routeStatus);
@@ -914,9 +923,9 @@
       // 重绘 = 换了一批分段（换版本 / 重新规划）：旧方案下标可能越界
       optBySeg = {};
       var prevSnap = (($("#route-sheet") || {}).dataset || {}).snap || "half";
-      overlay.innerHTML = routeOverlayHtml(segs);
+      overlay.innerHTML = routeOverlayHtml(segs, point);
       var fresh = $("#route-sheet");
-      if (fresh) fresh.dataset.snap = segs.length ? prevSnap : "peek";
+      if (fresh && segs.length) fresh.dataset.snap = prevSnap;
       bindRouteOverlay();
     }
 
@@ -928,6 +937,7 @@
       // conv 只用于几何归属：服务端据此在删会话时把对应的折线一起清掉
       window.RouteMap.show({
         segments: segs,
+        point: point,
         dataKey: dataKey,
         city: routeCity(),
         conv: currentConv || ""
@@ -935,13 +945,21 @@
     }
   }
 
-  function routeOverlayHtml(segs) {
+  function routeOverlayHtml(segs, point) {
     var bar = '<div class="route-bar">' +
-      '<button type="button" data-act="all" title="全览整条路线" aria-label="全览">全览</button>' +
+      '<button type="button" data-act="all" title="' + (point ? "回到标记位置" : "全览整条路线") + '" aria-label="全览">全览</button>' +
       '<button type="button" data-act="me" title="回到我的位置" aria-label="定位">定位</button>' +
       '<button type="button" data-act="pick" title="在地图上指定我的位置" aria-label="设位置">设位置</button>' +
       "</div>";
     var status = '<div class="route-status" id="route-status" hidden></div>';
+
+    if (point) {
+      return bar + '<div id="route-sheet" data-snap="peek" class="point-sheet">' +
+        '<div class="grab"></div>' + verBarHtml() +
+        '<div class="route-sum"><b>' + esc(point.name) + '</b></div>' +
+        '<div class="point-address">' + esc(point.address || (point.lat + ", " + point.lng)) +
+        '</div></div>' + status;
+    }
 
     if (!segs.length) {
       // 这一版清洗后一段都不剩（坐标坏了）：仍给出翻页，否则用户卡在空页上
