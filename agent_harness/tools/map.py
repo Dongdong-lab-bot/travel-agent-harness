@@ -42,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from typing import Any
 
 from agent_harness.registry import tool
@@ -58,6 +59,7 @@ from agent_harness.tools._tencent import ROUTE_MODES
 __all__ = [
     "plan_route",
     "mark_location",
+    "MAX_MARK_POINTS",
     "search_nearby",
     "parse_route_payload",
     "resolve_mode",
@@ -482,38 +484,399 @@ def _resolve_end(
     )
 
 
+#: 一次最多同时标记多少个地点。再多地图上的标签会糊成一片，模型也来不及把
+#: 地址都念清楚；超过直接报错，让模型分批或先问用户。
+MAX_MARK_POINTS = 10
+
+#: 行政区/区域类地名的后缀（如「福田区」「婺源县」「粤海街道」）。
+#: 注意把较长的后缀排在前面，匹配时优先吃掉「自治县」「自治区」「新区」。
+_REGION_SUFFIX_RE = re.compile(r"(?:自治区|自治县|自治州|新区|街道|区|县|旗|省|市)$")
+
+#: 长得像行政区、其实是普通地物/商圈的词尾 —— 这些仍走 POI 检索（如
+#: 「宽窄巷子景区」不能用地理编码取景区中心，会偏到街道中心）。
+_REGION_NOT_ADMIN_RE = re.compile(
+    r"(?:景区|风景区|小区|园区|校区|厂区|片区|街区|社区|城区|市区|郊区|地区"
+    r"|灾区|库区|营区|院区|展区|赛区|专区|辖区|疫区|禁区|老区|商业区|商务区"
+    r"|住宅区|工业区|生活区|休闲区|度假区|旅游区|示范区|保税区|超市|菜市|夜市"
+    r"|集市|花市|门市)$"
+)
+
+
+def _is_admin_region(text: str) -> bool:
+    """判断地名是不是行政区/区域（区、县、旗、街道、省、市）。
+
+    只认后缀并排除「景区/小区/商圈」等普通地物。真正的歧义不在这里处理，
+    而在 ``_region_query``：同一个区名全国可能重名（实测 ``geocode("南山区")``
+    会落到黑龙江鹤岗），必须先锁定城市。
+    """
+    raw = text.strip()
+    if len(raw) < 2 or not _REGION_SUFFIX_RE.search(raw):
+        return False
+    return not _REGION_NOT_ADMIN_RE.search(raw)
+
+
+def _region_query(raw: str, city: str) -> tuple[str, str] | None:
+    """给行政区地名补全城市，返回 ``(地理编码用的查询串, 用于校验的城市简称)``。
+
+    没有城市上下文时，只有自带足够地名信息的写法才放行（如「深圳市南山区」
+    「北京朝阳区」「广东省」「都江堰市」）；**光秃秃的区/县/街道名**（「福田区」
+    「南山区」）一律返回 ``None``，让调用方先问清城市再查 —— 宁可多问一句，
+    也不能把「南山区」标到外省同名区去。
+    """
+    raw = raw.strip()
+    city = city.strip()
+    base = _REGION_SUFFIX_RE.sub("", raw)
+    if city:
+        short = re.sub(r"市$", "", city) or city
+        if raw.startswith(city) or (short and raw.startswith(short)):
+            return raw, short
+        # 省/市名本身已完整（「广东省」「都江堰市」），不拿对话里的城市去拼
+        # 「深圳广东省」；这类地名也不需要再按城市校验。
+        if raw.endswith("省") or raw.endswith("市"):
+            return raw, ""
+        # 自带城市/区划前缀的完整写法（「北京朝阳区」「深圳市南山区」）
+        # 直接查原词，城市只用于校验：对不上就报错，不拼成「深圳北京朝阳区」。
+        if len(base) >= 3:
+            return raw, short
+        return f"{city}{raw}", short
+
+    # 省/市名本身自带完整信息（「广东省」「都江堰市」），不需要再补城市
+    if raw.endswith("省") or raw.endswith("市"):
+        return raw, ""
+
+    # 区/县/街道名本身只有 2 个字（「南山」「福田」「粤海」）—— 全国重名太多
+    if len(base) >= 3:
+        return raw, ""
+    return None
+
+
+def _resolve_admin_region(
+    raw: str, city: str = ""
+) -> tuple[dict[str, Any] | None, str | None]:
+    """行政区/区域 -> 腾讯地理编码返回的**中心代表点**（GCJ-02）。
+
+    为什么不能用 POI 搜索：``_resolve_by_city`` 取第一条 POI，实测「南山区」
+    会取到「南山区科技园」、「朝阳区」会取到「朝阳区中医医院」—— 拿一栋楼
+    代表整个区是错的。腾讯地理编码对行政区会返回一个代表点（``level=2``、
+    ``deviation≈1000``），并给出 ``address`` / ``adcode``；它**不返回边界**，
+    所以产物里带 ``region: true`` 与 ``note``，回答也必须说明这是区中心大致
+    位置、不是行政区边界。
+    """
+    built = _region_query(raw, city)
+    if built is None:
+        return None, err(
+            f"MapError: region name is ambiguous ({raw})",
+            place=raw,
+            need_city=True,
+            hint=(
+                "Ask the user which city this district/county belongs to, then call "
+                "mark_location again with city (e.g. city='深圳'). Do not guess."
+            ),
+        )
+
+    query, city_short = built
+    payload, request_error = _geo.geocode(query)
+    if request_error:
+        return None, err(
+            f"MapError: geocoding failed for place ({request_error})",
+            place=raw,
+            hint="No map service could be reached; retry later.",
+        )
+
+    message, hint = _geo.check_status(payload)
+    if message:
+        return None, err(
+            f"MapError: geocoding rejected for place: {message}",
+            place=raw,
+            status=(payload or {}).get("status"),
+            **_geo.error_extra(payload),
+            hint=hint,
+        )
+
+    result = (payload or {}).get("result") or {}
+    location = result.get("location") or {}
+    lat, lng = location.get("lat"), location.get("lng")
+    if lat is None or lng is None:
+        return None, err(
+            f"MapError: could not locate place",
+            place=raw,
+            hint="Pass a fuller name with city, e.g. '深圳市南山区'.",
+        )
+
+    address = str(result.get("address") or "")
+    title = str(result.get("title") or raw)
+    # 城市对不上 / 查到的根本不是这个区（比如问的是区却返回了某个村）→ 宁可报错
+    if city_short and city_short not in address:
+        return None, err(
+            f"MapError: could not locate {raw} in {city}",
+            place=raw,
+            city=city,
+            address=address,
+            hint="The region name may not belong to this city; confirm with the user.",
+        )
+    base = _REGION_SUFFIX_RE.sub("", raw)
+    if base and base not in title and base not in address:
+        return None, err(
+            f"MapError: could not locate region {raw}",
+            place=raw,
+            address=address,
+            hint="Pass the official district/county name, e.g. '福田区'.",
+        )
+
+    ad_info = result.get("ad_info") or {}
+    return (
+        {
+            "name": title,
+            "address": address,
+            "location": {"lat": float(lat), "lng": float(lng)},
+            "resolved_by": "geocoder",
+            "region": True,
+            "level": result.get("level"),
+            "deviation_m": result.get("deviation"),
+            "adcode": ad_info.get("adcode") if isinstance(ad_info, dict) else None,
+            "note": "行政区中心代表点（腾讯地理编码），不是行政区边界或范围",
+        },
+        None,
+    )
+
+
+def _resolve_origin(
+    raw: str, city: str = ""
+) -> tuple[dict[str, Any] | None, str | None]:
+    """把「离我多远」的参照点解析成坐标：支持 lat,lng 或地名。"""
+    raw = raw.strip()
+    if not raw:
+        return None, err("MapError: origin is empty")
+    latlng = _tencent.parse_lat_lng(raw)
+    if latlng:
+        lat, lng = float(latlng[0]), float(latlng[1])
+        if not (3 < lat < 54 and 73 < lng < 136):
+            return None, err(
+                "MapError: origin outside supported map area",
+                origin=raw,
+                hint="Use the user's GCJ-02 coordinates from [本条消息附带位置].",
+            )
+        return {
+            "name": "我的位置",
+            "location": {"lat": lat, "lng": lng},
+            "resolved_by": "coordinates",
+        }, None
+    try:
+        if _is_admin_region(raw):
+            point, error = _resolve_admin_region(raw, city)
+        else:
+            point, error = _resolve_end(raw, "place", city)
+    except (KeyError, TypeError, ValueError):
+        point, error = None, err("MapError: invalid origin", origin=raw)
+    if error or not point or not isinstance(point.get("location"), dict):
+        return None, error or err(
+            "MapError: could not locate origin",
+            origin=raw,
+            hint="Ask the user for their location or a reference place.",
+        )
+    loc = point["location"]
+    try:
+        lat, lng = float(loc["lat"]), float(loc["lng"])
+    except (KeyError, TypeError, ValueError):
+        return None, err("MapError: invalid origin", origin=raw)
+    if not (3 < lat < 54 and 73 < lng < 136):
+        return None, err("MapError: origin outside supported map area", origin=raw)
+    return {
+        "name": point.get("name") or raw,
+        "address": point.get("address") or "",
+        "location": {"lat": lat, "lng": lng},
+        "resolved_by": point.get("resolved_by") or "geocoder",
+    }, None
+
+
 @tool(
     name="mark_location",
     description=(
-        "Show one place on the map without directions. Use for '在哪里' or '标出来' "
-        "for a single place. Never invent another stop. For directions use plan_route."
+        "Show one or more places on the map without directions. Use for '在哪里' or "
+        "'标出来'. For several places in one request pass `places` (up to 10) so they "
+        "are marked together and the map fits all of them. For an administrative "
+        "region (district/county/street, e.g. 福田区) pass its `city`: it is marked at "
+        "the region's representative centre from geocoding, NOT its boundary; if the "
+        "city is unknown ask the user first. If the user asks how far a place is from "
+        "them (or from another reference point), pass `origin` ('lat,lng' from the "
+        "attached user location, or a place name): each result then carries "
+        "`distance_meters`, a straight-line (great-circle) distance, NOT a walking or "
+        "driving distance. Never invent another stop. For directions use plan_route."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "place": {"type": "string", "description": "Full place name or GCJ-02 lat,lng"},
-            "city": {"type": "string", "description": "City if known, e.g. 深圳"},
+            "place": {
+                "type": "string",
+                "description": "One place name or GCJ-02 'lat,lng' (latitude first)",
+            },
+            "places": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Several places to mark in one call (max 10), e.g. "
+                    "['福田区市民中心', '深圳湾公园', '世界之窗']"
+                ),
+            },
+            "city": {
+                "type": "string",
+                "description": (
+                    "City if known, e.g. 深圳. Required to disambiguate a bare "
+                    "district/county/street name (e.g. 福田区)."
+                ),
+            },
+            "origin": {
+                "type": "string",
+                "description": (
+                    "Optional reference point for a straight-line distance: the "
+                    "user's GCJ-02 'lat,lng' (from [本条消息附带位置], latitude first) "
+                    "or a place name. When given, results include distance_meters."
+                ),
+            },
         },
-        "required": ["place"],
     },
 )
-def mark_location(place: str, city: str = "") -> str:
-    """复用路线端点解析，只保存一个地点，不请求路径。"""
-    if not isinstance(place, str) or not place.strip():
-        return err("MapError: place is required")
+def mark_location(
+    place: str = "",
+    city: str = "",
+    places: list[str] | None = None,
+    origin: str = "",
+) -> str:
+    """标一个或多个地点，不请求路径；区/县/街道走地理编码取中心代表点。
+
+    传 `origin` 时给每个点补 `distance_meters`（球面直线距离，不是路程）。
+    """
     city = city.strip() if isinstance(city, str) else ""
-    if not _tencent.parse_lat_lng(place.strip()) and not _geo.has_any_key():
+    origin = origin.strip() if isinstance(origin, str) else ""
+
+    raws: list[str] = []
+    if isinstance(place, str) and place.strip():
+        raws.append(place.strip())
+    if isinstance(places, str) and places.strip():
+        # 模型偶尔把数组写成逗号串，宽容当成一项，总比直接报错强
+        raws.append(places.strip())
+    elif isinstance(places, list):
+        for item in places:
+            if isinstance(item, str) and item.strip():
+                raws.append(item.strip())
+
+    # 去重保序：同一次调用里重复写同一个地点只标一次
+    uniq: list[str] = []
+    seen: set[str] = set()
+    for raw in raws:
+        key = re.sub(r"\s+", "", raw)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(raw)
+
+    if not uniq:
+        return err("MapError: place or places is required")
+    if len(uniq) > MAX_MARK_POINTS:
+        return err(
+            f"MapError: too many places (max {MAX_MARK_POINTS})",
+            count=len(uniq),
+            max=MAX_MARK_POINTS,
+            hint="Mark at most 10 places per call; ask the user to narrow the list.",
+        )
+
+    if not _geo.has_any_key() and not all(
+        _tencent.parse_lat_lng(raw) for raw in uniq
+    ):
         return err("MapError: no map API key configured", hint=_geo.NO_KEY_HINT)
-    try:
-        point, error = _resolve_end(place, "place", city)
+
+    single = len(uniq) == 1
+    points: list[dict[str, Any]] = []
+    failed: list[dict[str, str]] = []
+    for raw in uniq:
+        try:
+            if _is_admin_region(raw):
+                point, error = _resolve_admin_region(raw, city)
+            else:
+                point, error = _resolve_end(raw, "place", city)
+        except (KeyError, TypeError, ValueError):
+            point, error = None, err("MapError: invalid location", place=raw)
         if error:
-            return error
+            if single:
+                return error
+            raw_error = error
+            try:
+                parsed = json.loads(error)
+                if isinstance(parsed, dict) and parsed.get("error"):
+                    raw_error = str(parsed["error"])
+            except (TypeError, ValueError):
+                pass
+            failed.append({"place": raw, "error": raw_error})
+            continue
+        if not point or not isinstance(point.get("location"), dict):
+            if single:
+                return err("MapError: invalid location", place=raw)
+            failed.append({"place": raw, "error": "MapError: invalid location"})
+            continue
         loc = point["location"]
-        if not (3 < loc["lat"] < 54 and 73 < loc["lng"] < 136):
-            return err("MapError: location outside supported map area")
-    except (KeyError, TypeError, ValueError):
-        return err("MapError: invalid location")
-    return json.dumps({"mode": "point", **point}, ensure_ascii=False)
+        if not (3 < float(loc["lat"]) < 54 and 73 < float(loc["lng"]) < 136):
+            if single:
+                return err("MapError: location outside supported map area")
+            failed.append(
+                {"place": raw, "error": "MapError: location outside supported map area"}
+            )
+            continue
+        item = dict(point)
+        item.setdefault("name", raw)
+        points.append(item)
+
+    if not points:
+        return err(
+            "MapError: could not locate any of the places",
+            failed=failed,
+            hint="Check the place names or ask the user to clarify.",
+        )
+
+    origin_point: dict[str, Any] | None = None
+    if origin:
+        origin_point, origin_error = _resolve_origin(origin, city)
+        if origin_error:
+            return origin_error
+        o_loc = origin_point["location"]
+        for item in points:
+            p_loc = item["location"]
+            item["distance_meters"] = round(
+                _haversine_meters(
+                    float(o_loc["lat"]),
+                    float(o_loc["lng"]),
+                    float(p_loc["lat"]),
+                    float(p_loc["lng"]),
+                ),
+                1,
+            )
+
+    if single:
+        # 保持单点产物形状不变：老版本前端与历史产物都按 mode="point" 读
+        out = {"mode": "point", **points[0]}
+        if origin_point:
+            out["origin"] = origin_point
+            out["distance_note"] = (
+                "distance_meters 是按两点坐标计算的球面直线距离（估算），"
+                "不是步行或驾车路程。"
+            )
+        return json.dumps(out, ensure_ascii=False)
+
+    out = {
+        "mode": "points",
+        "count": len(points),
+        "points": points,
+        "note": f"已标记 {len(points)} 处，地图会自动缩放到全部标记点。",
+    }
+    if origin_point:
+        out["origin"] = origin_point
+        out["distance_note"] = (
+            "每个点的 distance_meters 是按两点坐标计算的球面直线距离（估算），"
+            "不是步行或驾车路程。"
+        )
+    if failed:
+        out["failed"] = failed
+        out["note"] += f" 另有 {len(failed)} 处没有找到，未标记；不要编造它们的位置。"
+    return json.dumps(out, ensure_ascii=False)
 
 
 @tool(
@@ -1087,9 +1450,11 @@ def search_nearby(
     }
     if lodging:
         base["max_distance_meters"] = radius
+        base["table_stage"] = "nearby"
         base["note"] = (
-            f"请说明搜索中心和直线距离上限 {radius} 米，按实际命中数量列出类型和距离。"
-            "没有匹配时只说明本次未查到并询问是否扩大范围或放宽类型，不列举任何历史或范围外的店名。"
+            f"请说明搜索中心和直线距离上限 {radius} 米，按实际命中数量列出类型、距离和每条结果自带的 address（具体地址；为空则省略，不能编造或补全门牌号）。"
+            "结果会同步到「住宿」选项卡的「附近酒店」表格；回复概述结果，并询问用户是否需要查询这几家的参考价"
+            "（用户本轮已明确同时要价格时，直接接着调用 search_nearby_prices，不要先问）。"
             "不提供房价，仅在用户要求路线时调用 plan_route。"
         )
         if auto_extend:

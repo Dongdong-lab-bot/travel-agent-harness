@@ -100,9 +100,10 @@
     dataKey: "",
     conv: "",         // 当前会话 id：只用于几何归属（删会话时清库），不影响画图
     segs: [],
-    point: null,
+    points: [],
     lines: [],
     active: -1,
+    activePoint: -1,
     // 每段选中的方案号（公交一段可能带回 3 套走法）。缺省 = 0，也就是
     // 第一套；`drawTransitSeg` 按它决定哪套上色、哪套压淡。
     activeOpt: [],
@@ -591,10 +592,10 @@
       // **不画点**：这里的坐标是城市级（IP 质心或城市中心），误差几十公里。
       // 画个圆点等于说"你就站在这里"，比不画更误导。只有精确定位才落点，
       // 见下面 getCurrentPosition 的成功分支。
-      if (!st.point && !st.segs.length) { centerOn(me.bd, 11); }
+      if (!st.points.length && !st.segs.length) { centerOn(me.bd, 11); }
       // 只在**空面板**上说这句话：有路线时视野由 fitAll 决定，定位兜底没有
       // 改变用户看到的东西，再提示一句就是噪音。
-      if (!st.point && !st.segs.length) {
+      if (!st.points.length && !st.segs.length) {
         if (hit.via === "ip") {
           if (!cityName && hit.city) cityName = hit.city;
           // 短一点：这是地图上的窄条，长句会挤成两行、还会盖住「全览/定位」。
@@ -789,7 +790,7 @@
     if (me.circle) { try { me.circle.setGeometries([]); } catch (e) { /* ignore */ } }
 
     placeMe();
-    if (!st.point && !st.segs.length) centerOn(me.bd, 16);
+    if (!st.points.length && !st.segs.length) centerOn(me.bd, 16);
     stopPick();
     saveMine(pt, label);
     emit(
@@ -840,12 +841,12 @@
     if (me.manual && me.bd) {
       me.tried = true;
       placeMe();
-      if (!st.point && !st.segs.length) centerOn(me.bd, 16);
+      if (!st.points.length && !st.segs.length) centerOn(me.bd, 16);
       return Promise.resolve(me.bd);
     }
 
     if (!force && me.tried) {
-      if (!st.point && !st.segs.length && me.bd) { centerOn(me.bd, zoomFor()); }
+      if (!st.points.length && !st.segs.length && me.bd) { centerOn(me.bd, zoomFor()); }
       return Promise.resolve(me.bd);
     }
 
@@ -853,9 +854,9 @@
 
     // 先按 IP 把视野落到你所在的城市（**只挪视野，不画点、不提示**），
     // 免得在全国视图上干等浏览器定位超时。定位成功后会再精确到街道。
-    if (!st.point && !st.segs.length && !me.bd) {
+    if (!st.points.length && !st.segs.length && !me.bd) {
       ipCity().then(function (hit) {
-        if (hit && hit.point && !me.bd && !st.point && !st.segs.length) centerOn(hit.point, 11);
+        if (hit && hit.point && !me.bd && !st.points.length && !st.segs.length) centerOn(hit.point, 11);
       });
     }
 
@@ -878,7 +879,7 @@
           me.tried = true;
           me.precise = true;
           placeMe();
-          if (!st.point && !st.segs.length) { centerOn(me.bd, 15); }
+          if (!st.points.length && !st.segs.length) { centerOn(me.bd, 15); }
           retract("locate");
           // 蓝点外面那个圈是**误差半径**（``me.accuracy``，单位米），不是装饰。
           // 不说明的话，用户看到"点外面套一个大圈"只会觉得地图坏了 ——
@@ -1458,13 +1459,19 @@
 
     placeMe();          // 位置已知就补上；已存在则只更新坐标
 
-    // 站点标记：起点绿、终点橙、中间带序号
-    var nodes = st.point ? [st.point] : collectNodes(st.segs);
+    // 站点标记：路线段按起点绿、终点橙、中间带序号；多点/单点标记按序显示圆点
+    var marked = st.points.length > 0;
+    var nodes = marked ? st.points : collectNodes(st.segs);
     nodes.forEach(function (p, i) {
       var isStart = i === 0;
       var isEnd = i === nodes.length - 1 && nodes.length > 1;
-      var text = st.point ? "●" : isStart ? "起" : isEnd ? "终" : String(i + 1);
-      var cls = "route-stop" + (isEnd ? " end" : isStart ? " start" : "");
+      var text = marked
+        ? (nodes.length > 1 ? String(i + 1) : "●")
+        : isStart ? "起" : isEnd ? "终" : String(i + 1);
+      var cls = "route-stop" + (marked
+        ? (nodes.length > 1 ? " mark" : " start")
+        : (isEnd ? " end" : isStart ? " start" : "")) +
+        (marked && st.activePoint === i ? " on" : "");
       addPin(
         '<span class="' + cls + '">' + esc(text) + "</span>",
         toPoint(p.lat, p.lng),
@@ -1521,7 +1528,9 @@
   }
 
   function pathPoints() {
-    if (st.point) return [toPoint(st.point.lat, st.point.lng)];
+    if (st.points.length) {
+      return st.points.map(function (p) { return toPoint(p.lat, p.lng); });
+    }
     var pts = [];
     st.segs.forEach(function (seg, i) {
       segPointsOf(seg, i).forEach(function (p) { pts.push(p); });
@@ -1928,7 +1937,7 @@
   function fitAll() {
     if (!map) return;
     var pts = pathPoints();
-    if (st.point) {
+    if (st.points.length) {
       autoFit = true;
       focusPoints(pts);
       return;
@@ -1946,8 +1955,21 @@
   function showAll() {
     if (!map) return;
     st.active = -1;
+    st.activePoint = -1;
     drawAll();
     fitAll();
+  }
+
+  /** 点位置卡片里的某一条：选中该标记、跳到它并放大（与 focusSegment 同理）。
+   *  路线段用整段折线框视野，位置只有一个点，所以直接 centerOn + 近景级别。 */
+  function focusPoint(i) {
+    var p = st.points[i];
+    if (!map || !p) return false;
+    st.activePoint = i;
+    drawAll();
+    autoFit = false;
+    centerOn(toPoint(p.lat, p.lng), NEAR_ZERO_ZOOM);
+    return true;
   }
 
   function focusSegment(i) {
@@ -2285,9 +2307,26 @@
     }, TILES_TIMEOUT_MS);
   }
 
+  /** 把 show 传进来的标记统一成点数组（兼容老 payload.point 与新的 payload.points）。 */
+  function shownPoints(payload) {
+    var raw = [];
+    if (payload && Array.isArray(payload.points)) raw = payload.points;
+    else if (payload && payload.point) raw = [payload.point];
+    return raw.filter(function (p) {
+      return p && isFinite(Number(p.lat)) && isFinite(Number(p.lng));
+    }).map(function (p) {
+      return {
+        lat: Number(p.lat), lng: Number(p.lng),
+        name: p.name || "", address: p.address || "",
+        region: !!p.region, note: p.note || ""
+      };
+    });
+  }
+
   function show(payload) {
     var segs = (payload && payload.segments) || [];
     var dataKey = (payload && payload.dataKey) || "";
+    var points = shownPoints(payload);
 
     // 归属跟着会话走。同一批数据重绘（切 tab/改宽度）也要更新，所以放在
     // "同 dataKey 直接复用"之前 —— 两个会话理论上 dataKey 不同，但别赌。
@@ -2317,7 +2356,7 @@
         if (dataKey && dataKey === st.dataKey && st.segs.length === segs.length) {
           resize();
           // 再点同一条聊天按钮时，抽屉重建会连同标记 DOM 一起替换。
-          if (st.point && (!PINS.length || PINS[0].el.parentNode !== pinHost())) {
+          if (st.points.length && (!PINS.length || PINS[0].el.parentNode !== pinHost())) {
             drawAll();
             fitAll();
           }
@@ -2333,8 +2372,9 @@
 
         st.dataKey = dataKey;
         st.segs = segs;
-        st.point = payload.point || null;
+        st.points = points;
         st.active = -1;
+        st.activePoint = -1;
         // 换一批数据（切版本/重新规划）→ 方案选择回到第一套。
         // 留着上一批的下标，新数据段数更少时会指向不存在的方案。
         st.activeOpt = [];
@@ -2342,7 +2382,7 @@
         st.seq += 1;
 
         drawAll();
-        if (segs.length || st.point) fitAll();
+        if (segs.length || st.points.length) fitAll();
 
         // 蓝点在后台补，不抢视野。
         // **空路线时定位失败不提示**：面板本来就是空的，一条"定位不可用"只会被
@@ -2389,6 +2429,7 @@
     show: show,
 
     focusSegment: focusSegment,
+    focusPoint: focusPoint,
     focusStep: focusStep,
     selectOption: selectOption,
     showAll: showAll,
@@ -2447,9 +2488,10 @@
       st.dataKey = "";
       st.conv = "";
       st.segs = [];
-      st.point = null;
+      st.points = [];
       st.lines = [];
       st.active = -1;
+      st.activePoint = -1;
       st.activeOpt = [];
       clearPins();
       st.seq += 1;

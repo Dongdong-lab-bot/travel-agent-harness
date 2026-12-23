@@ -47,6 +47,24 @@ def test_reordered_branch_requires_close_coordinates():
     assert not hm._evidence(hotel, dict(offer, location=None), "深圳")
 
 
+def test_booking_bilingual_name_is_matched_when_coordinates_agree():
+    """Booking 店名常把英文和中文拼在一起：坐标 ≤120m 且中文名是子串就认。"""
+    poi = dict(
+        POI,
+        name="深圳福田CBD市民中心亚朵酒店",
+        location={"lat": 22.547425, "lng": 114.067442},
+    )
+    row = dict(
+        ROW,
+        name="Atour Hotel Shenzhen Futian CBD Civic Center深圳福田CBD市民中心亚朵酒店",
+        location={"lat": 22.5474, "lng": 114.0674},
+    )
+    assert hm._evidence(poi, row, "深圳") == "名称包含且坐标相近"
+    # 坐标不一致（>120m）仍不能被名字包含带过去
+    far = dict(row, location={"lat": 22.56, "lng": 114.09})
+    assert hm._evidence(poi, far, "深圳") is None
+
+
 @pytest.mark.parametrize("change", [
     {"location": {"lat": 22.56, "lng": 114.09}},
     {"name": "深圳福田华强南希尔顿欢朋酒店"},
@@ -89,6 +107,7 @@ def test_nearby_price_tool_only_returns_confirmed_rows(monkeypatch):
     args = ("深圳", "22.544638,114.091156", "2026-12-29", "2026-12-31")
     data = json.loads(hm.search_nearby_prices(*args))
     assert data["matched_count"] == 1 and data["nights"] == 2
+    assert "address" in data["note"] and "具体地址" in data["note"]
     first, other = data["results"]
     assert first["quote"]["total_price_cny"] == 1100
     assert first["quote"]["source"] == "Trip.com"
@@ -101,3 +120,68 @@ def test_nearby_price_tool_only_returns_confirmed_rows(monkeypatch):
 
 def test_restaurant_inside_hotel_is_not_lodging():
     assert not hm.maps._stay_type("观景餐厅·深圳福田华强北希尔顿欢朋酒店", "酒店宾馆:星级酒店")
+
+
+def test_same_name_far_becomes_reference_price_not_quote():
+    """同名但坐标相距太远：不冒充本店核验价，作为参考价采纳。"""
+    poi = {"name": "茂名温德姆至尊酒店", "city": "茂名市",
+           "location": {"lat": 21.65407, "lng": 110.94310}}
+    row = {"name": "茂名温德姆至尊酒店", "hotel_id": "4131889",
+           "location": {"lat": 21.392, "lng": 110.5618},
+           "price_per_night_cny": 500, "total_price_cny": 1000}
+    hm._bind([poi], prices(row), "茂名")
+    assert "quote" not in poi
+    ref = poi["reference_price"]
+    assert ref["price_per_night_cny"] == 500 and ref["total_price_cny"] == 1000
+    assert ref["hotel_id"] == "4131889" and ref["distance_meters"] > 40000
+    assert "参考" in ref["reason"] and "同名" in ref["reason"]
+    assert poi["status"] == "已找到同名参考价"
+
+    # 同名且坐标相近 → 走核验价，不再额外挂参考价
+    near = dict(ROW, name=POI["name"])
+    tip = POI.copy()
+    hm._bind([tip], prices(near), "深圳")
+    assert tip["quote"]["total_price_cny"] == 1100 and "reference_price" not in tip
+
+
+def test_nearby_prices_meal_info_and_require(monkeypatch):
+    """提到餐饮标注是/否/不确定（未知），明确要餐食只保留“是”。"""
+    monkeypatch.setattr(hm.live_price, "_china_today", lambda: date(2026, 12, 20))
+    a = {"name": "海景酒店", "address": "某路1号", "city": "深圳市",
+         "location": {"lat": 22.54, "lng": 114.05}, "distance_meters": 100}
+    b = {"name": "无价酒店", "address": "某路2号", "city": "深圳市",
+         "location": {"lat": 22.541, "lng": 114.05}, "distance_meters": 200}
+    monkeypatch.setattr(hm.maps, "search_nearby", lambda *a_, **kw: json.dumps({
+        "results": [dict(a), dict(b)], "auto_extend": False}))
+    row = {"name": "海景酒店", "location": {"lat": 22.54, "lng": 114.05},
+           "price_per_night_cny": 300, "total_price_cny": 600, "hotel_id": "111",
+           "currency": "CNY"}
+    bk = json.dumps({"hotels": [row], "is_live": True, "currency": "CNY",
+                     "fetched_at": "2026-12-20T10:00", "source_url": "https://example.org",
+                     "fallback": True})
+    monkeypatch.setattr(hm.live_price, "_stayapi_fallback_json", lambda *a_, **kw: (bk, None))
+
+    def forbid_trip(*_a, **_k):
+        raise AssertionError("餐食路径应直接走 Booking 以拿到 hotel_id")
+    monkeypatch.setattr(hm.live_price, "_hotel_search", forbid_trip)
+    calls = []
+    def fake_meal(hid, checkin, checkout, adults=2, rooms=1):
+        calls.append(hid)
+        return "yes" if hid == "111" else "no"
+    monkeypatch.setattr(hm._stayapi, "hotel_meal_status", fake_meal)
+
+    args = ("深圳", "22.544638,114.091156", "2026-12-29", "2026-12-31")
+    data = json.loads(hm.search_nearby_prices(*args, meal="info"))
+    assert data["meal_mode"] == "info" and data["table_stage"] == "quoted"
+    first, second = data["results"]
+    assert first["meal"] == "yes" and first["quote"]["source"] == "Booking.com"
+    assert first["quote"]["hotel_id"] == "111"
+    assert second["meal"] == "unknown" and "quote" not in second
+    assert calls == ["111"]
+
+    data2 = json.loads(hm.search_nearby_prices(*args, meal="require"))
+    assert data2["meal_filtered"] is True and data2["filtered_out"] == 1
+    assert [r["name"] for r in data2["results"]] == ["海景酒店"]
+    assert "只保留 meal=yes" in data2["note"]
+
+    assert "error" in json.loads(hm.search_nearby_prices(*args, meal="bogus"))

@@ -29,6 +29,8 @@
   var routeVer = {};
   // message_id -> {no, total}：行程版本表，用来挂「查看流程」按钮。
   var planVer = {};
+  // message_id -> {no, total}：附近住宿表格版本表，用来挂「查看住宿」按钮。
+  var stayVer = {};
 
   var TOOL_LABEL = {
     search: "搜索网页",
@@ -36,6 +38,7 @@
     plan_itinerary: "排行程",
     estimate_budget: "算预算",
     search_hotels: "找酒店",
+    search_nearby: "找附近",
     search_nearby_prices: "核对附近住宿报价",
     find_stay: "找住宿",
     flight_deals: "查机票",
@@ -143,8 +146,11 @@
     applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
     var routeVers = applyVersions(pack.route_versions || []);
     applyPlanVersions(pack.itinerary_versions || []);
+    applyStayVersions(pack.stay_versions || []);
     (pack.artifacts || (pack.artifacts = {})).itinerary_versions =
       pack.itinerary_versions || [];
+    (pack.artifacts || (pack.artifacts = {})).stay_versions =
+      pack.stay_versions || [];
     renderMessages();
     scrollBottom(true);
 
@@ -205,7 +211,8 @@
     list = list || [];
     var total = list.length;
     list.forEach(function (v) {
-      routeVer[v.message_id] = { no: v.no, total: total, point: v.is_point };
+      routeVer[v.message_id] = { no: v.no, total: total, point: v.is_point,
+                                 pointCount: Number(v.point_count) || 0 };
     });
     return list;
   }
@@ -217,6 +224,17 @@
     var total = list.length;
     list.forEach(function (v) {
       planVer[v.message_id] = { no: v.no, total: total };
+    });
+    return list;
+  }
+
+  /** 灌住宿表格版本表，用来给气泡挂「查看住宿」按钮（与路线/流程同一套机制）。 */
+  function applyStayVersions(list) {
+    stayVer = {};
+    list = list || [];
+    var total = list.length;
+    list.forEach(function (v) {
+      stayVer[v.message_id] = { no: v.no, total: total };
     });
     return list;
   }
@@ -250,8 +268,11 @@
     applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
     var vers = applyVersions(pack.route_versions || []);
     applyPlanVersions(pack.itinerary_versions || []);
+    applyStayVersions(pack.stay_versions || []);
     (pack.artifacts || (pack.artifacts = {})).itinerary_versions =
       pack.itinerary_versions || [];
+    (pack.artifacts || (pack.artifacts = {})).stay_versions =
+      pack.stay_versions || [];
     renderMessages();
     await window.Tabs.load(convId, vers, pack.artifacts);
   }
@@ -337,7 +358,7 @@
     }
 
     return '<div class="bubble-bot"><div class="body">' + body + "</div>" +
-      routeCtaHtml(m) + planCtaHtml(m) + metaBar(m) + "</div>";
+      routeCtaHtml(m) + planCtaHtml(m) + stayCtaHtml(m) + metaBar(m) + "</div>";
   }
 
   /**
@@ -351,7 +372,7 @@
     var v = routeVer[m.id];
     if (!v) return "";
     var head = v.no > 1 ? "路线已更新" : "路线已生成";
-    if (v.point) head = "位置已标记";
+    if (v.point) head = v.pointCount > 1 ? "位置已标记（" + v.pointCount + " 处）" : "位置已标记";
     var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
     return '<div class="route-cta"><button type="button" data-route="' + esc(m.id) + '">' +
       // 箭头用实体：源文件必须能存成 cp936（中文 cmd 里不乱码），
@@ -371,6 +392,17 @@
     var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
     return '<div class="route-cta plan-cta"><button type="button" data-plan="' + esc(m.id) + '">' +
       head + "，查看流程" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
+      "</button></div>";
+  }
+
+  /** 气泡下的「查看住宿」：与「查看路线 / 查看流程」同一套机制，挂到住宿选项卡。 */
+  function stayCtaHtml(m) {
+    var v = stayVer[m.id];
+    if (!v) return "";
+    var head = v.no > 1 ? "住宿已更新" : "住宿已生成";
+    var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
+    return '<div class="route-cta stay-cta"><button type="button" data-stay="' + esc(m.id) + '">' +
+      head + "，查看住宿" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
       "</button></div>";
   }
 
@@ -823,6 +855,13 @@
       el.addEventListener("click", function () {
         window.App.openPanel();
         window.Tabs.showPlanVersion(el.dataset.plan);
+      });
+    });
+    // 「查看住宿」：先推面板再切到那一版住宿表格。
+    $$("[data-stay]", root).forEach(function (el) {
+      el.addEventListener("click", function () {
+        window.App.openPanel();
+        window.Tabs.showStayVersion(el.dataset.stay);
       });
     });
   }

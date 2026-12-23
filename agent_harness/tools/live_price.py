@@ -815,6 +815,7 @@ def _stayapi_fallback_json(
     min_price: int,
     max_price: int,
     reason: str,
+    max_pages: int = 1,
 ) -> tuple[str | None, str | None]:
     """Trip.com 没查到有价酒店时的 StayAPI（Booking.com）兜底。
 
@@ -833,6 +834,7 @@ def _stayapi_fallback_json(
             limit=limit,
             min_price=min_price,
             max_price=max_price,
+            max_pages=max_pages,
         )
     except Exception as exc:  # noqa: BLE001 —— 兜底永远不能把主路径错误盖成崩溃
         return None, f"{type(exc).__name__}: {exc}"[:200]

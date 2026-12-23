@@ -1,5 +1,5 @@
 /**
- * 右侧选项卡：流程 / 路线 / 图片 / 预算 / 来源。
+ * 右侧选项卡：流程 / 路线 / 住宿 / 图片 / 预算 / 来源。
  *
  * 数据全部来自 `artifacts` 表（契约 4.4）——**不重放 SSE**。这样刷新页面、
  * 换设备打开同一个对话，选项卡里的内容完全一致；重放 SSE 则要按事件顺序
@@ -15,8 +15,8 @@
   var esc = window.App.esc;
   var placeName = window.App.placeName;
 
-  var TABS = ["flow", "route", "photos", "budget", "sources"];
-  var loaded = {};        // kind -> 完整产物；photos / routes 是**数组**
+  var TABS = ["flow", "route", "stays", "photos", "budget", "sources"];
+  var loaded = {};        // kind -> 完整产物；photos / routes / lodgings 是**数组**
   var currentConv = null;
   var currentSources = null;   // {message_id, items}
   var lastAssistantId = null;
@@ -29,6 +29,11 @@
   var lastRouteKey = "";       // 浮层是否需要重绘
   var lastSegs = [];           // 当前这批分段：班次晚到时按索引回填卡片
   var loadSeq = 0;             // 并发 load 守卫：后发的那次为准
+
+  /* 住宿表格：当前渲染的行（地址链接按下标对应地图标记）与「从住宿页点地址
+     跳到地图并放大」的临时视图。stayFocus 非空时路线页画的是这批酒店点。 */
+  var currentStayRows = [];
+  var stayFocus = null;
 
   /* 每段当前选中的方案号（`{段下标: 方案下标}`）。卡片上的里程、换乘、逐步骤
      都跟着它走；地图走 ``RouteMap.selectOption``。
@@ -48,6 +53,10 @@
      ``planViewMid`` 语义同 ``viewMid``：空串 = 最新一版。 */
   var planVersions = [];
   var planViewMid = "";
+
+  /* 住宿表格版本：一次提问（含附近搜索/报价）= 一版，与路线、行程互不影响。 */
+  var stayVersions = [];
+  var stayViewMid = "";
 
   var MODE_CN = {
     driving: "驾车", walking: "步行", transit: "公交",
@@ -241,6 +250,7 @@
 
   function setTab(name) {
     if (TABS.indexOf(name) < 0) name = "flow";
+    if (name !== "route") stayFocus = null;
     S.tab = name;
     $$("#tabs button").forEach(function (b) {
       b.classList.toggle("on", b.dataset.tab === name);
@@ -261,6 +271,10 @@
     viewMid = "";
     planVersions = [];
     planViewMid = "";
+    stayVersions = [];
+    stayViewMid = "";
+    stayFocus = null;
+    currentStayRows = [];
     // 方案选择跟着这一批数据走：换会话后旧下标可能指向不存在的方案
     optBySeg = {};
     loadSeq += 1;
@@ -293,10 +307,13 @@
     // 打开会话 / 新一轮跑完 → 回到最新一版（回看旧版只是临时视图，不是状态）
     viewMid = "";
     planViewMid = "";
+    stayViewMid = "";
+    stayFocus = null;
 
     if (prefetched) {
       routeVersions = seed || [];
       planVersions = prefetched.itinerary_versions || [];
+      stayVersions = prefetched.stay_versions || [];
       loaded = {};
       var latestFull = prefetched.latest || {};
       Object.keys(latestFull).forEach(function (kind) {
@@ -304,6 +321,7 @@
       });
       loaded.photos = prefetched.photos || [];
       loaded.routes = prefetched.routes || [];
+      loaded.lodgings = prefetched.lodgings || [];
       updateDots(prefetched.list || []);
       renderTab();
       return;
@@ -366,6 +384,11 @@
     var pvers = await loadPlanVersions(convId);
     if (seq !== loadSeq) return;
     planVersions = pvers;
+    loaded.lodgings = await loadLodgingBatch(convId, seq);
+    if (seq !== loadSeq) return;
+    var svers = await loadStayVersions(convId);
+    if (seq !== loadSeq) return;
+    stayVersions = svers;
 
     updateDots(items);
     renderTab();
@@ -466,7 +489,81 @@
 
     loaded.routes = routes;
     lastRouteKey = "";
+    stayFocus = null;
     setTab("route");     // 内部 renderRouteLayer()，读的就是刚换上去的这一批
+  }
+
+  // ------------------------------------------------------------ 住宿表格（版本 + 数据）
+
+  /** 取某一版「附近住宿」产物（同一消息里可能有附近搜索 + 报价两条）。 */
+  async function loadLodgingBatch(convId, seq, wantMid) {
+    var list;
+    try {
+      list = (await api("/conversations/" + convId + "/artifacts?kind=lodging")).items || [];
+    } catch (e) {
+      return [];
+    }
+    if (seq !== loadSeq || !list.length) return [];
+    var mid = wantMid || list[0].message_id || "";
+    var group = list.filter(function (a) { return (a.message_id || "") === mid; });
+    group = group.slice(-MAX_ROUTE_ARTS).reverse();
+    var full = await Promise.all(
+      group.map(function (a) {
+        return api("/artifacts/" + a.id).catch(function () { return null; });
+      })
+    );
+    if (seq !== loadSeq) return [];
+    return full.filter(Boolean);
+  }
+
+  async function loadStayVersions(convId) {
+    if (!convId) {
+      stayVersions = [];
+      return [];
+    }
+    try {
+      var data = await api("/conversations/" + convId + "/stay_versions");
+      var items = data.items || [];
+      if (convId === currentConv) stayVersions = items;
+      return items;
+    } catch (e) {
+      if (convId === currentConv) stayVersions = [];
+      return [];
+    }
+  }
+
+  /** 某条消息对应第几版住宿表格。找不到就 null。 */
+  function stayVersionOf(mid) {
+    var want = String(mid || "");
+    for (var i = 0; i < stayVersions.length; i++) {
+      if (String(stayVersions[i].message_id) === want) {
+        return { no: stayVersions[i].no, total: stayVersions.length, index: i };
+      }
+    }
+    return null;
+  }
+
+  /** 正在看的住宿表格是第几版。stayViewMid 为空 = 最新一版。 */
+  function currentStayVersion() {
+    if (stayViewMid) return stayVersionOf(stayViewMid);
+    if (!stayVersions.length) return null;
+    var last = stayVersions.length - 1;
+    return { no: stayVersions[last].no, total: stayVersions.length, index: last };
+  }
+
+  /** 切到某一版住宿表格（气泡下的「查看住宿」按钮、住宿页版本条都走这里）。 */
+  async function showStayVersion(mid) {
+    var convId = currentConv;
+    if (!convId) return;
+    if (!stayVersions.length) await loadStayVersions(convId);
+    var v = stayVersionOf(mid);
+    if (!v) return;
+    var seq = ++loadSeq;
+    stayViewMid = String(mid || "");
+    var arts = await loadLodgingBatch(convId, seq, stayViewMid);
+    if (seq !== loadSeq) return;
+    loaded.lodgings = arts;
+    setTab("stays");
   }
 
   /**
@@ -570,6 +667,7 @@
       photos: "photos",
       budget: "budget",
       flow: "itinerary",
+      stays: "lodging",
     };
 
     var routes = loaded.routes || [];
@@ -617,6 +715,7 @@
     if (mapMode) { renderRouteLayer(); return; }
 
     if (name === "flow") { body.innerHTML = renderFlow(); bindFlow(); }
+    else if (name === "stays") { body.innerHTML = renderStays(); bindStays(); }
     else if (name === "photos") body.innerHTML = renderPhotos();
     else if (name === "budget") body.innerHTML = renderBudget();
     else if (name === "sources") renderSourcesTab();
@@ -892,22 +991,50 @@
   }
 
   function renderRouteLayer() {
-    var segs = routeSegments();
-    // 同轮有实际路线时优先展示路线；重复标记则取最后一次成功的结果。
-    var point = null;
-    if (!segs.length) (loaded.routes || []).forEach(function (art) {
+    var segs = stayFocus ? [] : routeSegments();
+    // 同轮有实际路线时优先展示路线；否则展示这一批里所有位置标记
+    // （单点产物 mode="point"，多点产物 mode="points"，多轮单独调用也会合并）。
+    var points = [];
+    if (stayFocus) {
+      // 从住宿表格点地址进来：显示这批酒店的全部标记，并放大到被点的那家
+      points = stayFocus.points.map(function (pt) {
+        return { lat: pt.lat, lng: pt.lng, name: pt.name, address: pt.address, artId: "stay" };
+      });
+    } else if (!segs.length) (loaded.routes || []).forEach(function (art) {
       var p = art && art.payload;
-      if (p && p.mode === "point" && validLoc(p.location)) {
-        point = { lat: p.location.lat, lng: p.location.lng, name: p.name,
-                  address: p.address, artId: art.id };
-      }
+      if (!p) return;
+      var add = function (it) {
+        if (!it || !validLoc(it.location)) return;
+        points.push({
+          lat: it.location.lat, lng: it.location.lng,
+          name: it.name || "", address: it.address || "",
+          region: !!it.region, note: it.note || "", artId: art.id
+        });
+      };
+      if (p.mode === "point") add(p);
+      else if (p.mode === "points" && Array.isArray(p.points)) p.points.forEach(add);
     });
+    if (points.length > 1) {
+      var seenPts = {};
+      points = points.filter(function (pt) {
+        var k = q5(pt.lat) + "," + q5(pt.lng) + "|" + pt.name;
+        if (seenPts[k]) return false;
+        seenPts[k] = true;
+        return true;
+      });
+    }
     lastSegs = segs;
     // 版本号进 dataKey：切版本时哪怕分段一模一样也得重绘 —— 选中态、班次缓存
     // 都挂在这一批上，沿用上一批会画出"第 2 版的样子、第 1 版的高亮"。
-    var dataKey = (viewMid || "latest") + "@" + (segs.length
+    var dataKey = stayFocus
+      ? ("stayfocus@" + stayFocus.key)
+      : (viewMid || "latest") + "@" + (segs.length
       ? segs.map(function (s) { return s.artId + "@" + s.key; }).join("|")
-      : point ? "point@" + point.artId : "empty");
+      : points.length
+        ? "points@" + points.map(function (pt) {
+            return pt.artId + ":" + q5(pt.lat) + "," + q5(pt.lng);
+          }).join("|")
+        : "empty");
 
     if (window.RouteMap) {
       window.RouteMap.onStatus(routeStatus);
@@ -923,7 +1050,7 @@
       // 重绘 = 换了一批分段（换版本 / 重新规划）：旧方案下标可能越界
       optBySeg = {};
       var prevSnap = (($("#route-sheet") || {}).dataset || {}).snap || "half";
-      overlay.innerHTML = routeOverlayHtml(segs, point);
+      overlay.innerHTML = routeOverlayHtml(segs, points, !!stayFocus);
       var fresh = $("#route-sheet");
       if (fresh && segs.length) fresh.dataset.snap = prevSnap;
       bindRouteOverlay();
@@ -935,30 +1062,63 @@
     if (window.RouteMap) {
       window.RouteMap.setBottomInset(sheet ? sheet.offsetHeight : 260);
       // conv 只用于几何归属：服务端据此在删会话时把对应的折线一起清掉
-      window.RouteMap.show({
+      var shown = window.RouteMap.show({
         segments: segs,
-        point: point,
+        points: points,
+        point: points.length === 1 ? points[0] : null,
         dataKey: dataKey,
         city: routeCity(),
         conv: currentConv || ""
       });
+      if (stayFocus && shown && typeof shown.then === "function") {
+        var wantPoint = stayFocus.index;
+        shown.then(function () {
+          if (stayFocus && stayFocus.index === wantPoint && window.RouteMap) {
+            window.RouteMap.focusPoint(wantPoint);
+          }
+        });
+      }
     }
   }
 
-  function routeOverlayHtml(segs, point) {
+  function routeOverlayHtml(segs, points, hideVer) {
+    points = points || [];
+    var marked = points.length > 0;
     var bar = '<div class="route-bar">' +
-      '<button type="button" data-act="all" title="' + (point ? "回到标记位置" : "全览整条路线") + '" aria-label="全览">全览</button>' +
+      '<button type="button" data-act="all" title="' +
+      (marked ? (points.length > 1 ? "查看全部标记" : "回到标记位置") : "全览整条路线") +
+      '" aria-label="全览">全览</button>' +
       '<button type="button" data-act="me" title="回到我的位置" aria-label="定位">定位</button>' +
       '<button type="button" data-act="pick" title="在地图上指定我的位置" aria-label="设位置">设位置</button>' +
       "</div>";
     var status = '<div class="route-status" id="route-status" hidden></div>';
 
-    if (point) {
-      return bar + '<div id="route-sheet" data-snap="peek" class="point-sheet">' +
-        '<div class="grab"></div>' + verBarHtml() +
-        '<div class="route-sum"><b>' + esc(point.name) + '</b></div>' +
-        '<div class="point-address">' + esc(point.address || (point.lat + ", " + point.lng)) +
-        '</div></div>' + status;
+    if (marked) {
+      var snap = points.length > 1 ? "half" : "peek";
+      var body;
+      if (points.length === 1) {
+        var p = points[0];
+        body = '<div class="route-sum"><b>' + esc(p.name) + '</b></div>' +
+          '<div class="point-address">' +
+          esc(p.address || (p.lat + ", " + p.lng)) +
+          (p.region ? '<div class="point-note">' + esc(p.note || "区中心代表点，不是行政区边界") + '</div>' : "") +
+          '</div>';
+      } else {
+        var items = points.map(function (pt, i) {
+          var title = pt.name || ("位置 " + (i + 1));
+          return '<button type="button" class="point-item" data-point="' + i + '"' +
+            ' aria-label="定位到 ' + esc(title) + '" title="点击定位并放大">' +
+            '<span class="point-no">' + (i + 1) + '</span>' +
+            '<div class="point-info"><b>' + esc(title) + '</b>' +
+            '<div class="point-addr">' + esc(pt.address || (pt.lat + ", " + pt.lng)) + '</div>' +
+            (pt.region ? '<div class="point-note">' + esc(pt.note || "区中心代表点，不是行政区边界") + '</div>' : "") +
+            '</div></button>';
+        }).join("");
+        body = '<div class="route-sum"><b>已标记 ' + points.length + ' 处</b></div>' +
+          '<div class="point-address"><div class="point-list">' + items + '</div></div>';
+      }
+      return bar + '<div id="route-sheet" data-snap="' + snap + '" class="point-sheet">' +
+        '<div class="grab"></div>' + (hideVer ? "" : verBarHtml()) + body + '</div>' + status;
     }
 
     if (!segs.length) {
@@ -967,7 +1127,7 @@
       var emptySnap = routeVersions.length > 1 ? "half" : "peek";
       return bar +
         '<div id="route-sheet" data-snap="' + emptySnap + '" class="is-empty">' +
-        '<div class="grab"></div>' + verBarHtml() +
+        '<div class="grab"></div>' + (hideVer ? "" : verBarHtml()) +
         '<div class="route-sum"><b>这一段对话还没有路线</b>' +
         '<span>说一句「从酒店到机场怎么走」</span></div></div>' +
         status;
@@ -1417,6 +1577,16 @@
         toggleSeg(Number(card.dataset.seg));
       });
     }
+    // 位置卡片：点一条 = 选中它 + 地图跳到那个点并放大（和路线卡点分段同原理）
+    $$("#route-overlay .point-item").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var i = Number(btn.dataset.point);
+        $$("#route-overlay .point-item").forEach(function (b) {
+          b.classList.toggle("on", b === btn);
+        });
+        if (window.RouteMap) window.RouteMap.focusPoint(i);
+      });
+    });
     var allSegsBtn = $("#route-overlay .seg-all");
     if (allSegsBtn) allSegsBtn.addEventListener("click", showAllSegs);
     $$("#route-overlay [data-act]").forEach(function (btn) {
@@ -1912,6 +2082,175 @@
     });
   }
 
+  // ------------------------------------------------------------ 住宿表格
+
+  function fmtStayDistance(v) {
+    var n = Number(v);
+    if (!isFinite(n)) return "—";
+    if (n < 1000) return Math.round(n) + " 米";
+    return (n / 1000).toFixed(1) + " 公里";
+  }
+
+  /** 当前这一版里信息最全的住宿产物：同一轮先搜索再报价时，优先取报价那条。 */
+  function currentStayArt() {
+    var arts = Array.isArray(loaded.lodgings) ? loaded.lodgings : [];
+    for (var i = arts.length - 1; i >= 0; i--) {
+      var p = arts[i] && arts[i].payload;
+      if (p && (p.table_stage === "quoted" || "matched_count" in p)) return arts[i];
+    }
+    for (var k = arts.length - 1; k >= 0; k--) {
+      var q = arts[k] && arts[k].payload;
+      if (q && Array.isArray(q.results) && q.results.length) return arts[k];
+    }
+    return null;
+  }
+
+  function stayVerBarHtml() {
+    var total = stayVersions.length;
+    if (total < 2) return "";
+    var cur = currentStayVersion();
+    var no = cur ? cur.no : 1;
+    return '<div class="ver-bar flow-ver stay-ver">' +
+      '<button type="button" data-stay-ver="-1" aria-label="上一版"' +
+      (no <= 1 ? " disabled" : "") + ">&#8249;</button>" +
+      "<span>第 " + no + " 版 / 共 " + total + " 版</span>" +
+      '<button type="button" data-stay-ver="1" aria-label="下一版"' +
+      (no >= total ? " disabled" : "") + ">&#8250;</button>" +
+      "</div>";
+  }
+
+  function stayPriceCell(row) {
+    var q = row.quote || null;
+    var ref = row.reference_price || null;
+    var info = q || ref;
+    if (!info || !(info.price_per_night_cny || info.total_price_cny)) {
+      return '<span class="stay-none">未找到</span>';
+    }
+    var nightly = info.price_per_night_cny;
+    var total = info.total_price_cny;
+    var html = '<div class="stay-price"><b>￥' + esc(nightly || total) + "</b>" +
+      (nightly ? '<span class="stay-price-unit">/晚</span>' : "") +
+      (nightly && total ? '<div class="stay-price-sub">全程 ￥' + esc(total) + "</div>" : "") +
+      "</div>";
+    if (ref) {
+      html += '<span class="stay-badge" title="' + esc(ref.reason || "同名门店参考价") +
+        '">参考价</span>';
+    }
+    return html;
+  }
+
+  function stayMealCell(row) {
+    if (row.meal === "yes") return '<span class="stay-meal yes">是</span>';
+    if (row.meal === "no") return '<span class="stay-meal no">否</span>';
+    return '<span class="stay-meal unknown">不确定</span>';
+  }
+
+  function renderStays() {
+    var bar = stayVerBarHtml();
+    var art = currentStayArt();
+    var p = art && art.payload;
+    if (!p || !Array.isArray(p.results) || !p.results.length) {
+      currentStayRows = [];
+      return bar + empty("这一段对话还没有附近住宿表格。问一句附近的酒店，这里会列出来。");
+    }
+    var rows = p.results.filter(function (r) { return r && typeof r === "object"; });
+    currentStayRows = rows;
+    var priced = p.table_stage === "quoted" || ("matched_count" in p) ||
+      rows.some(function (r) { return r.quote || r.reference_price || r.status; });
+    if (!rows.length && !priced) {
+      return bar + empty("这一段对话还没有附近住宿表格。问一句附近的酒店，这里会列出来。");
+    }
+    var mealOn = p.meal_mode === "info" || p.meal_mode === "require" ||
+      rows.some(function (r) { return r.meal; });
+    var mealOnly = p.meal_mode === "require" || p.meal_filtered === true;
+    var title = priced ? "用户住宿要求" : "附近酒店";
+    var centerName = (p.center && p.center.name) || "";
+    var sub = [];
+    if (centerName) sub.push("中心：" + centerName);
+    sub.push("共 " + rows.length + " 家");
+    if (p.radius_meters) sub.push("直线 " + fmtStayDistance(p.radius_meters) + "内");
+    if (priced && p.checkin && p.checkout) {
+      sub.push(p.checkin + " 至 " + p.checkout + (p.nights ? "（" + p.nights + " 晚）" : ""));
+    }
+    if (mealOnly) sub.push("已筛选：提供餐食");
+
+    var head = "<tr><th>酒店</th><th>地址</th><th>直线距离</th>" +
+      (priced ? "<th>价格</th>" : "") +
+      (mealOn ? "<th>是否提供</th>" : "") + "</tr>";
+    var body = rows.map(function (r, i) {
+      var addr = r.address
+        ? (validLoc(r.location)
+            ? '<a href="#" class="stay-addr" data-stay-idx="' + i +
+              '" title="在地图上查看并放大">' + esc(r.address) + "</a>"
+            : esc(r.address))
+        : '<span class="stay-none">—</span>';
+      return "<tr>" +
+        '<td class="stay-name-cell"><span class="stay-name">' + esc(r.name || ("酒店 " + (i + 1))) + "</span></td>" +
+        "<td>" + addr + "</td>" +
+        '<td class="stay-dist">' + esc(fmtStayDistance(r.distance_meters)) + "</td>" +
+        (priced ? "<td>" + stayPriceCell(r) + "</td>" : "") +
+        (mealOn ? "<td>" + stayMealCell(r) + "</td>" : "") +
+        "</tr>";
+    }).join("");
+
+    var tableHtml = rows.length
+      ? '<div class="stay-table-wrap"><table class="stay-table">' +
+        "<thead>" + head + "</thead><tbody>" + body + "</tbody></table></div>"
+      : '<div class="stay-empty">按你的餐食要求筛选后，附近没有查到提供餐食的酒店。</div>';
+    return bar +
+      '<div class="stay-card">' +
+      '<div class="stay-head"><h4>' + esc(title) + "</h4>" +
+      '<span class="stay-sub">' + esc(sub.join(" · ")) + "</span></div>" +
+      tableHtml +
+      "</div>" +
+      '<div class="stay-foot">价格可能与实际到店询问价格不同，仅供参考；最终以预订页为准。</div>';
+  }
+
+  function bindStays() {
+    $$(".stay-ver [data-stay-ver]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var cur = currentStayVersion();
+        if (!cur) return;
+        var idx = cur.index + Number(btn.dataset.stayVer);
+        if (idx < 0 || idx >= stayVersions.length) return;
+        showStayVersion(stayVersions[idx].message_id);
+      });
+    });
+    $$("#tab-body .stay-addr").forEach(function (a) {
+      a.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        focusStayOnMap(Number(a.dataset.stayIdx));
+      });
+    });
+  }
+
+  /** 点住宿表格里的地址：把这一版酒店全部标到地图上，并放大到被点的那家。 */
+  function focusStayOnMap(idx) {
+    var rows = currentStayRows || [];
+    var points = [];
+    var focusIdx = -1;
+    rows.forEach(function (r, i) {
+      if (!r || !validLoc(r.location)) return;
+      if (i === idx) focusIdx = points.length;
+      points.push({
+        lat: r.location.lat, lng: r.location.lng,
+        name: r.name || ("酒店 " + (i + 1)), address: r.address || "",
+      });
+    });
+    if (focusIdx < 0) return;
+    var target = points[focusIdx];
+    stayFocus = {
+      points: points,
+      index: focusIdx,
+      key: (stayViewMid || "latest") + "@" + points.length + "@" +
+        q5(target.lat) + "," + q5(target.lng),
+    };
+    setTab("route");
+    $$("#route-overlay .point-item").forEach(function (b) {
+      b.classList.toggle("on", b.dataset.point === String(focusIdx));
+    });
+  }
+
   // ------------------------------------------------------------ 来源
 
   function latestAssistantMessage() {
@@ -1983,7 +2322,11 @@
 
   function init() {
     $$("#tabs button").forEach(function (b) {
-      b.addEventListener("click", function () { setTab(b.dataset.tab); });
+      b.addEventListener("click", function () {
+        // 手动点选项卡 = 退出「从住宿地址跳来」的临时标记视图
+        stayFocus = null;
+        setTab(b.dataset.tab);
+      });
     });
     window.addEventListener("DOMContentLoaded", function () { setTab("flow"); });
   }
@@ -2000,6 +2343,9 @@
     loadPlanVersions: loadPlanVersions,
     showPlanVersion: showPlanVersion,
     planVersionOf: planVersionOf,
+    loadStayVersions: loadStayVersions,
+    showStayVersion: showStayVersion,
+    stayVersionOf: stayVersionOf,
   };
 
   init();

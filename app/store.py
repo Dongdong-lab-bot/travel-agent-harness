@@ -38,6 +38,7 @@ __all__ = [
     "get_artifact",
     "list_route_versions",
     "list_itinerary_versions",
+    "list_stay_versions",
     "geometry_get",
     "geometry_put",
     "geometry_stats",
@@ -524,7 +525,12 @@ def list_route_versions(user_id: str, conversation_id: str) -> list[dict[str, An
     """
     rows = db.get_conn().execute(
         "SELECT a.message_id AS message_id,"
-        " SUM(CASE WHEN json_extract(a.payload_json, '$.mode') = 'point' THEN 0 ELSE 1 END) AS seg_count,"
+        " SUM(CASE WHEN json_extract(a.payload_json, '$.mode') IN ('point', 'points')"
+        "          THEN 0 ELSE 1 END) AS seg_count,"
+        " SUM(CASE WHEN json_extract(a.payload_json, '$.mode') = 'points'"
+        "          THEN COALESCE(json_array_length(json_extract(a.payload_json, '$.points')), 0)"
+        "          WHEN json_extract(a.payload_json, '$.mode') = 'point' THEN 1"
+        "          ELSE 0 END) AS point_count,"
         "       MIN(m.seq) AS seq, MIN(a.created_at) AS at"
         " FROM artifacts a"
         " JOIN conversations c ON c.id = a.conversation_id"
@@ -543,6 +549,39 @@ def list_route_versions(user_id: str, conversation_id: str) -> list[dict[str, An
             "no": no,
             "seg_count": int(row["seg_count"]),
             "is_point": row["seg_count"] == 0,
+            "point_count": int(row["point_count"] or 0),
+            "at": row["at"],
+        }
+        for no, row in enumerate(rows, start=1)
+    ]
+
+
+def list_stay_versions(
+    user_id: str, conversation_id: str
+) -> list[dict[str, Any]]:
+    """这条会话的「附近住宿表格」出现过几次，按发生顺序从 1 编号。
+
+    版本粒度与路线一致：一次提问（一条 assistant 消息）= 一版。同一轮里可能先
+    ``search_nearby`` 再 ``search_nearby_prices``，两条产物属于同一版。
+    """
+    rows = db.get_conn().execute(
+        "SELECT a.message_id AS message_id,"
+        "       COUNT(*) AS art_count,"
+        "       MIN(m.seq) AS seq, MIN(a.created_at) AS at"
+        " FROM artifacts a"
+        " JOIN conversations c ON c.id = a.conversation_id"
+        " LEFT JOIN messages m ON m.id = a.message_id"
+        " WHERE a.conversation_id = ? AND c.user_id = ? AND a.kind = 'lodging'"
+        "   AND a.message_id IS NOT NULL"
+        " GROUP BY a.message_id"
+        " ORDER BY seq ASC, at ASC",
+        (conversation_id, user_id),
+    ).fetchall()
+    return [
+        {
+            "message_id": row["message_id"],
+            "no": no,
+            "count": int(row["art_count"] or 0),
             "at": row["at"],
         }
         for no, row in enumerate(rows, start=1)

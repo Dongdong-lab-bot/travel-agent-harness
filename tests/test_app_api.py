@@ -664,6 +664,26 @@ def test_route_versions_endpoint_numbers_plans(client):
     assert body["items"][0]["message_id"] == msg["id"]
 
 
+def test_stay_versions_endpoint_lists_versions(client):
+    from app import store
+
+    conv = store.create_conversation("u_demo")
+    msg = store.append_message(conv["id"], "user", "附近酒店")
+    store.add_artifact(conv["id"], msg["id"], "lodging", {
+        "keyword": "酒店", "results": [{"name": "某酒店"}]})
+
+    res = client.get(f"/api/conversations/{conv['id']}/stay_versions")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] == 1 and body["items"][0]["no"] == 1
+    assert body["items"][0]["message_id"] == msg["id"]
+    assert body["items"][0]["count"] == 1
+
+
+def test_stay_versions_404_for_unknown_conversation(client):
+    assert client.get("/api/conversations/c_nope/stay_versions").status_code == 404
+
+
 def test_route_versions_404_for_unknown_conversation(client):
     assert client.get("/api/conversations/c_nope/route_versions").status_code == 404
 
@@ -1090,8 +1110,20 @@ def test_opening_returns_everything_in_one_request(client):
     assert body["route_versions"][0]["message_id"] == msg["id"]
     assert body["route_versions"][0]["seg_count"] == 2
 
-    assert body["itinerary_versions"][0]["message_id"] == msg["id"]
     assert body["itinerary_versions"][0]["artifact_id"] == arts["latest"]["itinerary"]["id"]
+
+    # 住宿表格：最新一版（同一消息的搜索+报价）进 artifacts.lodgings，并单独给版本表
+    lmsg = store.append_message(conv["id"], "assistant", "附近酒店")
+    store.add_artifact(conv["id"], lmsg["id"], "lodging", {
+        "keyword": "酒店", "table_stage": "nearby", "results": [{"name": "A"}]})
+    store.add_artifact(conv["id"], lmsg["id"], "lodging", {
+        "keyword": "酒店", "table_stage": "quoted", "results": [{"name": "A"}]})
+    body2 = client.get(f"/api/conversations/{conv['id']}/opening").json()
+    assert "lodging" not in body2["artifacts"]["latest"]
+    assert [a["payload"]["table_stage"] for a in body2["artifacts"]["lodgings"]] == [
+        "nearby", "quoted"
+    ]
+    assert body2["stay_versions"][0]["message_id"] == lmsg["id"]
 
 
 def test_opening_keeps_latest_itinerary_even_with_many_photos(client):

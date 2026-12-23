@@ -733,3 +733,30 @@ def test_loading_skeleton_is_styled():
     assert ".open-skeleton" in CSS
     assert "@keyframes sk-shimmer" in CSS
     assert "prefers-reduced-motion" in CSS
+
+
+def test_stay_tab_table_versions_and_map_focus_are_wired():
+    """住宿选项卡：路线与图片之间、表格两阶段/餐食列/版本条/地址跳地图/气泡按钮。"""
+    html = (ROOT / "webapp" / "index.html").read_text(encoding="utf-8")
+    route_at = html.index('data-tab="route"')
+    stays_at = html.index('data-tab="stays"')
+    photos_at = html.index('data-tab="photos"')
+    assert route_at < stays_at < photos_at
+    assert ">住宿</button>" in html
+
+    assert '"flow", "route", "stays", "photos"' in TABS
+    assert "function renderStays()" in TABS and "function bindStays()" in TABS
+    assert "附近酒店" in TABS and "用户住宿要求" in TABS
+    assert "是否提供" in TABS and "不确定" in TABS and "参考价" in TABS
+    assert "未找到" in TABS
+    assert "价格可能与实际到店询问价格不同" in TABS
+    assert 'data-stay-idx="' in TABS and "focusStayOnMap" in TABS
+    assert "RouteMap.focusPoint" in TABS and "stayFocus" in TABS
+    assert "stayVerBarHtml" in TABS and "showStayVersion" in TABS
+    assert "stay_versions" in TABS and "loaded.lodgings" in TABS
+
+    assert "查看住宿" in CHAT_SRC and 'data-stay="' in CHAT_SRC
+    assert "applyStayVersions" in CHAT_SRC and "showStayVersion" in CHAT_SRC
+
+    css = (ROOT / "webapp" / "style.css").read_text(encoding="utf-8")
+    assert ".stay-card" in css and ".stay-table" in css and ".stay-foot" in css

@@ -768,10 +768,12 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         - ``conversation``：同 ``GET /api/conversations/{id}``（含 messages、running）；
         - ``route_versions``：同 ``/route_versions`` 的 items；
         - ``itinerary_versions``：同 ``/itinerary_versions`` 的 items；
+        - ``stay_versions``：同 ``/stay_versions`` 的 items；
         - ``artifacts.list``：元数据列表（右侧"有内容"的小圆点用）；
-        - ``artifacts.latest``：非 route/photos 的各 kind 最新一条完整产物；
+        - ``artifacts.latest``：非 route/photos/lodging 的各 kind 最新一条完整产物；
         - ``artifacts.photos``：最多 12 条 photos 完整产物（聊天区图带 + 相册共用）；
-        - ``artifacts.routes``：最新一批路线完整产物（按消息分组、按调用顺序）。
+        - ``artifacts.routes``：最新一批路线完整产物（按消息分组、按调用顺序）；
+        - ``artifacts.lodgings``：最新一批附近住宿表格产物（同轮可能含搜索+报价两条）。
 
         旧接口一个都不删：切换版本、重新规划、发完消息后的刷新仍走它们。
         """
@@ -787,13 +789,14 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         versions = store.list_route_versions(uid, conversation_id)
         plan_versions = store.list_itinerary_versions(uid, conversation_id)
+        stay_vers = store.list_stay_versions(uid, conversation_id)
 
         items = store.list_artifacts(uid, conversation_id)
         # 每种只取最新一条的完整内容：一堆历史行程全拉下来既慢又没用
         latest_meta: dict[str, dict[str, Any]] = {}
         for a in items:
             kind = a.get("kind")
-            if kind and kind not in ("route", "photos") and kind not in latest_meta:
+            if kind and kind not in ("route", "photos", "lodging") and kind not in latest_meta:
                 latest_meta[kind] = a
 
         photo_meta = store.list_artifacts(uid, conversation_id, kind="photos")[
@@ -809,11 +812,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             # 列表是 created_at DESC；取最后 N 条（=最早的那几段）再反转成调用顺序
             routes_meta = group[-_OPENING_MAX_ROUTE_ARTS:][::-1]
 
+        # 附近住宿表格同样单独按 kind 查：最新一版（同一消息）的搜索 + 报价产物
+        lodging_meta = store.list_artifacts(uid, conversation_id, kind="lodging")
+        lodgings_meta: list[dict[str, Any]] = []
+        if lodging_meta:
+            mid = lodging_meta[0].get("message_id") or ""
+            group = [a for a in lodging_meta if (a.get("message_id") or "") == mid]
+            lodgings_meta = group[-_OPENING_MAX_ROUTE_ARTS:][::-1]
+
         latest_plan_id = plan_versions[-1]["artifact_id"] if plan_versions else ""
         wanted = (
             [a["id"] for a in latest_meta.values()]
             + [a["id"] for a in photo_meta]
             + [a["id"] for a in routes_meta]
+            + [a["id"] for a in lodgings_meta]
             + ([latest_plan_id] if latest_plan_id else [])
         )
         full = store.get_artifacts_many(uid, wanted)
@@ -830,11 +842,13 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             "conversation": conv,
             "route_versions": versions,
             "itinerary_versions": plan_versions,
+            "stay_versions": stay_vers,
             "artifacts": {
                 "list": items,
                 "latest": latest_payload,
                 "photos": [full[a["id"]] for a in photo_meta if a["id"] in full],
                 "routes": [full[a["id"]] for a in routes_meta if a["id"] in full],
+                "lodgings": [full[a["id"]] for a in lodgings_meta if a["id"] in full],
             },
         }
 
@@ -980,13 +994,29 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         """这条会话的路线版本：一次规划 = 一版，按发生顺序从 1 编号。
 
-        只给元数据（``message_id`` / ``no`` / ``seg_count`` / ``is_point`` / ``at``）。
+        只给元数据（``message_id`` / ``no`` / ``seg_count`` / ``is_point`` /
+        ``point_count`` / ``at``）。``point_count`` 是这一版标了几处位置（单点
+        ``mode=point`` 记 1，多点 ``mode=points`` 记 ``points`` 长度，路线记 0）。
         具体那一版的路线仍然走 ``/artifacts?kind=route``，前端按 ``message_id``
         筛 —— 版本内容本来就是 append-only 的产物，这里不需要再存一份。
         """
         if not store.get_conversation(uid, conversation_id):
             raise HTTPException(status_code=404, detail="not_found")
         items = store.list_route_versions(uid, conversation_id)
+        return {"items": items, "total": len(items)}
+
+    @app.get("/api/conversations/{conversation_id}/stay_versions")
+    async def stay_versions(
+        conversation_id: str, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        """这条会话的附近住宿表格版本：一次提问 = 一版，按发生顺序从 1 编号。
+
+        只给元数据（``message_id`` / ``no`` / ``count`` / ``at``）；具体那一版的
+        表格走 ``/artifacts?kind=lodging``，前端按 ``message_id`` 筛。
+        """
+        if not store.get_conversation(uid, conversation_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        items = store.list_stay_versions(uid, conversation_id)
         return {"items": items, "total": len(items)}
 
     @app.get("/api/conversations/{conversation_id}/itinerary_versions")

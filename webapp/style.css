@@ -708,6 +708,58 @@ body.lb-open { overflow: hidden; }
 }
 .flow-ver button:disabled { opacity: .32; cursor: default; }
 
+/* ---------------- 住宿表格（与流程卡片、地图抽屉同一套观感） ---------------- */
+
+.stay-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.stay-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 8px; padding: 11px 12px 9px;
+}
+.stay-head h4 { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink); }
+.stay-sub { font-size: 11.5px; color: var(--muted); text-align: right; line-height: 1.5; }
+.stay-table-wrap { overflow-x: auto; }
+.stay-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.stay-table th {
+  text-align: left; white-space: nowrap;
+  padding: 7px 12px; font-size: 11.5px; font-weight: 600; color: var(--muted);
+  background: #f8fafc; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+}
+.stay-table td {
+  padding: 9px 12px; vertical-align: top; color: var(--ink);
+  border-bottom: 1px solid #eef2f7;
+}
+.stay-table tbody tr:last-child td { border-bottom: 0; }
+.stay-table tbody tr:hover { background: #f8fbff; }
+.stay-name { font-weight: 600; }
+.stay-addr { color: var(--brand); text-decoration: none; cursor: pointer; }
+.stay-addr:hover { text-decoration: underline; }
+.stay-addr:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 4px; }
+.stay-dist { white-space: nowrap; color: var(--ink-2); font-size: 12.5px; }
+.stay-price b { font-weight: 600; }
+.stay-price-unit, .stay-price-sub { font-size: 11.5px; color: var(--muted); }
+.stay-price-sub { margin-top: 1px; white-space: nowrap; }
+.stay-badge {
+  display: inline-block; margin-left: 4px; padding: 0 6px;
+  border-radius: 999px; background: var(--brand-soft); color: var(--brand);
+  font-size: 11px; line-height: 1.7; white-space: nowrap;
+}
+.stay-none { color: var(--muted); }
+.stay-empty { padding: 10px 12px 14px; font-size: 12.5px; color: var(--muted); border-top: 1px solid var(--line); }
+.stay-meal { font-size: 12.5px; white-space: nowrap; }
+.stay-meal.yes { color: var(--ok); font-weight: 600; }
+.stay-meal.no { color: var(--ink-2); }
+.stay-meal.unknown { color: var(--warn); }
+.stay-foot {
+  margin-top: 10px; padding: 0 2px;
+  font-size: 12px; color: var(--muted); line-height: 1.6;
+}
+.route-cta.stay-cta { margin-top: 6px; }
+
 /* ---------------- 路线地图（面板铺满 + 底部抽屉） ---------------- */
 
 #route-map {
@@ -825,6 +877,24 @@ body.lb-open { overflow: hidden; }
 #route-sheet[data-snap="peek"] { height: 96px; }
 #route-sheet.point-sheet[data-snap="peek"] { height: 132px; max-height: 42%; }
 #route-sheet .point-address { padding: 0 14px 10px; font-size: 13px; color: var(--ink-2); overflow-y: auto; }
+#route-sheet .point-note { margin-top: 4px; font-size: 12px; color: var(--warn); line-height: 1.4; }
+#route-sheet .point-list { display: flex; flex-direction: column; gap: 8px; }
+#route-sheet .point-item {
+  display: flex; align-items: flex-start; gap: 8px; width: 100%;
+  margin: 0 -8px; padding: 6px 8px; border: 0; border-radius: 10px;
+  background: transparent; text-align: left; font: inherit; color: inherit; cursor: pointer;
+}
+#route-sheet .point-item:hover { background: var(--bg); }
+#route-sheet .point-item:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+#route-sheet .point-item.on { background: var(--brand-soft); }
+#route-sheet .point-no {
+  flex: 0 0 22px; width: 22px; height: 22px; border-radius: 50%;
+  display: grid; place-items: center; background: var(--brand); color: #fff;
+  font-size: 11.5px; font-weight: 700;
+}
+#route-sheet .point-info { min-width: 0; flex: 1 1 auto; }
+#route-sheet .point-info b { display: block; font-size: 13px; color: var(--ink); }
+#route-sheet .point-addr { font-size: 12px; color: var(--ink-2); line-height: 1.4; }
 #route-sheet[data-snap="half"] { height: 44%; }
 #route-sheet[data-snap="full"] { height: 82%; }
 /* free = 用户拖到哪儿就停在哪儿（内联 height 生效，上面三条不参与）。
@@ -1085,6 +1155,8 @@ body.lb-open { overflow: hidden; }
 }
 .route-stop.end { background: var(--accent); border-color: #fff; color: #fff; }
 .route-stop.start { background: var(--ok); border-color: #fff; color: #fff; }
+.route-stop.mark { background: var(--brand); border-color: #fff; color: #fff; }
+.route-stop.on { box-shadow: 0 0 0 4px var(--brand-soft), 0 1px 4px rgba(23, 32, 46, .3); }
 
 /* 地图上的标签层：和蓝点一样是 DOM，靠 transform 钉像素位置。
    为什么不用 BMapGL.Label：这版 SDK 的 removeOverlay 摘不掉 Label 的 div，

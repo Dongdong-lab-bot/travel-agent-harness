@@ -57,6 +57,7 @@ __all__ = [
     "lookup_booking_destination",
     "search_booking_hotels",
     "parse_booking_hotels",
+    "hotel_meal_status",
     "reset_state",
     "snapshot",
 ]
@@ -77,6 +78,8 @@ _RATE_UNTIL: dict[int, float] = {}
 _DEST_CACHE: dict[str, dict[str, Any]] = {}
 #: ``city|checkin|checkout|adults|rooms`` → (写入时间, raw payload 摘要)
 _ROWS_CACHE: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+#: ``hotel_id|checkin|checkout|adults|rooms`` → (写入时间, yes/no/unknown)
+_MEAL_CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 
 # ---------------------------------------------------------------------------
@@ -114,6 +117,7 @@ def reset_state() -> None:
     _RATE_UNTIL.clear()
     _DEST_CACHE.clear()
     _ROWS_CACHE.clear()
+    _MEAL_CACHE.clear()
 
 
 def snapshot() -> dict[str, Any]:
@@ -397,23 +401,30 @@ def parse_booking_hotels(
         if max_price > 0 and nightly > max_price:
             continue
         rating = item.get("rating") if isinstance(item.get("rating"), dict) else {}
-        rows.append(
-            {
-                "name": name,
-                "price_per_night_cny": nightly,
-                "total_price_cny": total,
-                "total_includes_taxes": None,
-                "free_cancellation": bool(item.get("free_cancellation")),
-                "hotel_id": str(item.get("hotel_id") or ""),
-                "booking_url": search_url,
-                "address": str(item.get("address") or ""),
-                "star_rating": item.get("star_rating"),
-                "guest_rating": rating.get("score"),
-                "review_count": rating.get("review_count"),
-                "room_name": str(item.get("room_name") or ""),
-                "currency": "CNY",
-            }
-        )
+        try:
+            row_lat = float(item.get("latitude"))
+            row_lng = float(item.get("longitude"))
+        except (TypeError, ValueError):
+            row_lat = row_lng = None
+        row: dict[str, Any] = {
+            "name": name,
+            "price_per_night_cny": nightly,
+            "total_price_cny": total,
+            "total_includes_taxes": None,
+            "free_cancellation": bool(item.get("free_cancellation")),
+            "hotel_id": str(item.get("hotel_id") or ""),
+            "booking_url": search_url,
+            "address": str(item.get("address") or ""),
+            "star_rating": item.get("star_rating"),
+            "guest_rating": rating.get("score"),
+            "review_count": rating.get("review_count"),
+            "room_name": str(item.get("room_name") or ""),
+            "currency": "CNY",
+        }
+        # Booking 搜索结果自带经纬度：留给 hotel_match 做坐标核验与参考价距离。
+        if row_lat is not None and row_lng is not None:
+            row["location"] = {"lat": row_lat, "lng": row_lng}
+        rows.append(row)
 
     rows.sort(key=lambda row: (row["total_price_cny"], row["name"]))
     rows = rows[: max(1, int(limit or 5))]
@@ -423,9 +434,18 @@ def parse_booking_hotels(
 
 
 def _rows_cache_key(
-    city_key: str, checkin: str, checkout: str, adults: int, rooms: int
+    city_key: str,
+    checkin: str,
+    checkout: str,
+    adults: int,
+    rooms: int,
+    max_pages: int = 1,
+    page_size: int = 100,
 ) -> str:
-    return f"{city_key}|{checkin}|{checkout}|{adults}|{rooms}"
+    return (
+        f"{city_key}|{checkin}|{checkout}|{adults}|{rooms}"
+        f"|{int(max_pages)}|{int(page_size)}"
+    )
 
 
 def _fetch_booking_rows(
@@ -434,10 +454,22 @@ def _fetch_booking_rows(
     checkout: str,
     adults: int,
     rooms: int,
+    max_pages: int = 1,
+    page_size: int = 100,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """解析目的地并搜一次 Booking，返回缓存友好的原始结果（不按 limit 截断）。"""
+    """解析目的地并向 Booking 搜索，返回缓存友好的原始结果（不按 limit 截断）。
+
+    Booking 搜索默认每页只给 25 家（深圳某日共 477 家 / 20 页）：只读第一页
+    会漏掉绝大多数酒店，导致附近的店永远「未找到」。这里显式带
+    ``rows_per_page``（最大 100）并按 ``pagination.has_next_page`` 翻页，
+    ``max_pages`` 由调用方决定查几页（普通兜底 1 页；附近核验最多 5 页）。
+    """
     city_key = _norm_place(city)
-    cache_key = _rows_cache_key(city_key, checkin, checkout, adults, rooms)
+    pages = clamp_int(max_pages, 1, 10, 1)
+    size = clamp_int(page_size, 1, 100, 100)
+    cache_key = _rows_cache_key(
+        city_key, checkin, checkout, adults, rooms, pages, size
+    )
     now = time.time()
     hit = _ROWS_CACHE.get(cache_key)
     if hit is not None:
@@ -451,31 +483,56 @@ def _fetch_booking_rows(
     if error is not None or dest is None:
         return None, error or "destination not found"
 
-    params = {
-        "dest_id": str(dest["dest_id"]),
-        "dest_type": "CITY",
-        "checkin": checkin,
-        "checkout": checkout,
-        "adults": int(adults),
-        "rooms": int(rooms),
-        "children": 0,
-        "market": "cn",
-        "language": "zh-cn",
-        "currency": "CNY",
-    }
-    payload, error = _request("/v1/booking/search", params)
-    if error is not None:
-        return None, error
-    if not isinstance(payload, dict):
-        return None, "StayAPI hotel search returned invalid payload"
+    raw_hotels: list[Any] = []
+    search_url = ""
+    retrieved_at: Any = None
+    pages_fetched = 0
+    for page in range(pages):
+        params = {
+            "dest_id": str(dest["dest_id"]),
+            "dest_type": "CITY",
+            "checkin": checkin,
+            "checkout": checkout,
+            "adults": int(adults),
+            "rooms": int(rooms),
+            "children": 0,
+            "market": "cn",
+            "language": "zh-cn",
+            "currency": "CNY",
+            "rows_per_page": size,
+            "offset": page * size,
+        }
+        payload, error = _request("/v1/booking/search", params)
+        if error is not None:
+            if page == 0:
+                return None, error
+            break  # 已有前几页：翻页失败不丢整批，按已拿到的候选核验
+        if not isinstance(payload, dict):
+            if page == 0:
+                return None, "StayAPI hotel search returned invalid payload"
+            break
 
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    raw_hotels = data.get("hotels") if isinstance(data.get("hotels"), list) else []
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        hotels = data.get("hotels") if isinstance(data.get("hotels"), list) else []
+        if not raw_hotels:
+            search_url = str(data.get("search_url") or payload.get("url") or "")
+            retrieved_at = payload.get("retrieved_at")
+        raw_hotels.extend(hotels)
+        pages_fetched += 1
+        pagination = (
+            data.get("pagination")
+            if isinstance(data.get("pagination"), dict)
+            else {}
+        )
+        if not hotels or not pagination.get("has_next_page"):
+            break
+
     result = {
         "dest": dest,
-        "search_url": str(data.get("search_url") or payload.get("url") or ""),
+        "search_url": search_url,
         "raw_hotels": raw_hotels,
-        "retrieved_at": payload.get("retrieved_at"),
+        "retrieved_at": retrieved_at,
+        "pages_fetched": pages_fetched,
     }
     _ROWS_CACHE[cache_key] = (now, result)
     _ROWS_CACHE.move_to_end(cache_key)
@@ -493,6 +550,7 @@ def search_booking_hotels(
     limit: int = 5,
     min_price: int = 0,
     max_price: int = 0,
+    max_pages: int = 1,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Booking 实时公开价（供 ``search_live_hotels`` 兜底）。
 
@@ -512,13 +570,14 @@ def search_booking_hotels(
 
     pax = clamp_int(adults, 1, 9, 2)
     room_count = clamp_int(rooms, 1, 5, 1)
-    # 对外展示上限由 search_live_hotels 控制；核对分店时需要整页候选。
-    lim = clamp_int(limit, 1, 200, 5)
+    # 对外展示上限由 search_live_hotels 控制；核对分店时需要整城候选（最多 500 家）。
+    lim = clamp_int(limit, 1, 500, 5)
     low = max(0, clamp_int(min_price, 0, 100000, 0))
     high = max(0, clamp_int(max_price, 0, 100000, 0))
 
     fetched, error = _fetch_booking_rows(
-        city, start.isoformat(), end.isoformat(), pax, room_count
+        city, start.isoformat(), end.isoformat(), pax, room_count,
+        max_pages=max_pages, page_size=100,
     )
     if error is not None or fetched is None:
         return None, error or "StayAPI search failed"
@@ -546,3 +605,60 @@ def search_booking_hotels(
         "max_price": high,
         "retrieved_at": fetched.get("retrieved_at") or "",
     }, None
+
+
+def hotel_meal_status(
+    hotel_id: str,
+    checkin: str,
+    checkout: str,
+    adults: int = 2,
+    rooms: int = 1,
+) -> str:
+    """查某家 Booking 酒店在所查日期是否查到含餐房价。
+
+    返回 ``"yes"``（存在含早餐的房价方案）/ ``"no"``（查到房价但全部不含早）/
+    ``"unknown"``（无酒店 id、接口失败、无房价或字段缺失，不能下结论）。
+
+    实测字段：``/v1/booking/hotel/rooms`` 的 ``data.rates[].breakfast_included``
+    （bool）与 ``mealplan``；一次查询约 1 个 credit，按酒店+日期缓存 5 分钟。
+    """
+    hid = str(hotel_id or "").strip()
+    if not hid.isdigit():
+        return "unknown"
+    pax = clamp_int(adults, 1, 9, 2)
+    room_count = clamp_int(rooms, 1, 5, 1)
+    cache_key = f"{hid}|{checkin}|{checkout}|{pax}|{room_count}"
+    now = time.time()
+    cached = _MEAL_CACHE.get(cache_key)
+    if cached and now - cached[0] < _RESULT_TTL_S:
+        return cached[1]
+    params = {
+        "hotel_id": hid,
+        "adults": pax,
+        "rooms": room_count,
+        "children": 0,
+        "checkin": str(checkin),
+        "checkout": str(checkout),
+        "market": "cn",
+        "country_market": "cn",
+        "language": "zh-cn",
+        "currency": "CNY",
+    }
+    payload, error = _request("/v1/booking/hotel/rooms", params)
+    status = "unknown"
+    if error is None and isinstance(payload, dict):
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        rates = data.get("rates")
+        if isinstance(rates, list) and rates:
+            flags = [
+                bool(r.get("breakfast_included"))
+                for r in rates
+                if isinstance(r, dict) and r.get("breakfast_included") is not None
+            ]
+            if flags:
+                status = "yes" if any(flags) else "no"
+    if status != "unknown":
+        _MEAL_CACHE[cache_key] = (now, status)
+        while len(_MEAL_CACHE) > _MAX_CACHE_ENTRIES:
+            _MEAL_CACHE.popitem(last=False)
+    return status

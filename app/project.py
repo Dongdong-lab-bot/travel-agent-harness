@@ -37,6 +37,9 @@ TOOL_KIND = {
     "estimate_budget": "budget",
     "search_hotels": "stays",
     "find_stay": "stays",
+    # 附近住宿表格：搜索结果和报价结果都进「住宿」选项卡
+    "search_nearby": "lodging",
+    "search_nearby_prices": "lodging",
     "flight_deals": "flights",
     "search_train": "trains",
     "spot_photos": "photos",
@@ -137,19 +140,71 @@ def artifact_from_tool(
         return None
     if not isinstance(payload, (dict, list)) or not payload:
         return None
-    if tool == "mark_location" and (
-        not isinstance(payload, dict) or payload.get("mode") != "point"
-        or not payload.get("location") or payload.get("error")
-    ):
-        return None
+    if tool == "mark_location":
+        # 单点沿用 mode="point"（历史产物同形状）；多点用 mode="points" + points 数组
+        if not isinstance(payload, dict) or payload.get("error"):
+            return None
+        mode = payload.get("mode")
+        if mode == "point":
+            if not payload.get("location"):
+                return None
+        elif mode == "points":
+            pts = payload.get("points")
+            if (
+                not isinstance(pts, list)
+                or not pts
+                or not all(
+                    isinstance(item, dict) and item.get("location") for item in pts
+                )
+            ):
+                return None
+        else:
+            return None
+
+    if tool == "search_nearby":
+        # 只有住宿类附近搜索才进「住宿」表格；公园/餐厅等普通附近搜索不建产物
+        lodging_kw = {"住宿", "酒店", "民宿", "宾馆", "青年旅舍", "公寓"}
+        if (
+            not isinstance(payload, dict)
+            or payload.get("keyword") not in lodging_kw
+            or not isinstance(payload.get("results"), list)
+            or not payload.get("results")
+        ):
+            return None
+    if tool == "search_nearby_prices":
+        if (
+            not isinstance(payload, dict)
+            or payload.get("error")
+            or not isinstance(payload.get("results"), list)
+            or (
+                not payload.get("results")
+                and payload.get("table_stage") != "quoted"
+            )
+        ):
+            return None
 
     title = ""
     if isinstance(payload, dict):
+        if kind == "lodging" and isinstance(payload.get("results"), list):
+            title = ("住宿报价" if payload.get("table_stage") == "quoted" else "附近酒店")
+            title += f"（{len(payload['results'])} 家）"
         for key in ("destination", "city", "area", "name", "title"):
+            if title:
+                break
             value = payload.get(key)
             if isinstance(value, str) and value.strip():
                 title = value.strip()[:60]
                 break
+        if (
+            not title
+            and tool == "mark_location"
+            and payload.get("mode") == "points"
+        ):
+            pts = payload.get("points") or []
+            first = str((pts[0] or {}).get("name") or "").strip() if pts else ""
+            title = (
+                f"{first[:52]} 等{len(pts)}处" if first else f"{len(pts)} 处位置"
+            )
         # 公交路线本该带 ``geometry_key``（P8：折线随产物落库，地图按键取）。
         # 没有就说明旁路没落成 —— payload 超过 1 MB、写库失败、或工具没接 sink。
         # **只写进产物，不回传模型**：模型已经读过这份 JSON，多一个字段只会

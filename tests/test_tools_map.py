@@ -46,6 +46,219 @@ def test_mark_location_rejects_missing_place_and_invalid_coordinates(monkeypatch
     assert "error" in json.loads(map_tools.mark_location("1.1,2.2"))
     assert json.loads(map_tools.mark_location("22.54,114.05"))["location"]["lng"] == 114.05
 
+
+def test_mark_location_marks_multiple_places_in_one_call(monkeypatch):
+    """一次调用标多个地点：去重保序、返回 mode=points，坐标各自独立。"""
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+    calls = []
+
+    def fake_end(place, kind, city):
+        calls.append(place)
+        return {
+            "name": place,
+            "address": "深圳" + place,
+            "location": {"lat": 22.5 + 0.01 * len(calls), "lng": 114.0},
+        }, None
+
+    monkeypatch.setattr(map_tools, "_resolve_end", fake_end)
+    data = json.loads(
+        map_tools.mark_location(places=["市民中心", "深圳湾公园", "市民中心"], city="深圳")
+    )
+    assert data["mode"] == "points" and data["count"] == 2
+    assert [p["name"] for p in data["points"]] == ["市民中心", "深圳湾公园"]
+    assert calls == ["市民中心", "深圳湾公园"]
+    assert "failed" not in data
+
+
+def test_mark_location_multi_reports_partial_failures_without_inventing(monkeypatch):
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+
+    def fake_end(place, kind, city):
+        if place == "不存在的地方":
+            return None, map_tools.err("MapError: not found", place=place)
+        return {"name": place, "location": {"lat": 22.54, "lng": 114.05}}, None
+
+    monkeypatch.setattr(map_tools, "_resolve_end", fake_end)
+    data = json.loads(
+        map_tools.mark_location(places=["市民中心", "不存在的地方"], city="深圳")
+    )
+    assert data["mode"] == "points" and data["count"] == 1
+    assert data["failed"] == [{"place": "不存在的地方", "error": "MapError: not found"}]
+    assert "不要编造" in data["note"]
+
+
+def test_mark_location_multi_limits_count(monkeypatch):
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+    data = json.loads(
+        map_tools.mark_location(places=[f"地点{i}" for i in range(11)], city="深圳")
+    )
+    assert "too many places" in data["error"]
+    assert data["max"] == map_tools.MAX_MARK_POINTS == 10
+
+
+def test_mark_location_region_uses_geocoder_center_not_poi(monkeypatch):
+    """行政区/区域走地理编码代表点，绝不用 POI 检索第一条（科技园/医院）代替。"""
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+    seen = {}
+
+    def fake_geocode(query):
+        seen["query"] = query
+        return {
+            "status": 0,
+            "result": {
+                "title": "福田区",
+                "address": "广东省深圳市福田区",
+                "location": {"lat": 22.520922, "lng": 114.055198},
+                "level": 2,
+                "deviation": 1000,
+                "ad_info": {"adcode": "440304"},
+            },
+        }, None
+
+    def no_poi(*args, **kwargs):
+        raise AssertionError("region must not use POI search")
+
+    monkeypatch.setattr(_geo, "geocode", fake_geocode)
+    monkeypatch.setattr(_geo, "poi_search", no_poi)
+
+    data = json.loads(map_tools.mark_location("福田区", "深圳"))
+    assert seen["query"] == "深圳福田区"
+    assert data["mode"] == "point" and data["region"] is True
+    assert data["location"] == {"lat": 22.520922, "lng": 114.055198}
+    assert data["adcode"] == "440304" and data["deviation_m"] == 1000
+    assert "不是行政区边界" in data["note"]
+
+
+def test_mark_location_bare_region_requires_city(monkeypatch):
+    """光秃秃的区县名全国重名（南山区→鹤岗）：不猜，先要城市，且不调接口。"""
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+
+    def no_call(*args, **kwargs):
+        raise AssertionError("ambiguous region must not query any map API")
+
+    monkeypatch.setattr(_geo, "geocode", no_call)
+    monkeypatch.setattr(_geo, "poi_search", no_call)
+    data = json.loads(map_tools.mark_location("南山区"))
+    assert data["error"] == "MapError: region name is ambiguous (南山区)"
+    assert data["need_city"] is True
+
+    # 自带城市前缀的写法可以直接查，不能拼成「深圳北京朝阳区」
+    assert map_tools._region_query("北京朝阳区", "深圳") == ("北京朝阳区", "深圳")
+    assert map_tools._region_query("广东省", "深圳") == ("广东省", "")
+    assert map_tools._region_query("朝阳区", "北京") == ("北京朝阳区", "北京")
+    assert map_tools._region_query("北京朝阳区", "") == ("北京朝阳区", "")
+
+
+def test_mark_location_region_rejects_city_mismatch(monkeypatch):
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+    monkeypatch.setattr(
+        _geo,
+        "geocode",
+        lambda query: (
+            {"status": 0, "result": {
+                "title": "朝阳区", "address": "北京市朝阳区",
+                "location": {"lat": 39.92, "lng": 116.44},
+            }},
+            None,
+        ),
+    )
+    data = json.loads(map_tools.mark_location("朝阳区", "深圳"))
+    assert "could not locate" in data["error"]
+
+
+def test_mark_location_origin_coordinates_gives_straight_line_distance(monkeypatch):
+    """问「离我多远」：传 origin 坐标，返回球面直线距离，不是路线。"""
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+    monkeypatch.setattr(
+        map_tools,
+        "_resolve_end",
+        lambda place, kind, city: (
+            {"name": place, "location": {"lat": 22.54, "lng": 114.06}}, None
+        ),
+    )
+    data = json.loads(
+        map_tools.mark_location("市民中心", "深圳", origin="22.54,114.05")
+    )
+    assert data["mode"] == "point"
+    assert data["origin"]["resolved_by"] == "coordinates"
+    expected = map_tools._haversine_meters(22.54, 114.05, 22.54, 114.06)
+    assert data["distance_meters"] == pytest.approx(expected, abs=0.2)
+    assert "直线距离" in data["distance_note"] and "不是步行或驾车路程" in data["distance_note"]
+    assert not {"segments", "duration_minutes"} & data.keys()
+
+
+def test_mark_location_multi_with_origin_distances_each_point(monkeypatch):
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+    coords = {"近点": (22.54, 114.05), "远点": (22.55, 114.05)}
+    monkeypatch.setattr(
+        map_tools,
+        "_resolve_end",
+        lambda place, kind, city: (
+            {"name": place, "location": {"lat": coords[place][0], "lng": coords[place][1]}},
+            None,
+        ),
+    )
+    data = json.loads(
+        map_tools.mark_location(places=["近点", "远点"], city="深圳", origin="22.54,114.05")
+    )
+    assert [p["distance_meters"] for p in data["points"]] == [0.0, pytest.approx(1111.95, abs=2)]
+    assert data["origin"]["name"] == "我的位置"
+    assert "直线距离" in data["distance_note"]
+
+
+def test_mark_location_origin_place_name_is_resolved(monkeypatch):
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+
+    def fake_end(place, kind, city):
+        if place == "我的酒店":
+            return {"name": "我的酒店", "location": {"lat": 22.54, "lng": 114.05}}, None
+        return {"name": place, "location": {"lat": 22.54, "lng": 114.06}}, None
+
+    monkeypatch.setattr(map_tools, "_resolve_end", fake_end)
+    data = json.loads(
+        map_tools.mark_location("市民中心", "深圳", origin="我的酒店")
+    )
+    assert data["origin"]["name"] == "我的酒店"
+    assert data["distance_meters"] > 1000
+
+
+def test_mark_location_bad_origin_is_reported(monkeypatch):
+    monkeypatch.setattr(_geo, "has_any_key", lambda: True)
+
+    def fake_end(place, kind, city):
+        if place == "不存在的地方":
+            return None, map_tools.err("MapError: not found", place=place)
+        return {"name": place, "location": {"lat": 22.54, "lng": 114.06}}, None
+
+    monkeypatch.setattr(map_tools, "_resolve_end", fake_end)
+    data = json.loads(map_tools.mark_location("市民中心", "深圳", origin="不存在的地方"))
+    assert "not found" in data["error"] and data.get("place") == "不存在的地方"
+
+
+def test_frontend_point_cards_can_focus_and_zoom_each_marker():
+    """多点下方卡片可点击跳转到对应标记并放大（与路线分段同原理）。"""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    tabs = (root / "webapp" / "tabs.js").read_text(encoding="utf-8")
+    rm = (root / "webapp" / "route_map.js").read_text(encoding="utf-8")
+    css = (root / "webapp" / "style.css").read_text(encoding="utf-8")
+    assert 'class="point-item" data-point="' in tabs
+    assert "RouteMap.focusPoint(i)" in tabs
+    assert "function focusPoint(i)" in rm
+    assert "focusPoint: focusPoint" in rm
+    assert "st.activePoint = i" in rm
+    assert "centerOn(toPoint(p.lat, p.lng), NEAR_ZERO_ZOOM)" in rm
+    assert ".point-item.on" in css and ".route-stop.on" in css
+
+
+def test_non_admin_region_like_words_still_use_place_search():
+    """景区/商圈/小区不是行政区，不能被地理编码的「区中心」吞掉。"""
+    for word in ["宽窄巷子景区", "华强北商业区", "科技园区", "解放碑步行街", "深圳市民中心"]:
+        assert not map_tools._is_admin_region(word)
+    for word in ["福田区", "南山区", "婺源县", "粤海街道", "广东省", "都江堰市"]:
+        assert map_tools._is_admin_region(word)
+
 # ----------------------------------------------------------------------
 # 假对象
 # ----------------------------------------------------------------------
@@ -892,3 +1105,18 @@ def test_driving_route_has_no_geometry_key(monkeypatch, geom_sink):
     data = json.loads(map_tools.plan_route("30.630,104.142", "30.669,104.058"))
     assert "geometry_key" not in data
     assert geom_sink == []
+
+
+def test_mark_location_tool_registration_points_to_mark_location():
+    """装饰器必须挂在 mark_location 本身：曾错挂到 _resolve_origin，
+    模型按 schema 传 place/places 时直接 TypeError，地图永远标不上。"""
+    import inspect
+
+    from agent_harness.tools import build_default_registry
+
+    spec = build_default_registry().get("mark_location")
+    assert spec is not None
+    assert spec.func is map_tools.mark_location
+    params = inspect.signature(spec.func).parameters
+    assert set(spec.parameters["properties"]) <= set(params)
+    assert "raw" not in spec.parameters["properties"]

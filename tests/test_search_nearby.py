@@ -72,6 +72,8 @@ def test_general_stays_sort_across_types_and_exclude_housing(monkeypatch):
     assert data["max_distance_meters"] == 1000
     assert [r["stay_type"] for r in data["results"]] == ["公寓", "青年旅舍", "宾馆"]
     assert data["total_candidates"] == 4
+    assert data["results"][0]["address"] == "测试地址"
+    assert "address" in data["note"] and "具体地址" in data["note"]
     assert json.loads(search_nearby("民宿", *CENTER))["count"] == 1
     empty = json.loads(search_nearby("酒店", *CENTER))
     assert empty["results"] == [] and "fallback" not in empty

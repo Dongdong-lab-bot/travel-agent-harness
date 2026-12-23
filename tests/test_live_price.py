@@ -247,6 +247,8 @@ def test_prompt_and_descriptions_keep_nearby_poi_and_live_prices_separate():
     assert "未按离你的距离筛选" in prompt
     assert "禁止把地图店名和实时价金额合成一行" in prompt
     assert 'search_nearby(keyword="酒店")' in prompt
+    assert "每条结果同时写出工具返回的 `address` 作为具体地址" in prompt
+    assert "不能编造或补全门牌号" in prompt
 
     registry = build_default_registry()
     live_desc = registry.get("search_live_hotels").description
@@ -257,3 +259,35 @@ def test_prompt_and_descriptions_keep_nearby_poi_and_live_prices_separate():
     assert "search_live_hotels" in nearby_desc
     find_stay_desc = registry.get("find_stay").description
     assert "NO prices" in find_stay_desc
+
+    # 标位置：多点一次传入；行政区只用地理编码中心点、必须先有城市
+    assert "一次要标**多个**地点" in prompt
+    assert "行政区/区域" in prompt and "必须带上已知城市" in prompt
+    assert "不是行政区边界/范围" in prompt
+    mark_desc = registry.get("mark_location").description
+    assert "pass `places` (up to 10)" in mark_desc
+    assert "NOT its boundary" in mark_desc
+    assert "straight-line (great-circle) distance" in mark_desc
+
+    # 只在明确问位置时标点；问「离我多远」只给直线距离，不调路线
+    assert "只在用户明确要位置信息时才调用 `mark_location`" in prompt
+    assert "避免多开无谓的进程" in prompt
+    assert "`distance_meters`" in prompt and "**直线距离**" in prompt
+    assert '把用户当前位置坐标' in prompt and "放进 `origin`" in prompt
+
+
+def test_prompt_and_descriptions_cover_nearby_stay_table_and_meals():
+    """住宿表格两步走（先附近、询问后报价）、同名参考价与餐食列必须写进规则。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+    from agent_harness.tools import build_default_registry
+
+    assert "「住宿」选项卡的表格" in prompt
+    assert "询问是否需要查询这几家的" in prompt and "参考价" in prompt
+    assert "用户住宿要求" in prompt and "「价格」列" in prompt
+    assert "reference_price" in prompt and "可能是连锁店" in prompt
+    assert "可能是平台暂时没收录" in prompt and "价格可能与实际到店询问价格不同" in prompt
+    assert 'meal="info"' in prompt and 'meal="require"' in prompt
+    assert "「是否提供」列" in prompt and "不确定" in prompt
+
+    desc = build_default_registry().get("search_nearby_prices").description
+    assert "reference_price" in desc and "meal='info'" in desc and "meal='require'" in desc

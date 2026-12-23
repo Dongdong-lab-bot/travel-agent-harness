@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 from agent_harness.registry import tool
-from agent_harness.tools import live_price, map as maps
+from agent_harness.tools import _stayapi, live_price, map as maps
 from agent_harness.tools._http import err
 
 try:
@@ -50,6 +50,11 @@ def _evidence(poi, row, city):
                 return "名称主体一致且坐标相近"
             if any(x == y[i:] + y[:i] for i in range(1, len(y))):
                 return "品牌与分店顺序不同，坐标相近"
+        # Booking 店名常把英文名与中文名直接拼在一起（如
+        # "Atour Hotel ... Civic Center深圳福田CBD市民中心亚朵酒店"）：归一后
+        # 一方是另一方的连续子串、坐标已在 120m 内且数字串一致，可认定同店。
+        if min(len(a), len(b)) >= 6 and (a in b or b in a):
+            return "名称包含且坐标相近"
         return None
     # Booking 通常只有地址。必须有门牌号，商圈、街道或同楼都不能单独作证。
     addr, other = _norm(poi.get("address")), _norm(row.get("address"))
@@ -60,6 +65,20 @@ def _evidence(poi, row, city):
     return None
 
 
+def _same_name(poi, row, city):
+    """两家店名是否同名（忽略城市前缀、标点与繁简/大小写差异）。
+
+    只用于「同名但坐标相隔较远」的参考价判断，不能替代坐标核验。
+    """
+    if poi.get("city") and _norm(poi["city"]).removesuffix("市") != city:
+        return False
+    left, right = _norm(poi.get("name")), _norm(row.get("name"))
+    if not left or not right:
+        return False
+    a, b = (name.removeprefix(city + "市").removeprefix(city) for name in (left, right))
+    return bool(a) and len(a) >= 3 and a == b
+
+
 def _bind(results, prices, city):
     """任一方向有多个可能的门店都不绑定。只把已确认的报价交给模型。"""
     if prices.get("is_live") is not True or prices.get("currency") != "CNY" or prices.get("is_mock"):
@@ -67,6 +86,7 @@ def _bind(results, prices, city):
     rows = prices.get("hotels") or []
     candidates = {}
     reverse = {}
+    source = "Booking.com" if prices.get("fallback") else "Trip.com"
     for i, poi in enumerate(results):
         for j, row in enumerate(rows):
             if row.get("is_mock") or row.get("currency", "CNY") != "CNY":
@@ -89,20 +109,72 @@ def _bind(results, prices, city):
         poi["status"] = "已匹配"
         poi["quote"] = {
             "reason": reason, "platform_name": row["name"],
-            "source": "Booking.com" if prices.get("fallback") else "Trip.com",
+            "source": source,
             "fetched_at": prices["fetched_at"], "currency": "CNY",
             "booking_url": row.get("booking_url") or prices.get("source_url"),
             "price_per_night_cny": row.get("price_per_night_cny"),
             "total_price_cny": row.get("total_price_cny"),
             "total_includes_taxes": row.get("total_includes_taxes"),
+            "hotel_id": str(row.get("hotel_id") or ""),
         }
+
+    # 同名但坐标明显对不上的：可能是同品牌其他门店，采纳为**参考价**而非本店核验价
+    for i, poi in enumerate(results):
+        if poi.get("quote"):
+            continue
+        p_loc = poi.get("location") or {}
+        best = None
+        for j, row in enumerate(rows):
+            if row.get("is_mock") or row.get("currency", "CNY") != "CNY":
+                continue
+            if not _same_name(poi, row, city):
+                continue
+            if not any((row.get(k) or 0) > 0 for k in ("price_per_night_cny", "total_price_cny")):
+                continue
+            dist = None
+            loc = row.get("location")
+            if loc and p_loc:
+                try:
+                    dist = maps._haversine_meters(
+                        p_loc["lat"], p_loc["lng"], loc["lat"], loc["lng"]
+                    )
+                except (KeyError, TypeError, ValueError):
+                    dist = None
+                # 坐标很近却没通过核验（例如有歧义）：不能降级成参考价，避免认错店
+                if dist is not None and dist <= 120:
+                    continue
+            score = dist if dist is not None else 1e12
+            if best is None or score < best[0]:
+                best = (score, j, dist)
+        if best is None:
+            continue
+        _score, j, dist = best
+        row = rows[j]
+        poi["status"] = "已找到同名参考价"
+        ref = {
+            "reason": "同名但坐标相距较远，可能是同品牌其他门店，仅供参考",
+            "platform_name": row["name"],
+            "source": source,
+            "fetched_at": prices["fetched_at"], "currency": "CNY",
+            "booking_url": row.get("booking_url") or prices.get("source_url"),
+            "price_per_night_cny": row.get("price_per_night_cny"),
+            "total_price_cny": row.get("total_price_cny"),
+            "total_includes_taxes": row.get("total_includes_taxes"),
+            "hotel_id": str(row.get("hotel_id") or ""),
+        }
+        if dist is not None:
+            ref["distance_meters"] = round(dist, 1)
+        poi["reference_price"] = ref
 
 
 @tool(
     name="search_nearby_prices",
     description=(
         "查附近住宿的参考价，包括追问刚才附近几家多少钱。沿用同一中心、范围和类型，"
-        "日期不明先问。只可引用各条 quote，未匹配不得从整城结果补价。"
+        "日期不明先问。只可引用各条 quote（本店已核验）与 reference_price"
+        "（同名但坐标相距较远的参考价，可能是连锁分店），未匹配不得从整城结果补价。"
+        "用户提到餐饮时传 meal='info'（每店标注 meal：yes/no/unknown），"
+        "明确要求提供餐食/含早时传 meal='require'（只保留 meal=yes 的店）。"
     ),
     parameters={
         "type": "object",
@@ -116,12 +188,21 @@ def _bind(results, prices, city):
             "limit": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
             "adults": {"type": "integer", "default": 2},
             "rooms": {"type": "integer", "default": 1},
+            "meal": {
+                "type": "string",
+                "enum": ["none", "info", "require"],
+                "default": "none",
+                "description": (
+                    "餐食：none=不查（默认）；info=标注是否提供（yes/no/unknown）；"
+                    "require=只要提供餐食（meal=yes）的酒店"
+                ),
+            },
         },
         "required": ["city", "center", "checkin", "checkout"],
     },
 )
 def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radius=1000,
-                         limit=3, adults=2, rooms=1):
+                         limit=3, adults=2, rooms=1, meal="none"):
     city_key = _norm(city).removesuffix("市")
     if not city_key or city_key.isdigit() or not isinstance(center, str) or not center.strip():
         return err("请提供城市和附近检索的中心点。")
@@ -129,6 +210,9 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
         return err("请指定住宿类型。")
     if not (type(adults) is int and 1 <= adults <= 9 and type(rooms) is int and 1 <= rooms <= 5):
         return err("请核实人数及房间数。")
+    meal = str(meal or "none").strip().lower()
+    if meal not in ("none", "info", "require"):
+        return err("meal 参数只能是 none / info / require。")
     try:
         first = live_price._parse_date(checkin, "checkin")
         nights = (live_price._parse_date(checkout, "checkout") - first).days
@@ -156,25 +240,74 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
         return err("地图结果与查询城市不一致，请核实城市和中心点。")
     for poi in results:
         poi["status"] = "暂未查到对应报价"
-    prices = json.loads(live_price._hotel_search(city_key, checkin, checkout, adults, rooms, 200))
+
+    if meal != "none":
+        # 餐食状态要用 Booking 的 hotel_id 查 rooms 接口，所以这条路直接走 StayAPI
+        book_json, _ = live_price._stayapi_fallback_json(
+            city_key, city_id=None, checkin=checkin, checkout=checkout,
+            nights=nights, adults=adults, rooms=rooms, limit=500, min_price=0, max_price=0,
+            reason="meal_lookup", max_pages=5,
+        )
+        if book_json:
+            prices = json.loads(book_json)
+        else:
+            prices = json.loads(
+                live_price._hotel_search(city_key, checkin, checkout, adults, rooms, 200)
+            )
+    else:
+        prices = json.loads(
+            live_price._hotel_search(city_key, checkin, checkout, adults, rooms, 200)
+        )
     _bind(results, prices, city_key)
-    if prices.get("hotels") and not prices.get("fallback") and any("quote" not in p for p in results):
+    if meal == "none" and prices.get("hotels") and not prices.get("fallback") and any("quote" not in p for p in results):
         extra, _ = live_price._stayapi_fallback_json(
             city_key, city_id=prices.get("city_id"), checkin=checkin, checkout=checkout,
-            nights=nights, adults=adults, rooms=rooms, limit=200, min_price=0, max_price=0,
-            reason="unmatched_nearby",
+            nights=nights, adults=adults, rooms=rooms, limit=500, min_price=0, max_price=0,
+            reason="unmatched_nearby", max_pages=5,
         )
         if extra:
             _bind(results, json.loads(extra), city_key)
+
+    if meal != "none":
+        for poi in results:
+            info = poi.get("quote") or poi.get("reference_price") or {}
+            hid = str(info.get("hotel_id") or "")
+            if info.get("source") == "Booking.com" and hid.isdigit():
+                poi["meal"] = _stayapi.hotel_meal_status(
+                    hid, checkin, checkout, adults=adults, rooms=rooms
+                )
+            else:
+                poi["meal"] = "unknown"
+        if meal == "require":
+            kept = [p for p in results if p.get("meal") == "yes"]
+            nearby["meal_filtered"] = True
+            nearby["filtered_out"] = len(results) - len(kept)
+            nearby["results"] = kept
+            nearby["count"] = len(kept)
+            results = kept
+
     if prices.get("error"):
         for poi in results:
             poi["status"] = "本次报价查询失败"
+    note = (
+        "按直线距离列出，每条带 address 具体地址（为空则省略，不能编造）。"
+        "仅 quote 可报本店已核验的公开参考价，reference_price 是同名但坐标相距较远的参考价"
+        "（可能是连锁分店，必须说明参考性质，不能当成本店确认报价），"
+        "两者都没有就如实说可能是平台暂时没收录、没找到报价，不代表无房，禁止补价。"
+        "优先报 total_price_cny 全程总价，含税标记只适用于总价，不能说每晚展示价已含税。"
+    )
+    if meal != "none":
+        note += (
+            "每条的 meal 为是否提供餐食：yes=是、no=否、unknown=不确定，不能编造。"
+        )
+        if meal == "require":
+            note += "已按用户要求只保留 meal=yes 的酒店；没有剩余就如实说明没查到提供餐食的酒店。"
     nearby.update(
         checkin=checkin, checkout=checkout, adults=adults, rooms=rooms, nights=nights,
         matched_count=sum("quote" in p for p in results),
-        note="按直线距离列出。仅 quote 可报公开参考价，注明来源、时间、链接，以预订页为准。"
-             "优先报 total_price_cny 全程总价，含税标记只适用于总价，不能说每晚展示价已含税。"
-             "其余照写 status，不代表无房，禁止补价。"
-             + ("地图不保证覆盖整个范围。" if nearby["auto_extend"] else ""),
+        reference_count=sum("reference_price" in p for p in results),
+        table_stage="quoted",
+        meal_mode=meal,
+        note=note + ("地图不保证覆盖整个范围。" if nearby["auto_extend"] else ""),
     )
     return json.dumps(nearby, ensure_ascii=False)

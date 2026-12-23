@@ -813,6 +813,40 @@ def test_point_shares_route_history_without_creating_a_segment(appdb):
         (1, 1, False), (2, 0, True)
     ]
     assert versions[1]["message_id"] == second["id"]
+    assert versions[1]["point_count"] == 1
+
+
+def test_multiple_points_artifact_counts_markers_and_keeps_version_slot(appdb):
+    import json
+
+    from app.project import artifact_from_tool
+
+    payload = {
+        "mode": "points",
+        "count": 3,
+        "points": [
+            {"name": "市民中心", "location": {"lat": 22.54, "lng": 114.05}},
+            {"name": "深圳湾公园", "location": {"lat": 22.48, "lng": 113.94}},
+            {"name": "福田区", "location": {"lat": 22.52, "lng": 114.05}, "region": True},
+        ],
+    }
+    art = artifact_from_tool("mark_location", json.dumps(payload, ensure_ascii=False))
+    assert art is not None and art["kind"] == "route"
+    assert art["title"].startswith("市民中心") and "3处" in art["title"]
+
+    # 缺坐标的坏产物直接丢掉，不能画出一个空点列表
+    bad = {"mode": "points", "points": [{"name": "坏点", "location": {}}, {"name": "x"}]}
+    assert artifact_from_tool("mark_location", json.dumps(bad)) is None
+
+    conv = store.create_conversation("u_demo")
+    first = store.append_message(conv["id"], "assistant", "路线已生成")
+    _route_artifact(conv["id"], first["id"])
+    second = store.append_message(conv["id"], "assistant", "标好了")
+    store.add_artifact(conv["id"], second["id"], art["kind"], art["payload"])
+    versions = store.list_route_versions("u_demo", conv["id"])
+    assert [(v["no"], v["seg_count"], v["is_point"], v["point_count"]) for v in versions] == [
+        (1, 1, False, 0), (2, 0, True, 3)
+    ]
 
 
 def test_route_versions_number_plans_in_order(appdb):
@@ -995,3 +1029,39 @@ def test_shown_photos_seed_is_scoped_to_one_conversation(appdb):
     assert in_b == []
     # 不传 conversation_id 时保留"按用户"的旧口径（统计/兼容用）
     assert len(store.list_shown_photos(appdb.demo_user_id)) == 1
+
+
+def test_stay_versions_number_tables_and_only_accept_lodging_search(appdb):
+    import json
+
+    from app.project import artifact_from_tool
+
+    base = {"keyword": "酒店", "table_stage": "nearby",
+            "center": {"name": "茂名站", "location": {"lat": 21.65, "lng": 110.94}},
+            "radius_meters": 1000,
+            "results": [{"name": "维也纳", "address": "某路1号",
+                         "location": {"lat": 21.648, "lng": 110.929},
+                         "distance_meters": 24.1}]}
+    art = artifact_from_tool("search_nearby", json.dumps(base, ensure_ascii=False))
+    assert art is not None and art["kind"] == "lodging" and "附近酒店" in art["title"]
+    # 公园等非住宿附近搜索不能进住宿表格
+    park = dict(base, keyword="公园")
+    assert artifact_from_tool("search_nearby", json.dumps(park, ensure_ascii=False)) is None
+
+    conv = store.create_conversation("u_demo")
+    first = store.append_message(conv["id"], "assistant", "附近酒店")
+    store.add_artifact(conv["id"], first["id"], art["kind"], art["payload"])
+    second = store.append_message(conv["id"], "assistant", "报价")
+    quoted = dict(base, table_stage="quoted", checkin="2026-12-29",
+                  checkout="2026-12-31", nights=2, matched_count=0,
+                  results=[dict(base["results"][0], status="暂未查到对应报价")])
+    art2 = artifact_from_tool("search_nearby_prices", json.dumps(quoted, ensure_ascii=False))
+    assert art2 is not None and art2["kind"] == "lodging" and "住宿报价" in art2["title"]
+    store.add_artifact(conv["id"], second["id"], art2["kind"], art2["payload"])
+    # 餐食筛选后结果为空但仍是一版有效报价表格
+    empty = dict(quoted, results=[], filtered_out=1, meal_filtered=True)
+    assert artifact_from_tool("search_nearby_prices", json.dumps(empty, ensure_ascii=False)) is not None
+
+    versions = store.list_stay_versions("u_demo", conv["id"])
+    assert [(v["no"], v["count"]) for v in versions] == [(1, 1), (2, 1)]
+    assert versions[1]["message_id"] == second["id"]

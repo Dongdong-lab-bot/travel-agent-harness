@@ -434,3 +434,90 @@ def test_live_price_exposes_stayapi_in_tool_description_and_prompt():
     desc = registry.get("search_live_hotels").description
     assert "StayAPI" in desc
     assert "fallback" in desc
+
+
+def test_parse_booking_hotels_keeps_location_when_present():
+    payload = {"data": {"hotels": [{
+        "hotel_id": "9", "name": "海边酒店", "price": {"amount": 800, "currency": "CNY"},
+        "latitude": 18.25, "longitude": 109.51, "address": "三亚市某路",
+    }], "search_url": "https://example.org"}}
+    rows, _ = _stayapi.parse_booking_hotels(payload, nights=2, rooms=1)
+    assert rows[0]["location"] == {"lat": 18.25, "lng": 109.51}
+    assert rows[0]["hotel_id"] == "9"
+
+
+def test_hotel_meal_status_yes_no_unknown(monkeypatch):
+    _stayapi.reset_state()
+    monkeypatch.setattr(_stayapi, "_request", lambda path, params: (
+        {"success": True, "data": {"rates": [
+            {"breakfast_included": False, "mealplan": "BREAKFAST_EXCLUDED"},
+            {"breakfast_included": True, "mealplan": "BREAKFAST_INCLUDED"},
+        ]}}, None))
+    assert _stayapi.hotel_meal_status("111", "2026-12-29", "2026-12-31") == "yes"
+
+    _stayapi.reset_state()
+    monkeypatch.setattr(_stayapi, "_request", lambda path, params: (
+        {"success": True, "data": {"rates": [{"breakfast_included": False}]}}, None))
+    assert _stayapi.hotel_meal_status("222", "2026-12-29", "2026-12-31") == "no"
+
+    _stayapi.reset_state()
+    monkeypatch.setattr(_stayapi, "_request", lambda path, params: (None, "offline"))
+    assert _stayapi.hotel_meal_status("333", "2026-12-29", "2026-12-31") == "unknown"
+    _stayapi.reset_state()
+    monkeypatch.setattr(_stayapi, "_request", lambda path, params: (
+        {"success": True, "data": {"rates": [{"breakfast_included": False}]}}, None))
+    assert _stayapi.hotel_meal_status("https://ab", "2026-12-29", "2026-12-31") == "unknown"
+    _stayapi.reset_state()
+
+
+def test_booking_search_paginates_when_multi_page_requested(monkeypatch):
+    """默认只给 25 家/页；附近核验要显式带 rows_per_page=100 并翻页，
+    否则像深圳 477 家里第 4 页才出现的附近酒店永远查不到。"""
+    _stayapi.reset_state()
+    _keys(monkeypatch, "k1")
+    monkeypatch.setattr(
+        _stayapi,
+        "lookup_booking_destination",
+        lambda city: ({"dest_id": -1925268, "dest_type": "CITY", "label": "深圳"}, None),
+    )
+    calls = []
+
+    def fake_get(url, params, key):
+        calls.append((url, dict(params)))
+        page = int(params.get("offset", 0)) // int(params.get("rows_per_page", 100))
+        hotels = [
+            {
+                "hotel_id": str(page + 1),
+                "name": f"第{page + 1}页酒店",
+                "price": {"amount": 300 + page, "currency": "CNY"},
+                "latitude": 22.54,
+                "longitude": 114.06,
+            }
+        ]
+        return FakeResp(200, {
+            "success": True,
+            "data": {
+                "hotels": hotels,
+                "search_url": "https://www.booking.com/searchresults.html",
+                "pagination": {"has_next_page": page < 1, "total_pages": 2},
+            },
+        })
+
+    monkeypatch.setattr(_stayapi, "_http_get", fake_get)
+    result, err = _stayapi.search_booking_hotels(
+        "深圳", "2026-12-26", "2026-12-28", adults=1, rooms=1,
+        limit=500, max_pages=2,
+    )
+    assert err is None and result is not None
+    assert len(calls) == 2
+    assert calls[0][1]["rows_per_page"] == 100 and calls[0][1]["offset"] == 0
+    assert calls[1][1]["rows_per_page"] == 100 and calls[1][1]["offset"] == 100
+    assert [h["name"] for h in result["hotels"]] == ["第1页酒店", "第2页酒店"]
+    assert result["count"] == 2
+
+    # 同一页数上限 + 同条件命中缓存，不再翻页
+    result2, _ = _stayapi.search_booking_hotels(
+        "深圳", "2026-12-26", "2026-12-28", adults=1, rooms=1, limit=1, max_pages=2,
+    )
+    assert len(calls) == 2 and len(result2["hotels"]) == 1
+    _stayapi.reset_state()
