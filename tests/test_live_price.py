@@ -291,3 +291,22 @@ def test_prompt_and_descriptions_cover_nearby_stay_table_and_meals():
 
     desc = build_default_registry().get("search_nearby_prices").description
     assert "reference_price" in desc and "meal='info'" in desc and "meal='require'" in desc
+
+
+def test_prompt_allows_xiaoyou_self_reference_on_completion():
+    """回答可以用小游口吻报喜（「小游已经帮你把路线规划好啦」），但不强制每句都带。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "可以自称「小游」来报喜" in prompt
+    assert "小游已经帮你把路线规划好啦" in prompt
+    assert "不用每句都挂名字" in prompt
+
+
+def test_prompt_only_fetches_photos_when_explicitly_or_introducing_spot():
+    """问门票/开放时间这类信息走 poi_info 文字回答，不要自动配图触发 spot_photos。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT as prompt
+
+    assert "配图只在这两种情况下调 `spot_photos`" in prompt
+    assert "用户明确要图" in prompt and "推荐景点" in prompt and "想了解某个景点" in prompt
+    assert "不要调 `spot_photos`" in prompt
+    assert "广州长隆门票" in prompt

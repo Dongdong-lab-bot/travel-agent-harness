@@ -1081,6 +1081,17 @@
     }
   }
 
+  /** 地图彻底用不了（断网 / 额度用完 / 没配 Key）时盖住底图区的卡通插画。 */
+  function mapOfflineHtml() {
+    return (
+      '<div class="map-offline" id="map-offline" hidden>' +
+      '<img class="map-offline-img" src="/assets/illustrations/map-unavailable.png" alt="">' +
+      '<div class="map-offline-title">地图暂时用不了</div>' +
+      '<div class="map-offline-sub">可能是网络断开，或地图额度已用完</div>' +
+      '</div>'
+    );
+  }
+
   function routeOverlayHtml(segs, points, hideVer) {
     points = points || [];
     var marked = points.length > 0;
@@ -1091,7 +1102,7 @@
       '<button type="button" data-act="me" title="回到我的位置" aria-label="定位">定位</button>' +
       '<button type="button" data-act="pick" title="在地图上指定我的位置" aria-label="设位置">设位置</button>' +
       "</div>";
-    var status = '<div class="route-status" id="route-status" hidden></div>';
+    var status = mapOfflineHtml() + '<div class="route-status" id="route-status" hidden></div>';
 
     if (marked) {
       var snap = points.length > 1 ? "half" : "peek";
@@ -1764,6 +1775,14 @@
     if (st.level === "pick") { selectSeg(Number(st.text)); return; }
 
     var el = $("#route-status");
+    var offline = $("#map-offline");
+    // 地图不可用（断网 / 额度用完）：不再弹深色错误条，改成卡通插画 + 小字
+    if (st.level === "offline") {
+      if (offline) offline.hidden = false;
+      if (el) { el.hidden = true; el.innerHTML = ""; }
+      return;
+    }
+    if (offline) offline.hidden = true;
     if (!el) return;
 
     var text = st.text || "";

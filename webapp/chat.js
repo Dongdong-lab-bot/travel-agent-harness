@@ -38,12 +38,15 @@
     plan_itinerary: "排行程",
     estimate_budget: "算预算",
     search_hotels: "找酒店",
+    search_live_hotels: "比酒店价",
     search_nearby: "找附近",
     search_nearby_prices: "核对附近住宿报价",
     find_stay: "找住宿",
     flight_deals: "查机票",
+    search_live_flights: "查航班",
     search_train: "查火车",
     plan_route: "算路线",
+    plan_intercity: "规划城际",
     mark_location: "标记位置",
     get_weather: "查天气",
     poi_info: "查景点",
@@ -54,8 +57,39 @@
     get_current_time: "看时间",
   };
 
+  // 运行中“小游正在忙什么”：只用于进行中的提示，口吻更活泼一点；
+  // 已完成的步骤与「过程」详情仍用短标签 TOOL_LABEL，回看时一眼能扫完。
+  var TOOL_ACTIVITY = {
+    search: "小游正在努力翻资料",
+    fetch: "小游正在努力翻网页",
+    fetch_js: "小游正在努力翻网页",
+    spot_photos: "小游正在努力翻图片",
+    plan_route: "小游正在帮你规划路线",
+    plan_intercity: "小游正在帮你规划城际路线",
+    plan_itinerary: "小游正在帮你排行程",
+    estimate_budget: "小游正在帮你算预算",
+    get_weather: "小游正在帮你查天气",
+    poi_info: "小游正在帮你查景点",
+    mark_location: "小游正在地图上标位置",
+    search_hotels: "小游正在帮你找酒店",
+    search_live_hotels: "小游正在帮你比酒店价",
+    search_nearby: "小游正在帮你找附近",
+    search_nearby_prices: "小游正在帮你核对住宿报价",
+    find_stay: "小游正在帮你找住宿",
+    flight_deals: "小游正在帮你查机票",
+    search_live_flights: "小游正在帮你查航班",
+    search_train: "小游正在帮你查火车",
+    calculator: "小游正在掰手指算一下",
+    convert_currency: "小游正在帮你换汇率",
+    get_current_time: "小游正在看时间",
+  };
+
   function toolLabel(name) {
     return TOOL_LABEL[name] || name || "查资料";
+  }
+
+  function activityText(name) {
+    return TOOL_ACTIVITY[name] || "小游正在努力翻资料";
   }
 
   function setState(text, ok) {
@@ -109,8 +143,14 @@
     // 右侧面板所需的全部数据（与旧接口同一套查询逻辑，旧接口保留给增量刷新）。
     var pack;
     try {
-      pack = await api("/conversations/" + id + "/opening");
+      // 弱网/断网时 fetch 可能一直挂着；限时后按“连不上小游”展示插画，不把页面踢回首页
+      pack = await api("/conversations/" + id + "/opening", { timeout: 12000 });
     } catch (e) {
+      if (S.currentId !== id) return;
+      if (!e || !e.status) {
+        showChatOffline(id);
+        return;
+      }
       window.App.toast("这个对话打不开了");
       window.App.go("/");
       return;
@@ -140,7 +180,7 @@
       }
     }
 
-    setState(S.running ? "回复中" : "已就绪", !S.running);
+    setState(S.running ? "小游回复中" : "已就绪", !S.running);
     // 图带和版本表都在同一个包里：先灌进内存再渲染 —— 气泡下的「查看路线」
     // 按钮与图集一次成型，不会先出文字后补按钮。
     applyPhotos((pack.artifacts && pack.artifacts.photos) || []);
@@ -283,6 +323,25 @@
       '<div class="open-skeleton" id="open-loading" aria-hidden="true">' +
       "<i></i><i></i><i></i><i></i></div>"
     );
+  }
+
+  /** 断网 / 加载超时：聊天区不空着也不报错弹窗，放一张无背景小游插画 + 小字。 */
+  function showChatOffline(id) {
+    S.running = false;
+    setState("离线", false);
+    var box = $("#messages");
+    if (!box) return;
+    box.innerHTML =
+      '<div class="chat-offline" id="chat-offline">' +
+      '<img class="chat-offline-img" src="/assets/illustrations/xiaoyou-offline.png" alt="">' +
+      '<div class="chat-offline-title">连不上小游</div>' +
+      '<div class="chat-offline-sub">网络好像不太稳定，检查一下网络再试试</div>' +
+      '<button type="button" class="chat-offline-retry" id="chat-offline-retry">重新连接</button>' +
+      '</div>';
+    var btn = $("#chat-offline-retry");
+    if (btn) btn.addEventListener("click", function () { open(id); });
+    var tab = $("#tab-body");
+    if (tab) tab.innerHTML = '<div class="empty-tab">网络不太好，稍后再试</div>';
   }
 
   /** 产物里、但**正文没贴**的图，收进图集。贴过的不能再补一遍。 */
@@ -475,21 +534,21 @@
   // ------------------------------------------------------------ 运行卡片
 
   function currentActivity() {
-    if (!steps.length) return "想一想";
+    if (!steps.length) return "小游正在想想怎么帮你";
     var last = steps[steps.length - 1];
-    if (last.state === "run") return toolLabel(last.name);
-    return "整理一下";
+    if (last.state === "run") return activityText(last.name);
+    return "小游正在整理答案";
   }
 
   function stepsHtml() {
     if (!steps.length) {
-      return '<li><span class="spinner"></span> 正在理解你的问题</li>';
+      return '<li><span class="spinner"></span> 小游正在理解你的问题</li>';
     }
     return steps
       .slice(-6)
       .map(function (s) {
         if (s.state === "run") {
-          return '<li><span class="spinner"></span> ' + esc(toolLabel(s.name)) + "…</li>";
+          return '<li><span class="spinner"></span> ' + esc(activityText(s.name)) + "…</li>";
         }
         var mark = s.ok ? '<span class="ok">√</span>' : '<span class="bad">×</span>';
         return "<li>" + mark + " " + esc(toolLabel(s.name)) +
@@ -501,7 +560,7 @@
   function runningCardHtml() {
     return (
       '<div class="running-card" id="running-card">' +
-      '<div class="running-line"><span class="spinner"></span>正在' +
+      '<div class="running-line"><span class="spinner"></span>' +
       esc(currentActivity()) +
       "…</div>" +
       '<ul class="steps" id="running-steps">' + stepsHtml() + "</ul>" +
@@ -524,7 +583,7 @@
     }
     var line = card.querySelector(".running-line");
     if (line) {
-      line.innerHTML = '<span class="spinner"></span>正在' + esc(currentActivity()) + "…";
+      line.innerHTML = '<span class="spinner"></span>' + esc(currentActivity()) + "…";
     }
     var ul = $("#running-steps");
     if (ul) ul.innerHTML = stepsHtml();
@@ -751,13 +810,16 @@
     if (!text || !S.currentId) return;
     if (S.running) { window.App.toast("这一条还在回复中"); return; }
 
+    // 真的发出去一条，输入框灰字就换下一条（首页与对话页共用同一个游标）。
+    window.App.nextComposerHint();
+
     var localId = "local-" + Date.now();
     S.messages.push({ id: localId, role: "user", content: text, local: true, conv: S.currentId });
     S.running = true;
     awaitingRun = true;
     activeRunId = null;
     steps = [];
-    setState("思考中");
+    setState("小游思考中");
     renderMessages();
     scrollBottom(true);
 

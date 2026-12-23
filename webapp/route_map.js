@@ -163,7 +163,7 @@
     return Number(v).toFixed(5);
   }
 
-  var LEVEL_RANK = { error: 3, warn: 2, info: 1, "": 0 };
+  var LEVEL_RANK = { offline: 4, error: 3, warn: 2, info: 1, "": 0 };
 
   function emit(level, text, key) {
     var lv = level || "";
@@ -2300,7 +2300,7 @@
       tilesTimer = null;
       if (tilesOk) return;
       emit(
-        "warn",
+        "offline",
         "底图瓦片没加载出来：点与线是正常的，缺的只是腾讯底图。" +
           "去腾讯位置服务控制台看这把 Key ① 有没有勾「JavaScript API GL」，② 域名白名单是否放行本站。"
       );
@@ -2340,7 +2340,7 @@
 
     if (!key) key = readKey();
     if (!key) {
-      emit("warn", "地图未配置（缺少腾讯地图 Key）。分段信息仍可查看。");
+      emit("offline", "地图未配置（缺少腾讯地图 Key）。分段信息仍可查看。");
       return Promise.resolve({ ok: false, reason: "no_key" });
     }
 
@@ -2397,7 +2397,7 @@
         return { ok: true };
       })
       .catch(function () {
-        emit("warn", "地图脚本加载失败：可能是断网，或腾讯 Key 的域名白名单没放行本页。");
+        emit("offline", "地图脚本加载失败：可能是断网，或腾讯 Key 的域名白名单没放行本页。");
         return { ok: false, reason: "sdk" };
       });
   }

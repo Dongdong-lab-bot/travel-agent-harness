@@ -32,7 +32,26 @@
       credentials: "same-origin",
     };
     if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
-    var res = await fetch("/api" + path, init);
+    var timer = 0;
+    var ctrl = null;
+    if (opts.timeout) {
+      ctrl = new AbortController();
+      init.signal = ctrl.signal;
+      timer = setTimeout(function () { ctrl.abort(); }, opts.timeout);
+    }
+    var res;
+    try {
+      res = await fetch("/api" + path, init);
+    } catch (e) {
+      if (e && e.name === "AbortError") {
+        var te = new Error("连接超时");
+        te.code = "timeout";
+        throw te;
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     var data = null;
     try { data = await res.json(); } catch (e) { data = null; }
     if (!res.ok) {
@@ -106,6 +125,34 @@
 
   function fmtTokens(n) {
     return (n || 0).toLocaleString("zh-CN");
+  }
+
+  // 输入框灰字轮播：每次真的发出一条消息就换下一句，7 条轮完回到第一条。
+  // 首页与对话页共用一个游标——首页发出的那一句跳到对话页后，正好接着下一句。
+  // 首句用「小游已就绪」：刚打开新会话时还没聊过，“还想去哪”缺少语境，放最后一句。
+  var COMPOSER_HINTS = [
+    "小游已就绪",
+    "不知道从哪问起？让小游帮你出个主意",
+    "有什么能帮到你，随时告诉小游",
+    "查景点、排路线、算预算，问小游就行",
+    "想去哪些地方玩？小游帮你安排",
+    "想去哪儿、玩几天、和谁一起？说给小游听",
+    "还想去哪？告诉小游",
+  ];
+  var composerHintIdx = 0;
+
+  /** 写到两个输入框的 placeholder（不是 value，用户已经打过的字不受影响）。 */
+  function paintComposerHint() {
+    var text = COMPOSER_HINTS[composerHintIdx];
+    ["#hero-input", "#chat-input"].forEach(function (sel) {
+      var el = $(sel);
+      if (el) el.setAttribute("placeholder", text);
+    });
+  }
+
+  function nextComposerHint() {
+    composerHintIdx = (composerHintIdx + 1) % COMPOSER_HINTS.length;
+    paintComposerHint();
   }
 
   function greeting() {
@@ -899,6 +946,7 @@
   // ---------------------------------------------------------------- 启动
 
   async function boot() {
+    paintComposerHint();
     bindAuth();
     loadBrand();
     try {
@@ -1002,6 +1050,7 @@
     loadConvs: loadConvs,
     markActiveConv: markActiveConv,
     autoGrow: autoGrow,
+    nextComposerHint: nextComposerHint,
     createAndSend: createAndSend,
     openPanel: openPanel,
     confirmDialog: confirmDialog,

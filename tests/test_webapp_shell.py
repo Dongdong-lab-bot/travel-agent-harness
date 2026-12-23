@@ -712,7 +712,7 @@ def test_open_paints_placeholder_before_awaiting_the_bundle():
     才清屏）在 400ms RTT 线路上就是"点了没反应"。
     """
     open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
-    fetch_at = open_inner.index('api("/conversations/" + id + "/opening")')
+    fetch_at = open_inner.index('api("/conversations/" + id + "/opening", { timeout:')
     reset_at = open_inner.index("Tabs.reset(id)")
     skel_at = open_inner.index("openingSkeleton()")
     assert reset_at < fetch_at and skel_at < fetch_at
@@ -760,3 +760,89 @@ def test_stay_tab_table_versions_and_map_focus_are_wired():
 
     css = (ROOT / "webapp" / "style.css").read_text(encoding="utf-8")
     assert ".stay-card" in css and ".stay-table" in css and ".stay-foot" in css
+
+
+def test_composer_placeholders_rotate_as_xiaoyou_hints():
+    """输入框灰字是 7 条“小游”轮播：初始第一条，每发出一句消息就换下一条。"""
+    hints = [
+        "小游已就绪",
+        "不知道从哪问起？让小游帮你出个主意",
+        "有什么能帮到你，随时告诉小游",
+        "查景点、排路线、算预算，问小游就行",
+        "想去哪些地方玩？小游帮你安排",
+        "想去哪儿、玩几天、和谁一起？说给小游听",
+        "还想去哪？告诉小游",
+    ]
+    assert HTML.count('placeholder="小游已就绪"') == 2  # 首页 + 对话页
+    assert "这个湖多给几个角度" not in HTML
+
+    block = re.search(r"var COMPOSER_HINTS = \[(.*?)\];", APP, re.S)
+    assert block is not None
+    assert re.findall(r'"([^"]+)"', block.group(1)) == hints
+    assert len(hints) == 7
+    assert "周末想去哪儿" not in APP
+
+    # 两处输入框共用游标；每次真的发出去就推进，7 条轮完回到第一条
+    assert '"#hero-input", "#chat-input"' in APP
+    assert "composerHintIdx = (composerHintIdx + 1) % COMPOSER_HINTS.length" in APP
+    assert "paintComposerHint();\n    bindAuth();" in APP
+    assert "nextComposerHint: nextComposerHint" in APP
+
+    send = _fn(CHAT_SRC, "send", "  /** 本地占位")
+    assert "window.App.nextComposerHint();" in send
+    # 空文本 / 还在回复中直接被挡下的，不能白白换掉一条
+    assert send.index("if (!text || !S.currentId) return;") < send.index("nextComposerHint")
+    assert send.index("if (S.running)") < send.index("nextComposerHint")
+
+
+def test_running_copy_carries_xiaoyou_voice():
+    """小游运行中提示：工具进行中用趣味口吻，主行是完整句子不再拼“正在”。"""
+    chat = (ROOT / "webapp" / "chat.js").read_text(encoding="utf-8")
+    assert "TOOL_ACTIVITY" in chat and "function activityText" in chat
+    assert '"小游正在努力翻资料"' in chat          # 查找资料
+    assert '"小游正在努力翻图片"' in chat          # 找图片
+    assert '"小游正在帮你规划路线"' in chat        # 规划路线
+    assert '"小游正在帮你核对住宿报价"' in chat
+    assert "小游正在想想怎么帮你" in chat and "小游正在整理答案" in chat
+    assert "小游正在理解你的问题" in chat
+    assert "小游思考中" in chat and "小游回复中" in chat
+    # 进行中的主行已经是完整句子，不能再在前面拼“正在”
+    assert '正在\' + esc(currentActivity())' not in chat
+    assert '正在" + esc(currentActivity())' not in chat
+    assert "activityText(s.name)" in chat
+
+
+def test_offline_states_use_cartoon_illustrations_not_error_popups():
+    """弱网：聊天加载超时显示「连不上小游」插画；地图不可用去掉深色弹窗改插画。"""
+    app_js = (ROOT / "webapp" / "app.js").read_text(encoding="utf-8")
+    chat = (ROOT / "webapp" / "chat.js").read_text(encoding="utf-8")
+    rm = (ROOT / "webapp" / "route_map.js").read_text(encoding="utf-8")
+    tabs = (ROOT / "webapp" / "tabs.js").read_text(encoding="utf-8")
+    css = (ROOT / "webapp" / "style.css").read_text(encoding="utf-8")
+
+    # 两张无背景插画已在仓库里（/assets/illustrations/...）
+    assert (ROOT / "webapp" / "assets" / "illustrations" / "xiaoyou-offline.png").is_file()
+    assert (ROOT / "webapp" / "assets" / "illustrations" / "map-unavailable.png").is_file()
+
+    # api 支持超时；打开会话带超时，断网/超时不出 toast 踢回首页
+    assert "AbortController" in app_js and 'te.code = "timeout"' in app_js
+    assert 'timeout: 12000' in chat
+    assert ".showChatOffline" not in chat and "function showChatOffline" in chat
+    assert "showChatOffline(id)" in chat
+    assert "/assets/illustrations/xiaoyou-offline.png" in chat
+    assert "连不上小游" in chat
+    assert "网络好像不太稳定" in chat
+    assert "重新连接" in chat and "chat-offline-retry" in chat
+    assert ".chat-offline-img" in css
+
+    # 地图不可用统一走 offline 级别，不再在状态条显示深色错误弹窗
+    assert 'offline: 4' in rm
+    assert 'emit("offline"' in rm
+    assert '"offline"' in tabs and "mapOfflineHtml" in tabs
+    assert "/assets/illustrations/map-unavailable.png" in tabs
+    assert "地图暂时用不了" in tabs and "地图额度已用完" in tabs
+    block = tabs.split("function routeStatus", 1)[1][:900]
+    assert 'st.level === "offline"' in block
+    assert "offline.hidden = false" in block
+    assert "el.hidden = true" in block
+    assert ".map-offline-img" in css
