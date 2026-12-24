@@ -80,3 +80,68 @@ def test_jump_from_budget_before_network_returns(browser, width):
     page.evaluate("waiting.shift()(art('old'))")
     assert "old" in page.locator('#route-sheet').inner_text()
     page.close()
+
+
+def test_stop_before_send_returns_and_ignore_late_events(browser):
+    page = browser.new_page(viewport={"width": 390, "height": 844})
+    page.set_default_timeout(3000)
+    page.set_content((WEB / "index.html").read_text(encoding="utf-8").split("<script")[0])
+    page.add_style_tag(path=str(WEB / "style.css"))
+    for file in ("md.js", "app.js", "gallery.js"):
+        page.add_script_tag(path=str(WEB / file))
+    page.evaluate("""() => {
+      document.querySelector('#view-chat').classList.add('on');
+      window.EventSource = class {constructor(){window.stream=this} close() {}};
+      window.historyRows = [];
+      App.loadConvs = async () => {};
+      App.api = async path => {
+        if (path.endsWith('/opening')) return {
+          conversation:{id:path.split('/')[2],messages:historyRows.slice()},artifacts:{}};
+        if (path.endsWith('/messages')) return new Promise(r=>window.begin=r);
+        if (path.includes('/stop?')) return new Promise(r=>{
+          window.stopPath=path; window.finish=r;
+        });
+        return {items:[]};
+      };
+    }""")
+    page.add_script_tag(path=str(WEB / "tabs.js"))
+    page.add_script_tag(content=(WEB / "chat.js").read_text(encoding="utf-8").replace(
+        'document.addEventListener("DOMContentLoaded", init);', 'init();'))
+    page.evaluate("Chat.open('c')")
+    page.locator("#chat-input").fill("旧问题")
+    page.locator("#chat-send").click()
+    stop = page.locator("#chat-stop")
+    stop.click()
+    assert stop.is_disabled() and "停止中" in stop.inner_text()
+    page.evaluate("begin({run_id:'r1',assistant_message_id:'a1',user_message_id:'u1'})")
+    assert page.evaluate("stopPath") == "/conversations/c/stop?run_id=r1"
+    page.evaluate("finish({ok:true})")
+    assert "本次回答已停止" in page.locator("#messages").inner_text()
+    page.evaluate("Chat.open('other')")
+    page.evaluate("""() => {
+        historyRows.push({id:'u1',role:'user',content:'旧问题'},
+          {id:'a1',role:'assistant',status:'stopped',content:''});
+        return Chat.open('c');
+    }""")
+    assert "本次回答已停止" in page.locator("#messages").inner_text()
+    page.locator("#chat-input").fill("新问题")
+    page.locator("#chat-send").click()
+    page.evaluate("begin({run_id:'r2',assistant_message_id:'a2',user_message_id:'u2'})")
+    page.evaluate("""stream.onmessage({data:JSON.stringify({type:'message_done',
+      run_id:'r1',message_id:'a1',status:'done',content:'旧结果'})})""")
+    assert page.evaluate("App.S.running") and stop.is_enabled()
+    assert "旧结果" not in page.locator("#messages").inner_text()
+    page.evaluate("stopPath=null")
+    stop.click()
+    assert page.evaluate("stopPath") == "/conversations/c/stop?run_id=r2"
+    page.evaluate("""stream.onmessage({data:JSON.stringify({type:'message_done',
+      run_id:'r2',message_id:'a2',status:'stopped'})})""")
+    assert not page.evaluate("App.S.running")
+    page.locator("#chat-input").fill("切换前的问题")
+    page.locator("#chat-send").click()
+    stop.click()
+    page.evaluate("Chat.open('other')")
+    page.evaluate("begin({run_id:'r3',assistant_message_id:'a3',user_message_id:'u3'})")
+    assert page.evaluate("stopPath") == "/conversations/c/stop?run_id=r3"
+    assert page.evaluate("App.S.currentId") == "other"
+    page.close()

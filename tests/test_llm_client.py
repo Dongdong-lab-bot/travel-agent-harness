@@ -76,6 +76,32 @@ def _client(script, config: Config | None = None, max_retries: int = 3):
 # ----------------------------------------------------------------------
 
 
+def test_web_stop_closes_inflight_request_without_retry(monkeypatch):
+    import asyncio
+    import threading
+    import httpx
+    from agent_harness import cancellation
+
+    stop = threading.Event()
+    closed = []
+
+    async def delayed(self, url, **kwargs):
+        stop.set()
+        try:
+            await asyncio.sleep(5)
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", delayed)
+    token = cancellation.signal.set(stop)
+    try:
+        with pytest.raises(cancellation.RunCancelled):
+            LLMClient(Config(api_key="test")).chat([])
+        assert closed == [True]
+    finally:
+        cancellation.signal.reset(token)
+
+
 def test_body_has_thinking_disabled():
     client, session = _client([_ok()])
     client.chat([Message.user("hi")])

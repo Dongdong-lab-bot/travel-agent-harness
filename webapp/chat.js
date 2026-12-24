@@ -16,7 +16,10 @@
 
   var es = null;
   var activeRunId = null;
-  var awaitingRun = false;
+  var awaitingRun = null;
+  var stopping = false;
+  var turnSeq = 0;
+  var earlyDone = null;
   var currentAssistantId = null;
   var steps = [];
   var pollTimer = 0;
@@ -93,6 +96,11 @@
   }
 
   function setState(text, ok) {
+    var stopBtn = $("#chat-stop");
+    if (stopBtn) {
+      stopBtn.disabled = !S.running || stopping;
+      stopBtn.textContent = stopping ? "停止中…" : "停止";
+    }
     var el = $("#chat-state");
     if (!el) return;
     el.textContent = text;
@@ -117,6 +125,10 @@
   }
 
   async function openInner(id) {
+    var seq = ++turnSeq;
+    stopping = false;
+    earlyDone = null;
+    S.running = false;
     closeStream();
     stopPolling();
     S.currentId = id;
@@ -146,7 +158,7 @@
       // 弱网/断网时 fetch 可能一直挂着；限时后按“连不上小游”展示插画，不把页面踢回首页
       pack = await api("/conversations/" + id + "/opening", { timeout: 12000 });
     } catch (e) {
-      if (S.currentId !== id) return;
+      if (S.currentId !== id || seq !== turnSeq) return;
       if (!e || !e.status) {
         showChatOffline(id);
         return;
@@ -156,7 +168,7 @@
       return;
     }
     // 连点两个会话时先发的那条可能后到：晚到的包不能盖住当前会话
-    if (S.currentId !== id) return;
+    if (S.currentId !== id || seq !== turnSeq) return;
     var conv = pack.conversation || {};
     var convId = conv.id || id;
     S.convCity = conv.city || "";
@@ -168,7 +180,7 @@
     S.running = !!conv.running;
 
     activeRunId = null;
-    awaitingRun = false;
+    awaitingRun = null;
     steps = [];
     currentAssistantId = null;
 
@@ -195,6 +207,7 @@
     scrollBottom(true);
 
     connectStream(id, S.running);
+    if (S.running) startPolling(id);
     await window.Tabs.load(convId, routeVers, pack.artifacts);
   }
 
@@ -288,13 +301,14 @@
    */
   async function refreshAfterRun(convId) {
     if (!convId) return;
+    var seq = turnSeq;
     var pack;
     try {
       pack = await api("/conversations/" + convId + "/opening");
     } catch (e) {
       return;
     }
-    if (S.currentId !== convId) return;
+    if (S.currentId !== convId || seq !== turnSeq) return;
     var conv = pack.conversation || {};
     if (conv.title) {
       var el = $("#chat-title");
@@ -407,7 +421,7 @@
     if (m.content) body = window.MD.render(m.content);
     else if (m.status === "running") body = '<p style="color:var(--muted)">这次回复中断了，要不再问一次？</p>';
     else if (m.status === "error") body = '<p style="color:var(--danger)">这次没答上来，要不再问一次？</p>';
-    else if (m.status === "stopped") body = '<p style="color:var(--muted)">已经停下了。</p>';
+    else if (m.status === "stopped") body = '<p style="color:var(--muted)">本次回答已停止，可以继续提问。</p>';
     else body = '<p style="color:var(--muted)">（没有内容）</p>';
 
     // 图片交给 gallery.js 收拢：单张 / 单景点多图合成一个图集，多景点推荐时
@@ -534,6 +548,7 @@
   // ------------------------------------------------------------ 运行卡片
 
   function currentActivity() {
+    if (stopping) return "正在停止本次回答";
     if (!steps.length) return "小游正在想想怎么帮你";
     var last = steps[steps.length - 1];
     if (last.state === "run") return activityText(last.name);
@@ -620,16 +635,18 @@
   }
 
   function handleEvent(id, data) {
+    if (id !== S.currentId || !S.running) return;
+    // 发送请求尚未返回时，旧连接可能收到上一轮的迟到事件。
+    if (awaitingRun) {
+      if (data.type === "message_done") earlyDone = data;
+      return;
+    }
+    if (!activeRunId || data.run_id !== activeRunId) return;
     if (data.type === "message_done") {
-      if (data.run_id && activeRunId && data.run_id !== activeRunId) return;
       onDone(data);
       return;
     }
-
-    if (!activeRunId && awaitingRun && data.run_id) {
-      activeRunId = data.run_id;
-    }
-    if (!activeRunId || data.run_id !== activeRunId) return;
+    if (stopping) return;
 
     if (data.type === "step_start") {
       updateRunningCard();
@@ -655,8 +672,10 @@
   }
 
   function onDone(d) {
+    stopping = false;
+    activeRunId = null;
     S.running = false;
-    awaitingRun = false;
+    awaitingRun = null;
     stopPolling();
     removeRunningCard();
 
@@ -692,14 +711,19 @@
 
   function startPolling(id) {
     stopPolling();
+    var seq = turnSeq;
     pollTimer = setInterval(async function () {
       if (!S.running) { stopPolling(); return; }
       try {
         var conv = await api("/conversations/" + id);
+        if (seq !== turnSeq || S.currentId !== id || !S.running) return;
         S.messages = mergeLocal(conv.messages, id);
         if (!conv.running) {
+          stopping = false;
+          activeRunId = null;
           S.running = false;
-          awaitingRun = false;
+          awaitingRun = null;
+          setState("已就绪", true);
           stopPolling();
           steps = [];
           removeRunningCard();
@@ -814,9 +838,14 @@
     window.App.nextComposerHint();
 
     var localId = "local-" + Date.now();
+    var seq = ++turnSeq;
+    stopping = false;
+    earlyDone = null;
+    currentAssistantId = null;
     S.messages.push({ id: localId, role: "user", content: text, local: true, conv: S.currentId });
     S.running = true;
-    awaitingRun = true;
+    var pending = { id: S.currentId, stop: false };
+    awaitingRun = pending;
     activeRunId = null;
     steps = [];
     setState("小游思考中");
@@ -836,21 +865,34 @@
         method: "POST",
         body: payload,
       });
+      if (seq !== turnSeq) {
+        // 已切到别的会话，仍执行之前按下的停止，但不改当前界面。
+        if (pending.stop) requestStop(pending.id, res.run_id, seq);
+        return;
+      }
       // 位置只跟这一条走：服务端收下就清掉，别让下一句又被自动带上
       if (locAttach) { locAttach = null; renderLoc(); }
       // **把本地气泡换成服务器的消息**：服务端已经落库了这一条，占位气泡留着
       // 就会和 GET / 轮询回来的同一句话叠成两条（用户看到自己的问题出现了两次）。
       adoptLocal(localId, res.user_message_id);
-      awaitingRun = false;
+      awaitingRun = null;
       activeRunId = res.run_id;
       currentAssistantId = res.assistant_message_id;
+      if (earlyDone && earlyDone.run_id === activeRunId) {
+        onDone(earlyDone);
+        earlyDone = null;
+        return;
+      }
       connectStream(S.currentId, true);
       startPolling(S.currentId);
+      if (stopping) requestStop(S.currentId, activeRunId, seq);
       window.App.loadConvs();
     } catch (e) {
+      if (seq !== turnSeq) return;
+      stopping = false;
       S.messages = S.messages.filter(function (m) { return m.id !== localId; });
       S.running = false;
-      awaitingRun = false;
+      awaitingRun = null;
       setState("已就绪", true);
       removeRunningCard();
       renderMessages();
@@ -881,12 +923,35 @@
   }
 
   async function stop() {
-    if (!S.currentId || !S.running) return;
+    if (!S.currentId || !S.running || stopping) return;
+    stopping = true;
+    setState("正在停止", false);
+    updateRunningCard();
+    // /messages 在途时先记下意图，拿到编号再停，避免误停同会话的新任务。
+    if (awaitingRun) awaitingRun.stop = true;
+    else await requestStop(S.currentId, activeRunId, turnSeq);
+  }
+
+  async function requestStop(id, runId, seq) {
+    function current() {
+      return seq === turnSeq && S.currentId === id && S.running && activeRunId === runId;
+    }
     try {
-      await api("/conversations/" + S.currentId + "/stop", { method: "POST", body: {} });
-      window.App.toast("正在停下");
+      var res = await api("/conversations/" + id + "/stop?run_id=" + encodeURIComponent(runId),
+                          { method: "POST", body: {}, timeout: 8000 });
+      if (!current()) return;
+      if (res.ok) {
+        onDone({ message_id: currentAssistantId, status: "stopped", meta: { run_id: runId } });
+      } else {
+        // 本轮先一步完成，交给 SSE 或轮询取回真实结果。
+        setState("正在同步结果", false);
+      }
     } catch (e) {
-      window.App.toast("没能停下");
+      if (!current()) return;
+      stopping = false;
+      setState("小游回复中", false);
+      updateRunningCard();
+      window.App.toast("未确认停止，请重试");
     }
   }
 
@@ -945,6 +1010,7 @@
     input.addEventListener("keydown", function (e) {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
+        if (S.running) { window.App.toast("请等本次回答结束"); return; }
         var t = input.value;
         input.value = "";
         window.App.autoGrow(input);
@@ -952,6 +1018,7 @@
       }
     });
     sendBtn.addEventListener("click", function () {
+      if (S.running) { window.App.toast("请等本次回答结束"); return; }
       var t = input.value;
       input.value = "";
       window.App.autoGrow(input);

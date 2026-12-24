@@ -41,6 +41,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from agent_harness import tool_cache
+from agent_harness.cancellation import checkpoint
 from agent_harness.registry import tool
 from agent_harness.tools import _stayapi, fetch_js
 from agent_harness.tools._http import USER_AGENT, clamp_int, err
@@ -392,6 +393,7 @@ def keyword_lookup(
         if not fetch_js._BROWSER_SLOTS.acquire(timeout=fetch_js._BROWSER_SLOT_WAIT_S):
             raise RuntimeError("browser busy: another page is still rendering")
         try:
+            checkpoint()
             _prepare_browser_env()
             with sync_playwright() as driver:
                 context = _launch_persistent_context(driver)
@@ -404,6 +406,7 @@ def keyword_lookup(
                         wait_until="domcontentloaded",
                     )
                     page.wait_for_timeout(1500)
+                    checkpoint()
                     responses = page.evaluate(_KEYWORD_FETCH_JS, [_KEYWORD_API_URL, payloads])
                 finally:
                     try:
@@ -513,6 +516,7 @@ def search_named_hotel_rows(
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
     try:
+        checkpoint()
         response = requests.get(url, headers=headers, timeout=30)
         response.raise_for_status()
     except Exception:  # noqa: BLE001 —— 单店查询失败按没查到处理，不中断整次附近比价
@@ -594,6 +598,7 @@ def _render_live_page(url: str, selector: str) -> tuple[str, str, str, str]:
         if not fetch_js._BROWSER_SLOTS.acquire(timeout=fetch_js._BROWSER_SLOT_WAIT_S):
             raise RuntimeError("browser busy: another page is still rendering")
         try:
+            checkpoint()
             _prepare_browser_env()
             with sync_playwright() as driver:
                 context = _launch_persistent_context(driver)
@@ -945,6 +950,7 @@ def _fetch_hotel_html(url: str) -> tuple[str, str, str]:
     }
     last_error = ""
     try:
+        checkpoint()
         response = requests.get(url, headers=headers, timeout=30)
         response.raise_for_status()
         if "hotel-card-versionb" in response.text:
@@ -953,6 +959,7 @@ def _fetch_hotel_html(url: str) -> tuple[str, str, str]:
     except Exception as exc:  # noqa: BLE001 —— 继续尝试可见浏览器
         last_error = f"{type(exc).__name__}: {exc}"
     try:
+        checkpoint()
         html, final_url, title, text = _render_live_page(url, ".hotel-card-versionb")
         return html, final_url, "browser"
     except Exception as exc:  # noqa: BLE001

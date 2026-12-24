@@ -3,6 +3,7 @@
 # 干净机器上 pip install -r requirements.txt 之后 `python -m app.main`
 # 会直接 ModuleNotFoundError: fastapi。
 fastapi>=0.115
+httpx>=0.27
 uvicorn>=0.30
 pydantic>=2.7
 

@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from agent_harness import AgentHarness, Config as AgentConfig, EventBus, LLMClient
-from agent_harness import photo_gate, photo_refs
+from agent_harness import cancellation, photo_gate, photo_refs
 from agent_harness.models import Message
 from agent_harness.tools import build_default_registry
 
@@ -232,6 +232,8 @@ class Run:
     assistant_message_id: str
     started_at: float = field(default_factory=time.time)
     stop_requested: bool = False
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    finishing: bool = False
     timed_out: bool = False
     acc: RunAccumulator | None = None
     citations: list[dict[str, Any]] = field(default_factory=list)
@@ -401,6 +403,9 @@ class RunManager:
             ).start()
         except BaseException as exc:
             with self._lock:
+                if self._runs.get(conversation_id) is not run:
+                    self._slots.release()
+                    raise
                 self._runs.pop(conversation_id, None)
             self._slots.release()
             # 线程没起来（典型：容器线程数到顶 `can't start new thread`）：
@@ -433,16 +438,35 @@ class RunManager:
     ) -> None:
         """线程入口：无论 worker 正常/异常退出，都归还全局并发名额。"""
         try:
-            self._worker(run, harness, prompt, text)
+            token = cancellation.signal.set(run.cancelled)
+            try:
+                self._worker(run, harness, prompt, text)
+            finally:
+                cancellation.signal.reset(token)
         finally:
             self._slots.release()
 
-    def stop(self, user_id: str, conversation_id: str) -> bool:
+    def stop(self, user_id: str, conversation_id: str, run_id: str | None = None) -> bool:
+        """立即结束本轮。阻塞中的旧线程退出前仍占并发名额，不能复用它的上下文。"""
         with self._lock:
             run = self._runs.get(conversation_id)
-            if run is None or run.user_id != user_id:
+            if (run is None or run.user_id != user_id or run.finishing
+                    or (run_id is not None and run.run_id != run_id)):
                 return False
+            meta = {"run_id": run.run_id, "stopped_by_user": True}
+            store.update_message(run.assistant_message_id, content="", status="stopped", meta=meta)
             run.stop_requested = True
+            run.cancelled.set()
+            self._harnesses.pop(conversation_id, None)
+            self._runs.pop(conversation_id)
+            idle = self._idle_timers.pop(conversation_id, None)
+            if idle is not None:
+                idle.cancel()
+            self._broadcast(conversation_id, {
+                "type": "message_done", "run_id": run.run_id,
+                "message_id": run.assistant_message_id, "status": "stopped",
+                "content": "", "meta": meta,
+            })
             return True
 
     def busy(self, conversation_id: str) -> bool:
@@ -499,8 +523,9 @@ class RunManager:
             if self._subscribers.get(conversation_id):
                 return
             run = self._runs.get(conversation_id)
-            if run is not None:
+            if run is not None and not run.finishing:
                 run.stop_requested = True
+                run.cancelled.set()
 
     # ------------------------------------------------------------------ #
     # 内部：跑
@@ -524,11 +549,13 @@ class RunManager:
             def _expire() -> None:
                 run.timed_out = True
                 run.stop_requested = True
+                run.cancelled.set()
 
             watchdog = threading.Timer(RUN_TIMEOUT_S, _expire)
             watchdog.daemon = True
             watchdog.start()
         try:
+            cancellation.checkpoint()
             # 同一段行程短时间内又问一遍：不跑模型、不查车次，直接提醒看已有结果。
             repeat_reply = ""
             try:
@@ -545,83 +572,100 @@ class RunManager:
             # 第二道兜底：harness 的生成端校验之外，写库/广播前再清一次。
             # 单测直接调或未来某条新返回路径绕过了 harness 的闸门，这里仍兜住。
             answer, _removed = photo_refs.strip_invalid_local_photos(answer)
+        except cancellation.RunCancelled:
+            pass
         except Exception as exc:  # noqa: BLE001 —— 绝不能让线程静默死掉
             error = f"{type(exc).__name__}: {exc}"
         finally:
             if watchdog is not None:
                 watchdog.cancel()
-            total_ms = int((time.perf_counter() - started) * 1000)
-            status = "stopped" if run.stop_requested else ("error" if error else "done")
+            self._finish(run, started, answer, error, text)
 
-            # 产物与出处先入库，再更新消息 —— 消息状态一旦变成 done，前端会立刻
-            # 去拉产物；反过来的话会出现"消息好了但选项卡是空的"。
-            for art in run.artifacts:
-                try:
-                    store.add_artifact(
-                        run.conversation_id,
-                        run.assistant_message_id,
-                        art["kind"],
-                        art["payload"],
-                        title=art.get("title") or "",
-                    )
-                except Exception:  # noqa: BLE001 —— 单个产物失败不影响回答
-                    pass
-            try:
-                store.add_citations(run.assistant_message_id, run.citations)
-            except Exception:  # noqa: BLE001
-                pass
+    def _finish(self, run: Run, started: float, answer: str, error: str, text: str) -> None:
+        # 与 stop 互斥认领收尾。旧线程无权发布产物、写记忆或移除下一轮。
+        with self._lock:
+            if self._runs.get(run.conversation_id) is not run:
+                return
+            run.finishing = True
+            if run.stop_requested:
+                self._harnesses.pop(run.conversation_id, None)
+                run.artifacts.clear()
+                run.citations.clear()
+        total_ms = int((time.perf_counter() - started) * 1000)
+        status = "stopped" if run.stop_requested else ("error" if error else "done")
 
-            meta = run.acc.meta(run_id=run.run_id, total_ms=total_ms) if run.acc else {}
-            if error:
-                meta["error"] = error
-            if run.timed_out:
-                meta["timed_out"] = True
+        # 产物与出处先入库，再更新消息 —— 消息状态一旦变成 done，前端会立刻
+        # 去拉产物；反过来的话会出现"消息好了但选项卡是空的"。
+        for art in run.artifacts:
             try:
-                store.update_message(
+                store.add_artifact(
+                    run.conversation_id,
                     run.assistant_message_id,
-                    content=answer or "",
-                    status=status,
-                    meta=meta,
+                    art["kind"],
+                    art["payload"],
+                    title=art.get("title") or "",
                 )
-                store.touch_conversation(run.conversation_id)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 —— 单个产物失败不影响回答
                 pass
+        try:
+            store.add_citations(run.assistant_message_id, run.citations)
+        except Exception:  # noqa: BLE001
+            pass
 
-            # 「这张图给用户看过」落库（**同会话**去重靠它，每个聊天独立）。
-            # **必须放在正文落库之后** —— 记的是最终 answer 里真实出现的图，
-            # 不是工具返回的候选。
-            try:
-                _remember_shown_photos(run, answer)
-            except Exception:  # noqa: BLE001 —— 记不上只是少一层去重，不能砸回答
-                pass
-
-            # 偏好抽取放在回答落库之后：记记忆只是"顺手"，不能拖慢/拖垮这一轮。
-            # 抽到的是 inferred，下一轮 persona 才会带上，用户可在 /me 删掉。
-            try:
-                memory.remember_from_turn(run.user_id, text)
-            except Exception:  # noqa: BLE001
-                pass
-
-            self._broadcast(
-                run.conversation_id,
-                {
-                    "type": "message_done",
-                    "run_id": run.run_id,
-                    "message_id": run.assistant_message_id,
-                    "status": status,
-                    "content": answer or "",
-                    "meta": meta,
-                },
+        meta = run.acc.meta(run_id=run.run_id, total_ms=total_ms) if run.acc else {}
+        if error:
+            meta["error"] = error
+        if run.timed_out:
+            meta["timed_out"] = True
+        try:
+            store.update_message(
+                run.assistant_message_id,
+                content=answer or "",
+                status=status,
+                meta=meta,
             )
+            store.touch_conversation(run.conversation_id)
+        except Exception:  # noqa: BLE001
+            pass
 
-            with self._lock:
-                self._runs.pop(run.conversation_id, None)
-                idle = self._idle_timers.pop(run.conversation_id, None)
-            if idle is not None:
-                idle.cancel()
+        # 「这张图给用户看过」落库（**同会话**去重靠它，每个聊天独立）。
+        # **必须放在正文落库之后** —— 记的是最终 answer 里真实出现的图，
+        # 不是工具返回的候选。
+        try:
+            _remember_shown_photos(run, answer)
+        except Exception:  # noqa: BLE001 —— 记不上只是少一层去重，不能砸回答
+            pass
+
+        # 偏好抽取放在回答落库之后：记记忆只是"顺手"，不能拖慢/拖垮这一轮。
+        # 抽到的是 inferred，下一轮 persona 才会带上，用户可在 /me 删掉。
+        try:
+            if not run.stop_requested:
+                memory.remember_from_turn(run.user_id, text)
+        except Exception:  # noqa: BLE001
+            pass
+
+        self._broadcast(
+            run.conversation_id,
+            {
+                "type": "message_done",
+                "run_id": run.run_id,
+                "message_id": run.assistant_message_id,
+                "status": status,
+                "content": answer or "",
+                "meta": meta,
+            },
+        )
+
+        with self._lock:
+            self._runs.pop(run.conversation_id, None)
+            idle = self._idle_timers.pop(run.conversation_id, None)
+        if idle is not None:
+            idle.cancel()
 
     def _make_handler(self, run: Run):
         def handle(event: Any) -> None:
+            if run.stop_requested:
+                return
             payload = getattr(event, "payload", {}) or {}
             citations: list[dict[str, Any]] = []
             artifact = None
@@ -718,7 +762,18 @@ class RunManager:
         # 的最终文本，工具往返在 events 表里。硬塞半截 tool_calls 会造成
         # "有调用没结果"，下一次请求直接 400（docs/数据契约.md 的老坑）。
         rows = store.list_messages(user_id, conversation_id, limit=HISTORY_LIMIT)
-        for row in reversed(rows):
+        # 取消的一问一答仍在界面可见，但不能让模型在下一轮接着执行旧指令。
+        skip_question = False
+        history = []
+        for row in rows:
+            if row.get("role") == "assistant" and row.get("status") == "stopped":
+                skip_question = True
+                continue
+            if skip_question and row.get("role") == "user":
+                skip_question = False
+                continue
+            history.append(row)
+        for row in reversed(history):
             content = (row.get("content") or "").strip()
             if not content:
                 continue

@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import time
@@ -25,6 +26,7 @@ from typing import Any, Callable, Iterable, Optional
 
 import requests
 
+from agent_harness import cancellation
 from agent_harness.config import Config
 from agent_harness.models import LLMResponse, Message
 
@@ -65,6 +67,7 @@ class LLMClient:
     ) -> None:
         self.config = config
         self.session = session if session is not None else requests.Session()
+        self._custom_session = session is not None
         self.timeout = timeout
         self.max_retries = max_retries
         self._sleep = sleep
@@ -131,6 +134,31 @@ class LLMClient:
         body.pop("reasoning_effort", None)
         return body
 
+    async def _web_post(self, url, headers, payload):
+        """Web 工作线程内可取消的非流式请求。关闭本轮连接，不影响其他会话。"""
+        import httpx
+
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            task = asyncio.create_task(client.post(url, headers=headers, content=payload))
+            try:
+                while not task.done():
+                    cancellation.checkpoint()
+                    await asyncio.wait([task], timeout=0.1)
+                return task.result()
+            except httpx.TransportError as exc:
+                raise requests.ConnectionError(str(exc)) from exc
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    def _retry_wait(self, seconds: float) -> None:
+        stop = cancellation.signal.get()
+        if stop is None:
+            self._sleep(seconds)
+        elif stop.wait(seconds):
+            raise cancellation.RunCancelled()
+
     def _post_with_retry(self, body: dict) -> dict:
         url = self.config.chat_url()
         headers = {
@@ -141,15 +169,19 @@ class LLMClient:
 
         last_error: Optional[Exception] = None
         for attempt in range(self.max_retries + 1):
+            cancellation.checkpoint()
             try:
-                response = self.session.post(
-                    url, headers=headers, data=payload, timeout=self.timeout
-                )
+                if cancellation.signal.get() is not None and not self._custom_session:
+                    response = asyncio.run(self._web_post(url, headers, payload))
+                else:
+                    response = self.session.post(
+                        url, headers=headers, data=payload, timeout=self.timeout
+                    )
             except (requests.Timeout, requests.ConnectionError) as exc:
                 last_error = exc
                 if attempt >= self.max_retries:
                     break
-                self._sleep(self._backoff(attempt, None))
+                self._retry_wait(self._backoff(attempt, None))
                 continue
 
             if response.status_code == 200:
@@ -163,7 +195,7 @@ class LLMClient:
                     ) from exc
 
             if response.status_code in RETRYABLE_STATUS and attempt < self.max_retries:
-                self._sleep(
+                self._retry_wait(
                     self._backoff(attempt, response.headers.get("Retry-After"))
                 )
                 continue

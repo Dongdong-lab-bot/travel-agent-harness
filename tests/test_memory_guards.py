@@ -64,6 +64,61 @@ def _wait_idle(m, conv_id, timeout=5.0):
     raise AssertionError("run slot not released")
 
 
+def test_user_stop_is_immediate_and_late_worker_cannot_replace_next_turn(uid, monkeypatch):
+    workers, history = [], []
+    gates = [threading.Event(), threading.Event()]
+
+    class BlockingHarness(AgentHarness):
+        def run(self, text):
+            index = len(workers)
+            history.append([msg.content for msg in self.messages if msg.role == "user"])
+            workers.append(threading.current_thread())
+            gates[index].wait(5)
+            return ["迟到的旧结果", "新结果"][index]
+
+    m = _manager(monkeypatch, BlockingHarness)
+    cid = store.create_conversation(uid, title="取消测试")["id"]
+    store.append_message(cid, "user", "保留")
+    store.append_message(cid, "assistant", "好的")
+    try:
+        old = m.start(uid, cid, "中断")
+        assert _wait_until(lambda: len(workers) == 1)
+        assert not m.stop("other", cid, old["run_id"])
+        assert not m.stop(uid, cid, "wrong")
+        assert m.stop(uid, cid, old["run_id"])
+        assert not m.busy(cid)
+        assert store.get_message(uid, old["assistant_message_id"])["status"] == "stopped"
+        new = m.start(uid, cid, "继续")
+        assert _wait_until(lambda: len(workers) == 2)
+        assert history[1] == ["保留"]
+        assert not m.stop(uid, cid, old["run_id"])
+        gates[0].set()
+        workers[0].join(3)
+        assert not workers[0].is_alive() and m.busy(cid)
+        msg = store.get_message(uid, old["assistant_message_id"])
+        assert msg["status"] == "stopped" and not msg["content"]
+    finally:
+        for gate in gates:
+            gate.set()
+        for worker in workers:
+            worker.join(3)
+    assert store.get_message(uid, new["assistant_message_id"])["content"] == "新结果"
+
+
+def test_stop_between_tools_rolls_back_turn(monkeypatch):
+    from agent_harness.fake_llm import FakeLLM
+
+    llm = FakeLLM().push_tools([("first", {}), ("second", {})])
+    registry = build_default_registry()
+    harness = AgentHarness(llm, registry, AgentConfig(api_key="test"))
+    before = list(harness.messages)
+    calls = []
+    monkeypatch.setattr(registry, "execute", lambda name, args: calls.append(name) or "ok")
+    harness.should_stop = lambda: bool(calls)
+    assert harness.run("查询") == ""
+    assert calls == ["first"] and harness.messages == before
+
+
 def test_global_concurrency_limit_rejects_only_when_full(appdb, uid, monkeypatch):
     """并发上限：前 3 个会话可同时跑，第 4 个才 409（system）。
 

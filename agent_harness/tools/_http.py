@@ -20,6 +20,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from agent_harness.cancellation import checkpoint
+
 __all__ = [
     "USER_AGENT",
     "CONNECT_TIMEOUT",
@@ -51,13 +53,19 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _RETRY_STATUS = (429, 500, 502, 503, 504)
 
 
+class _ToolSession(requests.Session):
+    def send(self, request, **kwargs):
+        checkpoint()
+        return super().send(request, **kwargs)
+
+
 def build_session() -> requests.Session:
     """建一个带退避重试的 Session。
 
     ``requests`` 默认会读取 ``HTTP_PROXY`` / ``HTTPS_PROXY`` 环境变量，
     这里不覆盖该行为 —— 本机正是靠本地代理才连得通外网。
     """
-    session = requests.Session()
+    session = _ToolSession()
     retry = Retry(
         total=2,
         connect=2,

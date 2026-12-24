@@ -6,6 +6,7 @@ import re
 import unicodedata
 
 from agent_harness.registry import tool
+from agent_harness.cancellation import checkpoint
 from agent_harness.tools import _stayapi, live_price, map as maps
 from agent_harness.tools._http import err
 
@@ -236,6 +237,7 @@ def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, ro
         candidates = by_query.get(queries.get(id(poi))) or []
         tried = set()
         for hit in candidates[:3]:
+            checkpoint()
             hotel_id = str(hit.get("hotel_id") or "")
             if not hotel_id or hotel_id in tried:
                 continue
@@ -352,9 +354,11 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
         prices = json.loads(
             live_price._hotel_search(city_key, checkin, checkout, adults, rooms, 200)
         )
+    checkpoint()
     _bind(results, prices, city_key)
     if meal == "none" and prices.get("hotels") and not prices.get("fallback"):
         _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms)
+    checkpoint()
     if meal == "none" and prices.get("hotels") and not prices.get("fallback") and any("quote" not in p for p in results):
         extra, _ = live_price._stayapi_fallback_json(
             city_key, city_id=prices.get("city_id"), checkin=checkin, checkout=checkout,

@@ -938,10 +938,11 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         return {"ok": True, **result}
 
     @app.post("/api/conversations/{conversation_id}/stop")
-    async def stop(conversation_id: str, uid: str = Depends(user_id)) -> dict[str, Any]:
+    async def stop(conversation_id: str, run_id: str | None = None,
+                   uid: str = Depends(user_id)) -> dict[str, Any]:
         if not store.get_conversation(uid, conversation_id):
             raise HTTPException(status_code=404, detail="not_found")
-        return {"ok": manager.stop(uid, conversation_id)}
+        return {"ok": manager.stop(uid, conversation_id, run_id)}
 
     @app.get("/api/conversations/{conversation_id}/stream")
     async def stream(

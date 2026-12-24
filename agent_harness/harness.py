@@ -115,9 +115,7 @@ class AgentHarness:
         self._call_counts: dict[str, int] = {}
 
         #: 外部注入的停止判断（serve 层用：用户点了"停止"）。
-        #: **默认 None** —— CLI 与测试完全不受影响。只在每步开始时问一次，
-        #: 不打断正在进行的工具调用：中途掐断会留下"有 tool_calls 没有结果"的
-        #: 半截 messages，下一次请求直接 400。
+        #: 在模型与工具调用前后检查，中断时回滚这一轮未配对的消息。
         self.should_stop: Optional[Callable[[], bool]] = None
 
         #: 本会话的"看过哪些图"种子（Web 层注入：读 ``shown_photos`` 表里
@@ -185,15 +183,24 @@ class AgentHarness:
         photo_shown.begin(self._recent_history(), extra=self._photo_seed_rows())
         # 同一轮里重复的 search / poi_info 直接命中缓存，不再重复联网。
         tool_cache.begin()
+        previous = list(self.messages) if self.should_stop else None
         try:
             return self._run_turn(user_input)
         finally:
+            if previous is not None and self.should_stop and self.should_stop():
+                self.messages = previous
             # **必须收尾**：额度是 contextvar，同一线程里下一轮会沿用同一个上下文。
             # 不清掉，"上一轮用掉了 5 张"会变成"这一轮一开始就没额度"。
             photo_budget.end()
             # 展示记录也不需要提交：下一轮会从 messages 重新种入。
             photo_shown.end()
             tool_cache.end()
+
+    def _stopped(self, step: int) -> bool:
+        if self.should_stop and self.should_stop():
+            self._emit("error", step, {"message": "用户停止", "stopped": True})
+            return True
+        return False
 
     def _run_turn(self, user_input: str) -> str:
         # 本轮追加的消息从这里开始；最后清理假图链时只碰本轮 assistant 文本。
@@ -202,16 +209,14 @@ class AgentHarness:
         photo_retry_used = False
 
         for step in range(1, self.config.max_steps + 1):
-            # 用户点了"停止"：在**步与步之间**收尾。这里返回空串，由 serve 层
-            # 把消息状态置为 stopped；不 emit final_answer，避免前端把空回复
-            # 当成正常答案渲染。
-            if self.should_stop is not None and self.should_stop():
-                self._emit("error", step, {"message": "用户停止", "stopped": True})
+            if self._stopped(step):
                 return ""
 
             self._emit("step_start", step)
 
             response = self._call_llm(step)
+            if self._stopped(step):
+                return ""
             self.messages.append(response.to_assistant_message())
             self._emit(
                 "llm_response",
@@ -296,6 +301,8 @@ class AgentHarness:
 
             step_has_loop = False
             for call in response.tool_calls:
+                if self._stopped(step):
+                    return ""
                 signature = self._signature(call)
                 self._call_counts[signature] = self._call_counts.get(signature, 0) + 1
 
@@ -315,6 +322,8 @@ class AgentHarness:
                     continue
 
                 result = self._execute_one(call)
+                if self._stopped(step):
+                    return ""
                 self.messages.append(result.to_tool_message())
                 self._emit("tool_result", step, result.to_event_payload())
 
@@ -379,6 +388,8 @@ class AgentHarness:
 
     def _force_final_answer(self, step: int, turn_start: int = 0) -> str:
         """去掉工具调用的可能，强行让模型给出一个收尾答案。"""
+        if self._stopped(step):
+            return ""
         try:
             response = self.llm.chat(
                 self.messages,
@@ -389,6 +400,8 @@ class AgentHarness:
             self._emit("error", step, {"message": f"{type(exc).__name__}: {exc}"})
             raise
 
+        if self._stopped(step):
+            return ""
         content = dsml.strip(response.content or "")
         if not content.strip():
             # tool_choice="none" 下模型仍想调工具时会把调用写成 DSML 正文，

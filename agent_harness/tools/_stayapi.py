@@ -48,6 +48,7 @@ from typing import Any
 import requests
 
 from agent_harness.tools._http import clamp_int, get_env
+from agent_harness.cancellation import checkpoint
 
 __all__ = [
     "BASE",
@@ -199,6 +200,7 @@ def _request(path: str, params: dict[str, Any]) -> tuple[dict[str, Any] | None, 
     now = time.time()
     last_error = ""
     for index, key in keys:
+        checkpoint()
         until = _EXHAUSTED.get(index)
         if until is not None:
             if until > now:
@@ -488,6 +490,7 @@ def _fetch_booking_rows(
     retrieved_at: Any = None
     pages_fetched = 0
     for page in range(pages):
+        checkpoint()
         params = {
             "dest_id": str(dest["dest_id"]),
             "dest_type": "CITY",
