@@ -43,16 +43,23 @@ _cache: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
 
 
 def intercity_path(
-    origin: str, destination: str, mode: str = "rail", date_text: str = ""
+    origin: str, destination: str, mode: str = "rail", date_text: str = "",
+    train: str = "", depart_after: str = "",
 ) -> dict[str, Any]:
     """一段跨城的**全程几何**（含两端市内接驳），供路线页绘制。
 
     ``origin`` / ``destination`` 是 ``"纬度,经度"``（与 ``/api/route_path`` 一致）。
     返回 ``{ok, mode, legs, option, timing, ...}``；失败给机器可读的 ``reason``，
     前端把这一段退回"两端直线"，整块不报错 —— 跨城段本来就没有沿路几何。
+
+    ``train`` / ``depart_after`` 来自产物里模型已选定的班次（``option.code`` /
+    ``option.depart``）：不带它们时地图会按"上午出发优先"重新挑一趟，中转行程里
+    就会出现"11:23 才到贵阳、卡片上却是 08:10 的车"这种换不上的假方案。
     """
     mode = "flight" if str(mode or "").lower() == "flight" else "rail"
-    key = (mode, str(origin), str(destination), str(date_text or ""))
+    train = str(train or "").strip().upper()
+    depart_after = str(depart_after or "").strip()
+    key = (mode, str(origin), str(destination), str(date_text or ""), train, depart_after)
 
     with _lock:
         hit = _cache.get(key)
@@ -61,7 +68,7 @@ def intercity_path(
             result["cached"] = True
             return result
 
-    result = _fetch(origin, destination, mode, date_text)
+    result = _fetch(origin, destination, mode, date_text, train=train, depart_after=depart_after)
 
     with _lock:
         _cache[key] = {"ts": time.time(), "result": result}
@@ -88,7 +95,8 @@ def _copy(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fetch(
-    origin: str, destination: str, mode: str, date_text: str
+    origin: str, destination: str, mode: str, date_text: str,
+    *, train: str = "", depart_after: str = "",
 ) -> dict[str, Any]:
     """真正算一次（唯一联网的地方，测试直接换掉它）。"""
     start = mapview.parse_latlng(origin)
@@ -102,6 +110,8 @@ def _fetch(
             {"name": "终点", "lat": end[0], "lng": end[1]},
             mode=mode,
             date_text=date_text,
+            depart_after=intercity.parse_hhmm(depart_after),
+            prefer_code=train,
             with_legs=True,
         )
     except intercity.RailError as exc:

@@ -46,7 +46,7 @@ from agent_harness.models import (
     ToolCall,
     ToolResult,
 )
-from agent_harness import photo_budget, photo_refs, photo_shown, tool_cache
+from agent_harness import dsml, photo_budget, photo_refs, photo_shown, tool_cache
 from agent_harness.prompts import VACATION_SYSTEM_PROMPT
 from agent_harness.registry import ToolRegistry
 
@@ -59,6 +59,19 @@ MEMORY_CHAR_BUDGET = 24000
 
 #: 压缩后替换进 content 的提示里，保留多少字符原文
 _COMPACT_PREVIEW_CHARS = 200
+
+#: 正文里只剩模型误输出的工具调用标记（DSML）时，给用户的兜底说明。
+#: 宁可说"没查全"，也不能把一屏标记发给用户或回一个空气泡。
+_DSML_EMPTY_FALLBACK = (
+    "小游这次没能把资料查全，先不给你编答案。"
+    "可以补充一下日期、预算或具体想去的地方，小游再帮你查一次。"
+)
+
+#: 强制收尾（步数用完 / 命中死循环）时模型仍想调工具：不执行，回一句实话。
+_FORCE_FINAL_FALLBACK = (
+    "这个问题查到的信息还不够完整，小游先不下结论。"
+    "可以补一句更具体的条件（比如日期、人数或想去的景点），小游再帮你接着查。"
+)
 
 #: 死循环检测命中时，回填给模型的提示（它同时也是"这条 tool_call 的结果"）
 _LOOP_REMINDER = json.dumps(
@@ -217,7 +230,13 @@ class AgentHarness:
 
             # 终止条件①：模型不再要求调用工具
             if not response.has_tool_calls:
-                content = response.content or ""
+                raw_content = response.content or ""
+                content = dsml.strip(raw_content)
+                if raw_content.strip() and not content.strip():
+                    # 正文全是误输出的工具调用标记（可能被截断、解析不出调用）：
+                    # 不能把空白当最终答案发出去
+                    logger.warning("final content only had DSML markup; using fallback")
+                    content = _DSML_EMPTY_FALLBACK
                 missing = photo_refs.missing_local_photos(content)
                 if missing:
                     # 生成端第一道闸：模型没调工具、却凭历史格式编了本地图链。
@@ -370,7 +389,11 @@ class AgentHarness:
             self._emit("error", step, {"message": f"{type(exc).__name__}: {exc}"})
             raise
 
-        content = response.content or ""
+        content = dsml.strip(response.content or "")
+        if not content.strip():
+            # tool_choice="none" 下模型仍想调工具时会把调用写成 DSML 正文，
+            # 解析出来已被 from_api 收进 tool_calls（下面丢弃），这里只剩空白
+            content = _FORCE_FINAL_FALLBACK
         cleaned, missing = photo_refs.strip_invalid_local_photos(content)
         if missing:
             self._emit(

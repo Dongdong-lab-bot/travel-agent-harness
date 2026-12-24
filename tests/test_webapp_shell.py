@@ -246,7 +246,7 @@ def test_switch_version_forces_a_redraw():
     """两版的分段可能一模一样（只换了顺序或细节），不能靠 dataKey 自然变化。"""
     show = _fn(TABS, "showVersion", "  function clearDots")
     assert 'lastRouteKey = ""' in show
-    assert "loaded.routes = routes" in show
+    assert "loaded.routes = batch.routes" in show
 
 
 def test_version_number_enters_the_datakey():

@@ -28,6 +28,10 @@
   var routeSeenId = null;      // 已读提示用（「路线」标签的红点）
   var lastRouteKey = "";       // 浮层是否需要重绘
   var lastSegs = [];           // 当前这批分段：班次晚到时按索引回填卡片
+  /* 跨城"门到门"复合段的展开缓存：artId -> /api/intercity 响应（含 legs）。
+     地图侧取回 trip 后存进来，下一次渲染把复合段拆成
+     「市内接驳 → 高铁/航班 → 市内接驳」三段（见 splitCrossSeg）。 */
+  var crossTrips = {};
   var loadSeq = 0;             // 并发 load 守卫：后发的那次为准
 
   /* 住宿表格：当前渲染的行（地址链接按下标对应地图标记）与「从住宿页点地址
@@ -205,7 +209,8 @@
     if (!legs || !legs.length) return "";
     var order = [];
     legs.forEach(function (l) {
-      var cn = l.kind === "subway" ? "地铁" : (l.kind === "bus" ? "公交" : "");
+      var cn = l.kind === "subway" ? "地铁"
+        : (l.kind === "bus" ? "公交" : (l.kind === "rail" ? "城际" : ""));
       if (cn && order.indexOf(cn) < 0) order.push(cn);
     });
     return order.length ? order.join("+") : "步行";
@@ -277,6 +282,7 @@
     currentStayRows = [];
     // 方案选择跟着这一批数据走：换会话后旧下标可能指向不存在的方案
     optBySeg = {};
+    crossTrips = {};
     loadSeq += 1;
     clearDots();
 
@@ -321,6 +327,8 @@
       });
       loaded.photos = prefetched.photos || [];
       loaded.routes = prefetched.routes || [];
+      // 与路线同一条回复里查到的车次：路线只有市内段时据此连出默认高铁段
+      loaded.trains = prefetched.trains || [];
       loaded.lodgings = prefetched.lodgings || [];
       updateDots(prefetched.list || []);
       renderTab();
@@ -377,8 +385,10 @@
     if (seq !== loadSeq) return;
     loaded.photos = photoFull.filter(Boolean);
 
-    loaded.routes = await loadRouteBatch(convId, seq);
+    var batch = await loadRouteBatch(convId, seq);
     if (seq !== loadSeq) return;
+    loaded.routes = batch.routes;
+    loaded.trains = batch.trains;
     await versionsP;
     if (seq !== loadSeq) return;
     var pvers = await loadPlanVersions(convId);
@@ -409,9 +419,9 @@
     try {
       list = (await api("/conversations/" + convId + "/artifacts?kind=route")).items || [];
     } catch (e) {
-      return [];   // 路线是增强项，失败不连累其他选项卡
+      return { routes: [], trains: [] };   // 路线是增强项，失败不连累其他选项卡
     }
-    if (seq !== loadSeq || !list.length) return [];
+    if (seq !== loadSeq || !list.length) return { routes: [], trains: [] };
 
     // 指定了版本就取那一版；否则取最新一批（列表是 created_at DESC）
     var mid = wantMid || list[0].message_id || "";
@@ -419,6 +429,33 @@
     // 列表是 created_at DESC；取最后 N 条（=最早的那几段）再反转成工具调用顺序
     group = group.slice(-MAX_ROUTE_ARTS).reverse();
 
+    var full = await Promise.all(
+      group.map(function (a) {
+        return api("/artifacts/" + a.id).catch(function () { return null; });
+      })
+    );
+    if (seq !== loadSeq) return { routes: [], trains: [] };
+    // 同一条回复里的查车次产物：模型只调了 search_train 没落跨城路线时，
+    // 前端据此把地图上已有的两个高铁站连起来（默认第一班车）
+    var trains = await loadTrainBatch(convId, seq, mid);
+    if (seq !== loadSeq) return { routes: [], trains: [] };
+    return { routes: full.filter(Boolean), trains: trains };
+  }
+
+  /** 某条回复里的车次产物（search_train）。取不到就返回空数组，不连累路线。 */
+  async function loadTrainBatch(convId, seq, mid) {
+    if (!mid) return [];
+    var list;
+    try {
+      list = (await api("/conversations/" + convId + "/artifacts?kind=trains")).items || [];
+    } catch (e) {
+      return [];
+    }
+    if (seq !== loadSeq || !list.length) return [];
+    var group = list.filter(function (a) { return (a.message_id || "") === mid; });
+    if (!group.length) return [];
+    // 同轮可能查了多次（先看余票再查价）：按调用顺序取前 4 条，逐条取完整内容
+    group = group.slice(-4).reverse();
     var full = await Promise.all(
       group.map(function (a) {
         return api("/artifacts/" + a.id).catch(function () { return null; });
@@ -484,10 +521,11 @@
 
     var seq = ++loadSeq;
     viewMid = String(mid || "");
-    var routes = await loadRouteBatch(convId, seq, viewMid);
+    var batch = await loadRouteBatch(convId, seq, viewMid);
     if (seq !== loadSeq) return;
 
-    loaded.routes = routes;
+    loaded.routes = batch.routes;
+    loaded.trains = batch.trains;
     lastRouteKey = "";
     stayFocus = null;
     setTab("route");     // 内部 renderRouteLayer()，读的就是刚换上去的这一批
@@ -811,8 +849,25 @@
         minutes: p.duration_minutes != null ? Math.round(p.duration_minutes) : null,
         transfer: p.transfer_count || 0,
         // 跨城要用出行日期查 12306（预售期只有 14 天）；市内段不用，传空即可
-        date: p.date || ""
+        date: p.date || "",
+        // 模型已选定的班次（plan_intercity 产物自带）：地图侧取接驳几何时
+        // 必须按它锁定车次，否则 /api/intercity 会重新挑一趟更早的车 ——
+        // 中转行程就会变成"11:23 才到贵阳、卡片却是 08:10 发的车"（换不上）。
+        trainCode: (p.option && p.option.code) || "",
+        departAfter: (p.option && p.option.depart) || ""
       });
+    });
+
+    // 同一段跨城（同起终点、同方向、同日期）被模型重规划多次（对比不同车次 /
+    // 衔接时间）时只保留**最后一次** —— 正文最终推荐的是它。全画出来会变成
+    // "深圳→贵阳北"连坐两遍、"贵阳北→深圳"也连坐两遍（2026-12-24 中转实测）。
+    // 市内段不在此列：同路不同耗时是重新规划的另一个版本，仍需各自保留。
+    var lastCrossSeg = {};
+    out.forEach(function (s) {
+      if (s.scope === "cross") lastCrossSeg[s.key + "|" + s.date] = s;
+    });
+    out = out.filter(function (s) {
+      return s.scope !== "cross" || lastCrossSeg[s.key + "|" + s.date] === s;
     });
 
     // 两类各自串链：跨城段与市内段的接点坐标本来就对不上（见上面 isCross 的注释），
@@ -822,7 +877,13 @@
 
     // 段数组顺序就是地图与卡片的渲染顺序（data-seg 索引与 tripOf(i) 保持一致），
     // 所以这里要把"进站前 → 跨城 → 出站后"拼对，不能简单市内在前、跨城在后。
-    return interleaveCityCross(city, cross);
+    if (cross.length) return expandCross(interleaveCityCross(city, cross));
+
+    // 没有跨城路线产物，但同一条回复里查过车次：把地图上已有的两个高铁站
+    // 连起来，车次取查到的第一班（车次参考原本就已给出，见 trainCrossSeg）
+    var trainCross = trainCrossSeg(city, loaded.trains || []);
+    if (trainCross) return interleaveCityCross(city, [trainCross]);
+    return city;
   }
 
   /** 一段公交的几套走法：第一套取自顶层（主方案），其余来自 `alternatives`。
@@ -864,6 +925,115 @@
     return list.length > 1 ? list : null;
   }
 
+  /* ------------------------------------------------------------------
+     只有查车次（trains）没有跨城路线（plan_intercity）时的高铁段
+     ------------------------------------------------------------------
+     2026-12-24 实测：用户问「坪山去东莞」，模型调了 search_train 查车次、
+     plan_route 排两端市内段（坪山创景路→深圳坪山站、东莞南站→市民中心），
+     却没有调 plan_intercity 落跨城路线。路线页只读 route 产物，于是地图上
+     两个高铁站都在、中间却没有铁轨连线。
+     车次本来就已经查到了（车次参考表，用户还没定车次）：取找到的第一班，
+     按它的首尾站补一条「站到站」的高铁段 —— 与 plan_intercity 掉落的
+     rideOnly 段同形，卡片/地图直接用 trip 里的班次，不再请求 /api/intercity。 */
+
+  /** 站点名归一：去空白、去括号，并去掉末尾「站」（"深圳坪山" = "深圳坪山站"）。
+   *  **不能用 samePlace 的包含判定**："东莞" 会被 "东莞南" 包含，两站就串了。 */
+  function stationKey(name) {
+    var s = placeName({ name: name || "" });
+    if (s.length > 1 && s.charAt(s.length - 1) === "站") s = s.slice(0, -1);
+    return s;
+  }
+
+  /** "12:11" -> 分钟数；认不出返回 null。 */
+  function hhmmMinutes(text) {
+    var m = /^(\d+):(\d{1,2})$/.exec(String(text || "").trim());
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  }
+
+  /** 由车次产物补一条高铁段：找到的第一班，车站两端的坐标取自市内段端点。
+   *  车站没出现在市内段端点里（比如虎门）就跳过 —— 不凭空编坐标。 */
+  function trainCrossSeg(city, trains) {
+    var pts = {};
+    (city || []).forEach(function (s) {
+      [s.from, s.to].forEach(function (p) {
+        if (!validLoc(p)) return;
+        var k = stationKey(p.name);
+        if (!k || pts[k]) return;
+        pts[k] = {
+          name: /站$/.test(p.name) ? p.name : p.name + "站",
+          lat: Number(p.lat),
+          lng: Number(p.lng)
+        };
+      });
+    });
+
+    var found = null;
+    (trains || []).forEach(function (art) {
+      if (found) return;
+      var p = (art && art.payload) || {};
+      var list = Array.isArray(p.trains) ? p.trains : [];
+      for (var i = 0; i < list.length && !found; i += 1) {
+        var tr = list[i] || {};
+        var a = pts[stationKey(tr.from_station)];
+        var b = pts[stationKey(tr.to_station)];
+        if (!a || !b) continue;
+        found = { tr: tr, a: a, b: b, date: tr.date || p.date || "" };
+      }
+    });
+    if (!found) return null;
+
+    var a = found.a;
+    var b = found.b;
+    var tr = found.tr;
+    var depart = String(tr.depart_time || "");
+    var arrive = String(tr.arrive_time || "");
+    var mins = hhmmMinutes(tr.duration);
+    if (mins == null && depart && arrive) {
+      var d1 = hhmmMinutes(depart);
+      var d2 = hhmmMinutes(arrive);
+      if (d1 != null && d2 != null) mins = (d2 - d1 + 1440) % 1440;
+    }
+    var ride = {
+      kind: "ride",
+      vehicle: "rail",
+      line: tr.train_no || "",
+      from_stop: { name: a.name, lat: a.lat, lng: a.lng },
+      to_stop: { name: b.name, lat: b.lat, lng: b.lng },
+      duration_minutes: mins
+    };
+    return {
+      key: "rail|" + q5(a.lat) + "," + q5(a.lng) + "|" + q5(b.lat) + "," + q5(b.lng),
+      artId: "train:" + (tr.train_no || ""),
+      mode: "rail",
+      scope: "cross",
+      rideOnly: true,
+      from: { name: a.name, lat: a.lat, lng: a.lng },
+      to: { name: b.name, lat: b.lat, lng: b.lng },
+      // 高铁段不报公里（铁路里程不在数据源里）
+      km: null,
+      minutes: mins,
+      transfer: 0,
+      date: found.date,
+      // 与 /api/intercity 的 trip 同形：卡片 meta 与状态条直接读 option
+      trip: {
+        mode: "rail",
+        option: {
+          code: tr.train_no || "",
+          depart: depart,
+          arrive: arrive,
+          arrive_next_day: !!(depart && arrive && arrive < depart),
+          from_station: a.name,
+          to_station: b.name,
+          ride_minutes: mins
+        },
+        timing: {},
+        legs: [ride]
+      },
+      via: [],
+      preloaded: [ride]
+    };
+  }
+
   /**
    * 市内段按"跨城段的起点"切成进站前 / 出站后，把跨城段夹进去：
    *
@@ -872,7 +1042,15 @@
    * 为什么不用坐标找接点：同一地点在两类产物里坐标本来就不同（实测 945 m / 1016 m，
    * 市内走 POI 检索、跨城走地理编码），判等必然失败，界面上就会变成"先跑完北京
    * 再坐高铁"。所以跨类接点只认**地名**。
-   * 找不到接点就退化成"市内全在前、跨城全在后"（改动前的行为），绝不猜位置；
+   *
+   * 两种跨城口径都要认：
+   *   a) 跨城段的起终点就是接驳点（老口径）：市内段的*终点*落在 cx.from；
+   *   b) 跨城段是"门到门"复合段（含两端接驳，终点是整趟目的地）：接驳段是
+   *      *从* cx.from 出发、或*到* cx.to 结束。2026-12-24 实测三段
+   *      「坪山创景路→深圳北（地铁）/ 高铁全程 / 广州南站→长隆（地铁）」，
+   *      跨城段 from=创景路、to=长隆游客中心，只按 a) 判一个接点都找不到，
+   *      退化成"市内全在前、跨城最后"→ 出站段 / 进站段 / 跨城 的乱序。
+   * 找不到接点绝不猜位置：剩下的市内段保持原顺序收在最后；
    * 每个 scope 仍各自最多 MAX_SEGMENTS 段。
    */
   function interleaveCityCross(city, cross) {
@@ -880,19 +1058,33 @@
     if (!city.length || !cross.length) {
       out = city.concat(cross);
     } else {
-      var tail = [];              // 没找到接点的跨城段：放最后，保持改动前的相对位置
-      var cursor = 0;
+      var rest = city.slice();
       cross.forEach(function (cx) {
-        var anchor = -1;
-        for (var i = cursor; i < city.length; i += 1) {
-          if (samePlace(city[i].to, cx.from)) { anchor = i; break; }
+        // 先把这个跨城段之前的"进站前"市内段按链式顺序取出来：
+        // 第一段起点 = 跨城出发地，或终点 = 跨城出发地（老口径）；
+        // 后续段接着上一段的终点。
+        var last = null;
+        var moved = true;
+        while (moved) {
+          moved = false;
+          for (var k = 0; k < rest.length; k += 1) {
+            var s = rest[k];
+            // 已经到跨城目的地的那段属于"出站后"，不能当前置
+            if (samePlace(s.to, cx.to)) continue;
+            var hit = samePlace(s.to, cx.from) ||
+              (last ? samePlace(s.from, last.to) : samePlace(s.from, cx.from));
+            if (!hit) continue;
+            out.push(s);
+            rest.splice(k, 1);
+            last = s;
+            moved = true;
+            break;
+          }
         }
-        if (anchor < 0) { tail.push(cx); return; }
-        while (cursor <= anchor) { out.push(city[cursor]); cursor += 1; }
         out.push(cx);
       });
-      while (cursor < city.length) { out.push(city[cursor]); cursor += 1; }
-      out = out.concat(tail);
+      // 剩下的市内段（出站后 / 对不上的）按原顺序收在最后
+      out = out.concat(rest);
     }
 
     var nCity = 0;
@@ -907,6 +1099,200 @@
       }
       return true;
     });
+  }
+
+  /** 跨城"门到门"复合段拆成三段：市内接驳 → 高铁/航班 → 市内接驳。
+   *
+   *  `/api/intercity` 的 `trip.legs` 本来就是"接驳 legs + 城际 leg + 接驳 legs"，
+   *  以前整条链塞进一个复合段：卡片写「高铁 · 全程 285 分钟」，两端接驳折进
+   *  "去车站/从车站"两行，市内段既没有换乘明细也没有自己的卡片（2026-12-24
+   *  用户反馈）。现在拆成独立三段：
+   *    - 两端接驳 = 普通市内公交段（换乘链、逐步骤、像市内卡片一样展开）；
+   *    - 城际段只留头尾站（与中转站），不写"全程"，秒数就是车上时间。
+   *  拿不到 trip / 认不出城际腿时原样返回复合段 —— 不猜。
+   */
+  function splitCrossSeg(cx, trip) {
+    if (!cx || !trip || !Array.isArray(trip.legs)) return null;
+    var k = crossRideIndex(trip);
+    if (k < 0) return null;
+    var legs = trip.legs;
+    var ride = legs[k] || {};
+    var board = ride.from_stop || null;
+    var alight = ride.to_stop || null;
+    if (!validLoc(board) || !validLoc(alight)) return null;
+    var opt = trip.option || {};
+    var timing = trip.timing || {};
+    var accLegs = legs.slice(0, k);
+    var egrLegs = legs.slice(k + 1);
+    var parts = [];
+
+    var boardPt = {
+      name: board.name || opt.from_station || "车站",
+      lat: Number(board.lat),
+      lng: Number(board.lng)
+    };
+    var alightPt = {
+      name: alight.name || opt.to_station || "车站",
+      lat: Number(alight.lat),
+      lng: Number(alight.lng)
+    };
+
+    // 起点本身就是上车那个站（或终点就是下车站）：这趟没有接驳可拆。
+    // 不判掉会多出一张"公交 · 10 分钟 深圳北站 → 深圳北站"的 0 km 空卡片
+    // （2026-12-24 实测 深圳北站→遵义站）。
+    if (accLegs.length && !samePlace(cx.from, boardPt)) {
+      parts.push({
+        key: cx.key + "|acc",
+        artId: cx.artId,
+        mode: "transit",
+        scope: "city",
+        derived: true,
+        from: cx.from,
+        to: boardPt,
+        legs: legChain(accLegs),
+        steps: stepList(tripSteps(accLegs)),
+        opts: null,
+        km: trip.access && trip.access.distance_meters != null
+          ? Math.round(trip.access.distance_meters / 100) / 10
+          : legsKm(accLegs),
+        minutes: trip.access && trip.access.minutes != null
+          ? Math.round(trip.access.minutes)
+          : legsMinutes(accLegs),
+        transfer: rideTransfers(accLegs),
+        approx: !!(trip.access && trip.access.approx),
+        leaveBy: timing.must_leave_by || "",
+        date: cx.date,
+        preloaded: accLegs
+      });
+    }
+
+    parts.push({
+      key: cx.key + "|ride",
+      artId: cx.artId,
+      mode: String(trip.mode || "").toLowerCase() === "flight" ? "flight" : "rail",
+      scope: "cross",
+      rideOnly: true,
+      from: boardPt,
+      to: alightPt,
+      // 高铁段不报公里（铁路里程不在数据源里），只写班次时间与首尾站
+      km: null,
+      minutes: opt.ride_minutes != null
+        ? Math.round(opt.ride_minutes)
+        : (ride.duration_minutes != null ? Math.round(ride.duration_minutes) : null),
+      transfer: 0,
+      date: cx.date,
+      trip: trip,
+      via: Array.isArray(opt.via) ? opt.via.slice() : [],
+      preloaded: [ride]
+    });
+
+    if (egrLegs.length && !samePlace(alightPt, cx.to)) {
+      parts.push({
+        key: cx.key + "|egr",
+        artId: cx.artId,
+        mode: "transit",
+        scope: "city",
+        derived: true,
+        from: alightPt,
+        to: cx.to,
+        legs: legChain(egrLegs),
+        steps: stepList(tripSteps(egrLegs)),
+        opts: null,
+        km: trip.egress && trip.egress.distance_meters != null
+          ? Math.round(trip.egress.distance_meters / 100) / 10
+          : legsKm(egrLegs),
+        minutes: trip.egress && trip.egress.minutes != null
+          ? Math.round(trip.egress.minutes)
+          : legsMinutes(egrLegs),
+        transfer: rideTransfers(egrLegs),
+        approx: !!(trip.egress && trip.egress.approx),
+        date: cx.date,
+        preloaded: egrLegs
+      });
+    }
+
+    return parts;
+  }
+
+  /** 有 trip 就展开、没有就原样放回（首帧 / 取不到班次时的兜底）。 */
+  function expandCross(segs) {
+    var out = [];
+    segs.forEach(function (s) {
+      if (s.scope !== "cross") { out.push(s); return; }
+      var parts = splitCrossSeg(s, crossTrips[s.artId]);
+      if (parts) out = out.concat(parts);
+      else out.push(s);
+    });
+    return out;
+  }
+
+  /** 在 trip.legs 里找"城际那一腿"：vehicle 与 mode 一致，且上下站就是班次首尾站。
+   *  不能取"第一条 rail"：出站接驳本身也可能坐城际铁路（实测珠海站→珠海长隆站）。 */
+  function crossRideIndex(trip) {
+    var legs = (trip && trip.legs) || [];
+    var opt = (trip && trip.option) || {};
+    var want = String((trip && trip.mode) || "").toLowerCase() === "flight" ? "flight" : "rail";
+    var from = opt.from_station || "";
+    var to = opt.to_station || "";
+    for (var i = 0; i < legs.length; i += 1) {
+      var l = legs[i] || {};
+      if (String(l.vehicle || "").toLowerCase() !== want) continue;
+      var lf = (l.from_stop && l.from_stop.name) || "";
+      var lt = (l.to_stop && l.to_stop.name) || "";
+      if (from && lf && !nameLike(lf, from)) continue;
+      if (to && lt && !nameLike(lt, to)) continue;
+      return i;
+    }
+    return -1;
+  }
+
+  /* 地名模糊判等（"深圳北" / "深圳北站"）：去空白与括号后相等或互相包含。 */
+  function nameLike(a, b) {
+    var na = placeName({ name: a || "" });
+    var nb = placeName({ name: b || "" });
+    if (!na || !nb) return false;
+    return na === nb || na.indexOf(nb) >= 0 || nb.indexOf(na) >= 0;
+  }
+
+  /** trip 的 legs -> 卡片步骤。stepList 认的 ``from_stop`` 是字符串、站数叫
+   *  ``stop_count``；/api/intercity 的 leg 里是对象与 ``station_count``，这里适配。 */
+  function tripSteps(legs) {
+    return (legs || []).map(function (l) {
+      return {
+        kind: l.kind,
+        vehicle: l.vehicle,
+        line: l.line,
+        step: l.step,
+        from_stop: (l.from_stop && l.from_stop.name) || "",
+        to_stop: (l.to_stop && l.to_stop.name) || "",
+        stop_count: l.station_count,
+        duration_minutes: l.duration_minutes,
+        distance_meters: l.distance_meters
+      };
+    });
+  }
+
+  /** 换乘次数 = 乘车段数 - 1（前后步行不算）。 */
+  function rideTransfers(legs) {
+    var n = 0;
+    (legs || []).forEach(function (l) { if (l && l.kind === "ride") n += 1; });
+    return n > 1 ? n - 1 : 0;
+  }
+
+  function legsKm(legs) {
+    var m = 0;
+    (legs || []).forEach(function (l) {
+      if (l && isFinite(Number(l.distance_meters))) m += Number(l.distance_meters);
+    });
+    return m > 0 ? Math.round(m / 100) / 10 : null;
+  }
+
+  function legsMinutes(legs) {
+    var total = 0;
+    (legs || []).forEach(function (l) {
+      if (l && isFinite(Number(l.duration_minutes))) total += Number(l.duration_minutes);
+    });
+    return total > 0 ? Math.round(total) : null;
   }
 
   /* 地名归一：去空白、去括号注释（"世界之窗（地铁站）" 与 "世界之窗" 是同一处）。 */
@@ -1253,12 +1639,14 @@
     };
   }
 
-  /** 「 · 50 分钟」。跨城段标「全程」：它的 duration_minutes 是**门到门**
-   *  （接驳 + 车上 + 接驳），写「高铁 · 649 分钟」会被读成车上坐 649 分钟
-   *  —— 实测 649 = 72 + 512 + 65。 */
+  /** 「 · 50 分钟」。**未拆开的**跨城复合段标「全程」：它的 duration_minutes 是
+   *  门到门总时长（接驳 + 车上 + 接驳），写「高铁 · 649 分钟」会被读成车上坐
+   *  649 分钟 —— 实测 649 = 72 + 512 + 65。拆成三段后（rideOnly）城际段写的就是
+   *  车上时间，两端接驳各自成段，不再需要「全程」这个前缀。 */
   function segMinsText(s) {
     if (s.minutes == null) return "";
-    return " · " + (s.scope === "cross" ? "全程 " : "") + s.minutes + " 分钟";
+    var whole = s.scope === "cross" && !s.rideOnly;
+    return " · " + (whole ? "全程 " : "") + s.minutes + " 分钟";
   }
 
   /** 段头徽章：色条 + 「地铁 · 50 分钟」。抽出来是因为切方案时要整块重建
@@ -1376,10 +1764,38 @@
    *  每行自带自己那一段的里程或时长。市内段的重点本来就是距离，仍是一行。
    */
   function segMetaLines(s, i) {
-    var trip = window.RouteMap && window.RouteMap.tripOf ? window.RouteMap.tripOf(i) : null;
+    // 拆出来的城际段自带 trip（不再挂在 RouteMap 的段下标上）
+    var trip = (s && s.trip) || (window.RouteMap && window.RouteMap.tripOf ? window.RouteMap.tripOf(i) : null);
     var opt = (trip && trip.option) || null;
     var timing = (trip && trip.timing) || null;
     var lines = [];
+
+    // 拆出来的城际段：只写头尾站（有中转站就串成 头 → 中转 → 尾）与班次，
+    // 两端接驳已经是独立卡片，不再重复"去车站 / 从车站"两行
+    if (s && s.scope === "cross" && s.rideOnly) {
+      var onlyFlight = s.mode === "flight";
+      if (opt && opt.code && opt.depart) {
+        var rideHead = opt.code + " " + opt.depart + "–" +
+          (opt.arrive_next_day ? "次日 " : "") + (opt.arrive || "");
+        if (opt.ride_minutes != null) rideHead += " · " + Math.round(opt.ride_minutes) + " 分钟";
+        lines.push(rideHead);
+      } else if (onlyFlight) {
+        lines.push(opt && opt.ride_minutes != null
+          ? "航班 · 飞行约 " + Math.round(opt.ride_minutes) + " 分钟（估算）"
+          : "航班 · 飞行时长估算");
+      } else {
+        lines.push("高铁");
+      }
+      var stops = [];
+      if (opt && opt.from_station) stops.push(opt.from_station);
+      (s.via || []).forEach(function (v) { if (v) stops.push(String(v)); });
+      if (opt && opt.to_station) stops.push(opt.to_station);
+      if (stops.length) lines.push(stops.join(" → "));
+      if (onlyFlight && timing && timing.check_in_minutes) {
+        lines.push("起飞前 " + timing.check_in_minutes + " 分钟到机场");
+      }
+      return lines;
+    }
 
     if (s && s.scope === "cross") {
       var flight = s.mode === "flight";
@@ -1419,8 +1835,9 @@
       return lines;
     }
 
-    if (s && s.km != null) lines.push(s.km + " km");
+    if (s && s.km != null) lines.push(s.km + " km" + (s.approx ? " · 估算" : ""));
     if (s && s.mode === "transit") lines.push("换乘 " + s.transfer + " 次");
+    if (s && s.leaveBy) lines.push(s.leaveBy + " 前出发");
     return lines.length ? lines : ["距离未知"];
   }
 
@@ -1437,6 +1854,12 @@
    *  meta 就被写回方案 1 的 8.8 km —— 卡片内部自相矛盾。
    */
   function applyTrip(i, trip) {
+    var seg = lastSegs[i] || {};
+    // 跨城"门到门"复合段拿到了 legs：拆成 市内接驳 / 高铁 / 市内接驳 三段再渲染
+    if (seg.scope === "cross" && !seg.rideOnly && trip && splitCrossSeg(seg, trip)) {
+      if (!crossTrips[seg.artId]) crossTrips[seg.artId] = trip;
+      if (S.tab === "route" && !stayFocus) { renderRouteLayer(); return; }
+    }
     var card = document.querySelector('#route-overlay .seg-card[data-seg="' + i + '"]');
     if (!card) return;
     var metaEl = card.querySelector(".seg-meta");
@@ -1458,6 +1881,9 @@
    *  用户只会看到"我点这一步，地图不动"，然后以为地图坏了。
    */
   function replanNote(s, i) {
+    // 跨城展开出来的接驳段：几何来自同一次 /api/intercity，不是"老产物没存"，
+    // 不该出现"当时没有保存地图轨迹"的横幅和重新规划按钮
+    if (s.derived) return "";
     if (s.mode !== "transit" || s.geometryKey) return "";
     var why = s.geomMissing
       ? "这一版没能保存地图轨迹（数据可能过大），"

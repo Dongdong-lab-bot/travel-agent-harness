@@ -91,6 +91,9 @@ TAKEOFF_LANDING_MINUTES = 30
 CACHE_TTL = 600.0
 _MAX_CACHE = 64
 
+#: 12306 偶发空表时的二次查询间隔（秒）。
+EMPTY_RETRY_DELAY = 0.8
+
 _cache_lock = threading.Lock()
 _cache: dict[tuple, dict[str, Any]] = {}
 
@@ -306,17 +309,50 @@ def _station_candidates(index: dict[str, Any], city: str) -> list[str]:
     return sorted(name for name in index.get("by_name") or {} if name.startswith(city))
 
 
+def _core_stations(city: str, names: list[str]) -> list[str]:
+    """只留"主城站"：站名等于城市名或以城市名开头。
+
+    12306 的 by_city 会把**下辖县市**的站也算进这座城市 —— 实测"遵义"是
+    ``[桐梓北, 桐梓东, 遵义, 遵义西, 娄山关南, 乌江寨]``，排第一的是桐梓北。
+    以前直接拿 ``names[0]`` 当查询站、也拿整张表当"到达候选"，结果
+    ``贵阳北站 → 遵义站`` 会挑出一趟开往**桐梓东**的车（不属于遵义主城），
+    地图上就变成 贵阳东→桐梓东 + 再接一段到遵义（2026-12-24 实测）。
+    主城站一个都没有时才退回全表，不猜。
+    """
+    core = [name for name in names if name == city or name.startswith(city)]
+    return core or list(names)
+
+
+def _named_station(place_name: Any, names: list[str]) -> str:
+    """端点名写着具体站（``"贵阳北站"``）时，把它认成候选里的那座站。
+
+    认不出来（餐厅名、景点名、城市名）返回空串 —— 只有**以"站"结尾且去掉"站"
+    正好是候选站名**才算，避免"深圳技术大学"因为含"深圳"被当成深圳站。
+    """
+    raw = str(place_name or "").strip()
+    if not raw.endswith("站"):
+        return ""
+    base = raw[:-1].strip()
+    return base if base in names else ""
+
+
 def _train_query(
-    from_station: str, to_station: str, date_text: str, limit: int = 20
+    from_station: str, to_station: str, date_text: str, limit: int = 20,
+    earliest_depart: str = "",
 ) -> list[dict[str, Any]]:
     """调一次 12306，把工具返回的 JSON 拆成车次列表。
 
     **不重复实现抓取**：站名字典、Cookie、限流、错误页识别都在 ``train`` 里，
     这里只负责"挑哪一趟"。12306 的余票查询会做**同城扩展**（查"深圳北→北京西"
     也会返回"福田→北京西"的车），所以一次查询就能覆盖整座城市。
+
+    ``earliest_depart`` 必须透传给 ``search_train``：它先按出发时间过滤、再截断到
+    ``limit``；反过来（只拿最早 20 趟回来再筛）会让 11:30 之后的车全部落到第 20 趟
+    之外，明明有车却报"没有直达"（2026-12-24 贵阳北→毕节实测）。
     """
     raw = train.search_train(
-        from_station, to_station, date_text, max_results=limit
+        from_station, to_station, date_text,
+        max_results=limit, earliest_depart=earliest_depart,
     )
     try:
         payload = json.loads(raw)
@@ -326,9 +362,12 @@ def _train_query(
     if payload.get("error"):
         reason = "no_service"
         message = str(payload.get("error") or "")
-        if "booking window" in message:
+        low = message.lower()
+        if "booking window" in low:
             reason = "date_out_of_window"
-        elif "unreachable" in message or "network" in message.lower():
+        elif "in the past" in low:
+            reason = "date_in_past"
+        elif "unreachable" in low or "network" in low:
             reason = "network_error"
         raise RailError(reason, message)
 
@@ -351,6 +390,7 @@ def pick_train(
     from_names: list[str],
     to_names: list[str],
     depart_after: int | None = None,
+    prefer_code: str = "",
 ) -> dict[str, Any] | None:
     """从车次列表里挑一趟"能坐的"。
 
@@ -358,8 +398,9 @@ def pick_train(
 
     1. 只要 G/D/C；
     2. 上车站/下车站必须落在两端的**候选集合**里（同城扩展会带回邻站的车）；
-    3. 若给了 ``depart_after``，丢掉更早的；
-    4. 优先 07:00–11:00 的最早一趟，否则全天最早。
+    3. 若给了 ``prefer_code``（模型已经选定的那趟），命中就原样返回；
+    4. 若给了 ``depart_after``，丢掉更早的；
+    5. 优先 07:00–11:00 的最早一趟，否则全天最早。
 
     返回 ``None`` 表示"这条线路没有可坐的车" —— 调用方必须如实报"没有直达"，
     **不许拿一条普速车或邻站的车充数**。
@@ -381,6 +422,12 @@ def pick_train(
         and (not to_set or item.get("to_station") in to_set)
     ]
     pool = tight or fast
+
+    if prefer_code:
+        want = str(prefer_code).strip().upper()
+        for item in pool:
+            if str(item.get("train_no") or "").strip().upper() == want:
+                return item
 
     if depart_after is not None:
         pool = [
@@ -497,6 +544,7 @@ def _rail_plan(
     destination_city: str,
     date_text: str,
     depart_after: int | None,
+    prefer_code: str = "",
 ) -> dict[str, Any]:
     """高铁方案：选站、查车次、定位车站、算两端接驳与赶车时间。"""
     # 城市名拿不到就不能往下走：``_station_candidates("")`` 会退回"所有站名"，
@@ -512,8 +560,8 @@ def _rail_plan(
     if station_error or index is None:
         raise RailError("station_dict", f"12306 站名字典不可用（{station_error}）")
 
-    from_names = _station_candidates(index, origin_city)
-    to_names = _station_candidates(index, destination_city)
+    from_names = _core_stations(origin_city, _station_candidates(index, origin_city))
+    to_names = _core_stations(destination_city, _station_candidates(index, destination_city))
     if not from_names or not to_names:
         raise RailError(
             "unknown_city",
@@ -525,8 +573,39 @@ def _rail_plan(
     if from_code == to_code:
         raise RailError("same_city", "出发与到达被解析成了同一座车站")
 
-    trains = _train_query(from_station, to_station, date_text)
-    chosen = pick_train(trains, from_names, to_names, depart_after)
+    earliest = fmt_hhmm(depart_after) if depart_after is not None else ""
+    want_from = _named_station(origin.get("name"), from_names)
+    want_to = _named_station(destination.get("name"), to_names)
+
+    def choose(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+        use = pool
+        fn, tn = from_names, to_names
+        # 端点明确写了某座站（"贵阳北站"）就优先落在那座站；该站没有车再退回全城。
+        # 不筛的话 destination=贵阳北站 会挑到 G2942 到贵阳东，模型只好再补一段
+        # 换站甚至重复规划，地图上就多出一条重复的高铁/换乘（2026-12-24 实测）。
+        if want_from or want_to:
+            narrowed = [
+                item for item in pool
+                if (not want_from or item.get("from_station") == want_from)
+                and (not want_to or item.get("to_station") == want_to)
+            ]
+            if narrowed:
+                use = narrowed
+                if want_from:
+                    fn = [want_from]
+                if want_to:
+                    tn = [want_to]
+        return pick_train(use, fn, tn, depart_after, prefer_code=prefer_code)
+
+    trains = _train_query(from_station, to_station, date_text, earliest_depart=earliest)
+    chosen = choose(trains)
+    if chosen is None:
+        # 12306 偶尔会对明明有车的线路返回空表（限流/波动）。实测 2026-12-24
+        # 贵阳北→毕节 第一遍空表、第二遍 10 趟；一次回落就判"无直达"会把中转
+        # 方案打断成只用 search_train，地图上缺整段高铁。隔一下重查一次再下结论。
+        time.sleep(EMPTY_RETRY_DELAY)
+        trains = _train_query(from_station, to_station, date_text, earliest_depart=earliest)
+        chosen = choose(trains)
     if chosen is None:
         raise RailError(
             "no_service",
@@ -682,6 +761,7 @@ def build_trip(
     mode: str = "auto",
     date_text: str = "",
     depart_after: int | None = None,
+    prefer_code: str = "",
     origin_city: str = "",
     destination_city: str = "",
     with_legs: bool = True,
@@ -714,7 +794,10 @@ def build_trip(
             }
 
     plan = (
-        _rail_plan(origin, destination, origin_city, destination_city, date_text, depart_after)
+        _rail_plan(
+            origin, destination, origin_city, destination_city,
+            date_text, depart_after, prefer_code=prefer_code,
+        )
         if wanted == "rail"
         else _flight_plan(origin, destination, origin_city, destination_city, date_text)
     )
@@ -964,7 +1047,19 @@ def plan_intercity(
             ),
         )
     except RailError as exc:
-        return err(f"IntercityError: {exc.message}", reason=exc.reason)
+        extra: dict[str, Any] = {"reason": exc.reason}
+        if exc.reason == "no_service" and "没有从" in exc.message:
+            # 无直达 ≠ 去不了。模型实测会直接改用 search_train 把车次写进正文，
+            # 路线页就只剩市内段、整段高铁与换乘都从地图上消失（2026-12-24 深圳→毕节）。
+            # 明确让它把行程拆到中转城市、每段各调一次本工具。
+            extra["hint"] = (
+                "No direct train. Pick a transfer city/station and call plan_intercity "
+                "again for each leg separately (origin -> transfer station, transfer "
+                "station -> destination; return trip the same way). Do not rely on "
+                "search_train alone: without intercity legs the route map has no rail "
+                "line or ticket card."
+            )
+        return err(f"IntercityError: {exc.message}", **extra)
     except Exception as exc:  # noqa: BLE001 —— 网络/解析异常统一归一给模型
         return err(f"IntercityError: {type(exc).__name__}: {exc}"[:220])
 

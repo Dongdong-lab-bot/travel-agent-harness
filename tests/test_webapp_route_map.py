@@ -309,14 +309,49 @@ def test_city_segments_straddle_the_cross_city_segment():
     只按"市内在前、跨城在后"拼，混合会话会变成先跑完北京再坐高铁：
     实测 ``c_h0u4zsun4qjl`` 的原始顺序是 跨城 / 深圳段 / 北京段，拼完必须还原成
     深圳湾公园→世界之窗 、 世界之窗→故宫博物院（跨城）、 故宫博物院→景山公园。
+
+    2026-12-24 又补了"门到门"口径：跨城段 from=创景路、to=长隆游客中心（含两端
+    接驳的复合段），进站段是 *从* 跨城起点出发（坪山创景路→深圳北）、出站段是
+    *到* 跨城终点结束（广州南站→长隆）。只认"市内段终点 == 跨城起点"时三段排成
+    出站段 / 进站段 / 跨城 —— 所以两种口径都必须认。
     """
     assert "interleaveCityCross" in TABS
     # 跨类接点只能按地名找：两类产物的坐标差 945~1016 m，判等必然失败
-    assert "samePlace(city[i].to, cx.from)" in TABS
-    # 找不到接点不许猜位置，退化成改动前的行为（跨城放最后）
-    assert "tail.push(cx)" in TABS
+    assert "samePlace(s.to, cx.from)" in TABS
+    # 门到门口径：接驳段从跨城起点出发
+    assert "samePlace(s.from, cx.from)" in TABS
+    # 已到跨城终点的那段属于"出站后"，不能当进站前置
+    assert "if (samePlace(s.to, cx.to)) continue;" in TABS
+    # 找不到接点不许猜位置：剩下的市内段保持原顺序收在最后
+    assert "out = out.concat(rest)" in TABS
     # 异地同名要挡掉：坐标相距 5 km 以上同名的不是同一处
     assert "> 5000" in TABS
+
+
+def test_route_start_and_end_pins_mark_first_head_and_last_tail():
+    """起 / 终必须钉在全程的头和尾：第一段起点、最后一段终点（2026-12-24）。
+
+    以前拿 nodes[0] / nodes[last] 当起终点：顺序排错时"起"会落到半路的出站段上；
+    跨城复合段（门到门）的端点与接驳段坐标差几百米、名字也不完全相等，
+    合并不掉就会在起终点旁边再叠一颗重复编号钉。
+    """
+    draw = RM[RM.index("function drawAll("): RM.index("function segPointsOf")]
+    assert "st.segs[0].from" in draw, "起点只能取第一段的起点"
+    assert "st.segs[st.segs.length - 1].to" in draw, "终点只能取最后一段的终点"
+    assert "sameNode(p, head)" in draw and "sameNode(p, foot)" in draw
+    assert 'isStart ? "起"' in draw and 'isEnd ? "终"' in draw
+    assert 'String(i);' in draw, "途经点编号从 1 开始，不能把起终算进去"
+
+    # 跨城复合段在多段里只留"腿"：端点交给首段 / 末段，不再叠重复编号
+    nodes = RM[RM.index("function collectNodes"): RM.index("/* 折线只有**一个**")]
+    assert 's.scope === "cross"' in nodes and "segs.length > 1" in nodes
+    assert "drop.from" in nodes and "drop.to" in nodes
+    assert "sameNode(out[i], p)" in nodes, "坐标/地名同一处只留一颗"
+
+    # 起终两钉要比途经点大一圈、层级更高，才不会被站点圆点或蓝点盖住
+    start_rule = CSS.split(".route-stop.start, .route-stop.end", 1)[1].split("}", 1)[0]
+    assert "width: 26px" in start_rule and "height: 26px" in start_rule
+    assert ".route-pin.pin-start, .route-pin.pin-end { z-index: 6; }" in CSS
 
 
 def test_cross_city_card_is_three_lines():
@@ -1204,3 +1239,150 @@ def test_degenerate_step_does_not_fit_bounds_to_max_zoom():
     focus = RM[RM.index("function focusStep") : RM.index("function selectOption")]
     assert "focusPoints(pts);" in focus
     assert "fitVisible(pts);" not in focus
+
+
+# ----------------------------------------------------------------------
+# 跨城"门到门"复合段拆三段（2026-12-24 用户反馈）：
+# 高铁段只要头尾（+ 中转站），两端市内接驳照市内公交卡片
+# ----------------------------------------------------------------------
+
+
+def test_cross_city_composite_splits_into_three_segments():
+    """拆的是展示，不是重新算：用的就是 /api/intercity 回来的 trip.legs。"""
+    assert "splitCrossSeg" in TABS and "expandCross" in TABS
+    assert "expandCross(interleaveCityCross(city, cross))" in TABS
+    for suffix in ("|acc", "|ride", "|egr"):
+        assert suffix in TABS
+    assert "rideOnly: true" in TABS
+    # 城际腿必须按 mode + 班次首尾站认：出站接驳里也可能坐城际铁路
+    #（实测珠海站→珠海长隆站就是 rail，取"第一条 rail"会拆错）
+    block = TABS[TABS.index("function crossRideIndex") : TABS.index("function nameLike")]
+    assert "from_station" in block and "to_station" in block
+    assert "from_stop" in block and "to_stop" in block
+    # 接驳段带 legs/steps（照市内公交卡片展开），城际段不报公里
+    block = TABS[TABS.index("function splitCrossSeg") : TABS.index("function expandCross")]
+    assert "tripSteps(accLegs)" in block and "tripSteps(egrLegs)" in block
+    assert "legChain(accLegs)" in block and "legChain(egrLegs)" in block
+    assert "km: null" in block
+    # 拆分要挂在班次到货之后（trip 只有那时才有）
+    apply_block = TABS[TABS.index("function applyTrip") : TABS.index("function replanNote")]
+    assert "splitCrossSeg(seg, trip)" in apply_block
+    assert "renderRouteLayer();" in apply_block
+
+
+def test_split_cross_city_card_only_stations_and_train():
+    """拆出来的城际段只写班次与头尾站（有中转站就串进去），不再写"去车站/从车站"。"""
+    block = TABS[TABS.index("function segMetaLines") : TABS.index("function segMetaHtml")]
+    ride_block = block.split('s.scope === "cross" && s.rideOnly', 1)[1].split('if (s && s.scope === "cross")', 1)[0]
+    assert "去车站" not in ride_block and "从车站" not in ride_block
+    assert "opt.from_station" in ride_block and "opt.to_station" in ride_block
+    assert 'stops.join(" → ")' in ride_block
+    # 未拆开的复合段仍保留三行兜底（取不到班次时不能让卡片空掉）
+    assert '"去车站"' in TABS and '"从车站"' in TABS
+    # 「全程」只留给未拆开的复合段；城际段写的就是车上时间
+    assert 's.scope === "cross" && !s.rideOnly' in TABS
+
+
+def test_split_cross_city_access_legs_are_drawn_like_city_transit():
+    # 拆出的接驳段有几何来源，不该弹"当时没有保存地图轨迹"的重新规划横幅
+    assert 'if (s.derived) return "";' in TABS
+    # 展开后的几何随段带进地图（preloaded），不再重复请求 /api/intercity
+    show = RM[RM.index("function show(") : RM.index("window.RouteMap = {")]
+    assert "seg.preloaded" in show and "transitCache[cacheKeyOf(seg)]" in show
+    assert "if (seg && seg.trip) storeTrip(i, seg.trip);" in show
+    # 城际段两端是车站：必须留在编号节点表里（1 深圳北站 / 2 珠海站）
+    nodes = RM[RM.index("function collectNodes") : RM.index("/* 折线只有**一个**")]
+    assert 's.scope === "cross" && !s.rideOnly && segs.length > 1' in nodes
+    # 站点名与编号节点同名时不再叠一颗标签
+    stations = RM.split("function drawStations", 1)[1].split("function markTransfers", 1)[0]
+    assert "nodeNames[nodeName({ name: s.name })]" in stations
+    # 城际段的站点由编号节点标出，不再叠站点圆点
+    transit = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
+    assert "seg.rideOnly" in transit
+
+
+
+# ----------------------------------------------------------------------
+# 只查了车次（trains）没有跨城路线：连出默认高铁段（2026-12-24）
+# ----------------------------------------------------------------------
+
+
+def test_trains_only_reply_connects_the_stations_already_on_map():
+    """模型只调 search_train + 两端市内 plan_route 时，两个高铁站都在图上。
+
+    路线页只读 route 产物，于是中间缺一条铁轨线、卡片只剩公交/地铁。
+    车次参考本来就已经查到了：取第一班、按它的首尾站补一条普通高铁段
+    （与 plan_intercity 掉落的 rideOnly 段同形），不请求 /api/intercity。
+    """
+    seg = TABS[TABS.index("function routeSegments"):TABS.index("function optList")]
+    assert "loaded.trains" in seg
+    assert "trainCrossSeg(city, loaded.trains" in seg
+    assert "interleaveCityCross(city, [trainCross])" in seg
+    # 有真正的跨城产物时走原路，不能被车次段重复画一遍
+    assert seg.index("if (cross.length) return expandCross") < seg.index("trainCrossSeg(city")
+
+    block = TABS[TABS.index("function trainCrossSeg"):TABS.index("\n  /**\n   * 市内段按")]
+    assert 'mode: "rail"' in block and 'scope: "cross"' in block
+    assert "rideOnly: true" in block
+    assert "from_station: a.name" in block and "to_station: b.name" in block
+    assert "arrive_next_day" in block
+    assert "preloaded: [ride]" in block
+    # 没出现在市内段端点里的站（虎门）不凭空猜坐标画线
+    assert "if (!a || !b) continue;" in block
+    # 找到第一班就停
+    assert "if (found) return;" in block
+    # 站名判等必须严格：samePlace 的包含判定会让「东莞」吞掉「东莞南」
+    key = TABS[TABS.index("function stationKey"):TABS.index("function hhmmMinutes")]
+    assert 'charAt(s.length - 1) === "站"' in key
+    assert "indexOf" not in key
+
+
+def test_train_rail_station_endpoints_stay_in_the_numbered_nodes():
+    # 补出的高铁段是普通跨城段，端点交给两边的市内段（站名一致、坐标相同）
+    nodes = RM[RM.index("function collectNodes"):RM.index("/* 折线只有**一个**")]
+    assert 's.scope === "cross" && !s.rideOnly && segs.length > 1' in nodes
+
+
+def test_tabs_keeps_trains_in_sync_when_switching_versions_and_loading():
+    # 切版本、旧加载路由都要把同轮车次换上，否则回看旧版会拿新版车次连线
+    show = TABS[TABS.index("  async function showVersion"):TABS.index("  // ------------------------------------------------------------ 住宿表格")]
+    assert "loaded.trains = batch.trains" in show
+    load = TABS[TABS.index("  async function load("):TABS.index("  /** 正在看的是第几版")]
+    assert "loaded.trains = batch.trains" in load
+    assert "loaded.trains = prefetched.trains" in load
+    batch = TABS[TABS.index("async function loadRouteBatch"):TABS.index("async function loadTrainBatch")]
+    assert "loadTrainBatch(convId, seq, mid)" in batch
+
+
+def test_split_cross_city_skips_empty_access_when_start_is_the_station():
+    """起点就是上车车站时不要多出一张「公交 0 km 深圳北站→深圳北站」空卡片（2026-12-24）。"""
+    block = TABS[TABS.index("function splitCrossSeg"):TABS.index("function expandCross")]
+    assert "samePlace(cx.from, boardPt)" in block
+    assert "samePlace(alightPt, cx.to)" in block
+    assert "if (accLegs.length && !samePlace(cx.from, boardPt))" in block
+    assert "if (egrLegs.length && !samePlace(alightPt, cx.to))" in block
+
+
+def test_map_locks_the_train_chosen_by_the_planner():
+    """路线页取接驳几何时要带上产物里的车次，不能让它重新挑一趟早班车。
+
+    中转衔接时（11:23 到贵阳、12:38 再走）一旦重挑，卡片会显示 08:10 的车，
+    地图也画到另一座车站 —— 看起来就是"中转段接不上/缺了一段"。
+    """
+    seg = TABS[TABS.index("function routeSegments"):TABS.index("function optList")]
+    assert "trainCode:" in seg and "departAfter:" in seg
+    fetch = RM[RM.index("function fetchIntercity"):RM.index("function fetchGeom")]
+    assert "&train=" in fetch and "seg.trainCode" in fetch
+    assert "depart_after=" in fetch and "seg.departAfter" in fetch
+
+
+def test_repeated_cross_plans_of_the_same_leg_keep_only_the_last():
+    """模型为比车次把同一段跨城规划了两遍：路线页只留最后选定的那一趟。
+
+    否则地图上会"深圳→贵阳北"连坐两遍；市内段的多版本重排不受影响。
+    """
+    seg = TABS[TABS.index("function routeSegments"):TABS.index("function optList")]
+    assert "lastCrossSeg[s.key" in seg
+    assert 's.scope !== "cross" || lastCrossSeg' in seg
+    # 去重必须发生在串链之前，否则重复段会先被串成两条并排的跨城段
+    assert seg.index("lastCrossSeg[s.key") < seg.index("chainSegments(out.filter")

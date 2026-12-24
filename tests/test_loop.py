@@ -10,13 +10,14 @@ max_steps 收尾、消息裁剪）都是对的。
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from agent_harness.config import Config
 from agent_harness.fake_llm import FakeLLM
 from agent_harness.harness import AgentHarness
-from agent_harness.models import Message, ToolCall
+from agent_harness.models import LLMResponse, Message, ToolCall
 from agent_harness.registry import ToolRegistry, ToolSpec
 from conftest import assert_messages_valid
 
@@ -182,6 +183,67 @@ def test_multi_tool_calls_in_one_turn(dummy_config, registry):
     assert len(tools) == 2, "一轮两个调用必须回填两条 tool 消息"
     assert [t.tool_call_id for t in tools] == ["call_01_fake", "call_02_fake"]
     assert_messages_valid(harness.messages)
+
+
+# ======================================================================
+# 健壮性：正文里的 DSML 工具调用标记不能当最终答案展示（2026-12-24）
+# ======================================================================
+
+_DSML_TEXT = """<｜｜DSML｜｜ calls>
+<｜｜DSML｜｜ invoke name="calculator">
+<｜｜DSML｜｜ parameter name="expression" string="true">1+1</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>"""
+
+
+class _LeakyLLM:
+    """模拟把工具调用写进正文 / 收尾轮仍想调工具的模型。"""
+
+    def __init__(self, *, leak_on_final: bool = False, leak_in_text: bool = False):
+        self.leak_on_final = leak_on_final
+        self.leak_in_text = leak_in_text
+
+    def chat(self, messages, *, tools=None, tool_choice="auto", stream=False, **kw):
+        if tool_choice == "none":
+            if self.leak_on_final:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[ToolCall(id="c_forced", name="calculator", arguments='{"expression":"1+1"}')],
+                )
+            return LLMResponse(content="最后答案", tool_calls=[])
+        if self.leak_in_text:
+            return LLMResponse(content=_DSML_TEXT, tool_calls=[])
+        return LLMResponse(
+            content=None,
+            tool_calls=[ToolCall(id="c_1", name="calculator", arguments='{"expression":"1+1"}')],
+            finish_reason="tool_calls",
+        )
+
+
+def test_force_final_answer_does_not_show_dsml_or_empty_reply(dummy_config, registry):
+    """步数用完时 tool_choice="none" 下模型仍想调工具 —— 丢弃调用、给兜底说明。"""
+    cfg = replace(dummy_config, max_steps=1)
+    harness = AgentHarness(_LeakyLLM(leak_on_final=True), registry, cfg)
+
+    out = harness.run("查一下")
+
+    assert "DSML" not in out and "<" not in out
+    assert out.strip(), "不能把空字符串当最终答案"
+    final = _events(harness, "final_answer")[-1]
+    assert final.payload["forced"] is True
+    assert final.payload["content"] == out
+    assert_messages_valid(harness.messages)
+
+
+def test_dsml_only_final_content_never_reaches_user(dummy_config, registry):
+    """正文全是 DSML 标记（没有结构化 tool_calls）时，不能把乱码或空白发给用户。"""
+    harness = AgentHarness(_LeakyLLM(leak_in_text=True), registry, dummy_config)
+
+    out = harness.run("查一下")
+
+    assert "DSML" not in out and "<｜" not in out
+    assert out.strip()
+    assert _events(harness, "final_answer")[-1].payload["content"] == out
 
 
 # ======================================================================

@@ -607,6 +607,8 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         destination: str = Query(..., alias="to", max_length=64),
         mode: str = Query("rail", max_length=16),
         date: str = Query("", max_length=16),
+        train: str = Query("", max_length=16),
+        depart_after: str = Query("", max_length=8),
         _uid: str = Depends(user_id),
     ) -> dict[str, Any]:
         """跨城段展开成**门到门三段**：市内接驳 + 城际直线 + 市内接驳。
@@ -618,18 +620,27 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
         返回的 ``legs`` 与公交同形，前端按 ``kind`` / ``vehicle`` 分别上色；
         ``option`` / ``timing`` 给抽屉里的卡片用（车次、须几点出发）。
+
+        ``train`` / ``depart_after`` 由产物里的 ``option`` 传入，保证地图上的
+        车次、上下车站与模型正文一致（中转衔接不出现"还没到就发车"的错班次）。
         """
         start = mapview.parse_latlng(origin)
         end = mapview.parse_latlng(destination)
         if start is None or end is None:
             raise HTTPException(status_code=400, detail="bad_coords")
 
+        extras: dict[str, Any] = {}
+        if train:
+            extras["train"] = train
+        if depart_after:
+            extras["depart_after"] = depart_after
         return await asyncio.to_thread(
             app_intercity.intercity_path,
             mapview.fmt(*start),
             mapview.fmt(*end),
             mode,
             date,
+            **extras,
         )
 
     @app.get("/api/ip_location")
@@ -773,6 +784,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         - ``artifacts.latest``：非 route/photos/lodging 的各 kind 最新一条完整产物；
         - ``artifacts.photos``：最多 12 条 photos 完整产物（聊天区图带 + 相册共用）；
         - ``artifacts.routes``：最新一批路线完整产物（按消息分组、按调用顺序）；
+        - ``artifacts.trains``：与路线同一条回复里的查车次产物（同轮可能查了多次）；
         - ``artifacts.lodgings``：最新一批附近住宿表格产物（同轮可能含搜索+报价两条）。
 
         旧接口一个都不删：切换版本、重新规划、发完消息后的刷新仍走它们。
@@ -806,11 +818,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         # 路线单独按 kind 查（默认 limit=50 所有 kind 共用，图多了会把路线挤出去）
         route_meta = store.list_artifacts(uid, conversation_id, kind="route")
         routes_meta: list[dict[str, Any]] = []
+        route_mid = ""
         if route_meta:
-            mid = route_meta[0].get("message_id") or ""
-            group = [a for a in route_meta if (a.get("message_id") or "") == mid]
+            route_mid = route_meta[0].get("message_id") or ""
+            group = [a for a in route_meta if (a.get("message_id") or "") == route_mid]
             # 列表是 created_at DESC；取最后 N 条（=最早的那几段）再反转成调用顺序
             routes_meta = group[-_OPENING_MAX_ROUTE_ARTS:][::-1]
+
+        # 与路线同一条回复里的车次产物。模型有时只调 search_train 查车次、
+        # 用 plan_route 排两端市内段，没有调 plan_intercity 落跨城路线 ——
+        # 前端据这份车次把已经出现在地图上的两个高铁站连起来（默认第一班）。
+        trains_meta: list[dict[str, Any]] = []
+        if route_mid:
+            train_meta = store.list_artifacts(uid, conversation_id, kind="trains")
+            group = [a for a in train_meta if (a.get("message_id") or "") == route_mid]
+            trains_meta = group[-4:][::-1]
 
         # 附近住宿表格同样单独按 kind 查：最新一版（同一消息）的搜索 + 报价产物
         lodging_meta = store.list_artifacts(uid, conversation_id, kind="lodging")
@@ -825,6 +847,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             [a["id"] for a in latest_meta.values()]
             + [a["id"] for a in photo_meta]
             + [a["id"] for a in routes_meta]
+            + [a["id"] for a in trains_meta]
             + [a["id"] for a in lodgings_meta]
             + ([latest_plan_id] if latest_plan_id else [])
         )
@@ -848,6 +871,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "latest": latest_payload,
                 "photos": [full[a["id"]] for a in photo_meta if a["id"] in full],
                 "routes": [full[a["id"]] for a in routes_meta if a["id"] in full],
+                "trains": [full[a["id"]] for a in trains_meta if a["id"] in full],
                 "lodgings": [full[a["id"]] for a in lodgings_meta if a["id"] in full],
             },
         }

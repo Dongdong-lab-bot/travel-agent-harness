@@ -965,6 +965,8 @@
      全浮出来（跨城演示里同时出现两个"起"就是这么来的）。腾讯的 Label 没有这个
      毛病，但 DOM 这套已经跑通、样式更自由，换底图时**原样保留**。 */
   var PINS = [];
+  /* 本轮绘制里带编号节点（起/终/途经）的名字集合：drawStations 据此跳过重名标签 */
+  var nodeNames = {};
   /* 同一次绘制里已经放过的符号。两条分段常常共用同一段地铁（来回都坐 2 号线），
      同一个站会被画两遍 —— 白描边叠两层，那几颗圆点看起来比别处粗一圈。 */
   var PIN_KEYS = {};
@@ -1017,16 +1019,70 @@
     PIN_KEYS = {};
   }
 
-  /** 一次绘制的全部节点（按出现顺序去重），用于"起 / 1 / 2 / 终"编号。 */
+  /** 节点地名归一：去空白、去括号注释（"长隆（游客中心）" 与 "长隆" 是同一处）。 */
+  function nodeName(p) {
+    var n = p && p.name ? String(p.name) : "";
+    if (window.App && window.App.placeName) n = window.App.placeName(p, "");
+    return n.replace(/\s+/g, "").replace(/[（(][^)）]*[)）]/g, "");
+  }
+
+  /** 两点间大致距离（米）。只用来挡"异地同名"，精度不需要高。 */
+  function nodeMeters(a, b) {
+    var R = 6371000;
+    var p1 = (Number(a.lat) * Math.PI) / 180;
+    var p2 = (Number(b.lat) * Math.PI) / 180;
+    var dp = p2 - p1;
+    var dl = ((Number(b.lng) - Number(a.lng)) * Math.PI) / 180;
+    var x = Math.sin(dp / 2) * Math.sin(dp / 2) +
+      Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(x)));
+  }
+
+  /** 两个节点是不是同一处。**坐标判等不够**：跨城段是"门到门"复合段，它的
+   *  起终点（创景路 / 长隆游客中心）与市内接驳段的同名点差 945~1016 m，
+   *  不合并就会在起点、终点各叠出两颗导航点（一颗"起"，旁边还挂个"2"）。
+   *  判据：坐标重合（<80 m）直接认；否则按地名相等/互相包含 + 5 km 内否决
+   *  异地同名（与 tabs.js 的 samePlace 同一口径）。 */
+  function sameNode(a, b) {
+    if (!a || !b) return false;
+    var la = Number(a.lat), lb = Number(b.lat), ga = Number(a.lng), gb = Number(b.lng);
+    if (!isFinite(la) || !isFinite(lb) || !isFinite(ga) || !isFinite(gb)) return false;
+    if (Math.abs(la - lb) < 0.0008 && Math.abs(ga - gb) < 0.0008) return true;
+    var na = nodeName(a), nb = nodeName(b);
+    if (!na || !nb) return false;
+    var hit = na === nb ||
+      (na.length >= 2 && nb.length >= 2 &&
+        (na.indexOf(nb) >= 0 || nb.indexOf(na) >= 0));
+    if (!hit) return false;
+    return nodeMeters(a, b) <= 5000;
+  }
+
+  /** 一次绘制的全部节点（按出现顺序去重），用于"起 / 1 / 2 / 终"编号。
+   *
+   *  **门到门跨城段（scope = "cross"）的端点不进节点表**（多段时）：
+   *  它的 from / to 就是整趟的出发地与目的地（例：创景路 → 长隆游客服务中心），
+   *  与首段起点、末段终点是同一处，但坐标差几百米、名字也不完全相等
+   *  （"坪山区创景路" vs "创景路"、"长隆野生动物世界" vs "长隆游客服务中心"），
+   *  按坐标/地名都合并不掉，硬加进来就会在起点、终点旁边再叠一颗编号钉。
+   *  端点交给首段和末段去标：跨城段若不是首段就不出 from，不是末段就不出 to。 */
   function collectNodes(segs) {
     var out = [];
-    var seen = {};
-    segs.forEach(function (s) {
-      [s.from, s.to].forEach(function (p) {
+    segs.forEach(function (s, idx) {
+      var drop = {};
+      // 拆出来的城际段（rideOnly）两端是**车站**，不是整趟的起终点：
+      // 必须进节点表，地图上才有「1 深圳北站 / 2 珠海站」的序号；只有门到门
+      // 复合段（端点 = 整趟起终点，与首末段重复）才按位置丢弃
+      if (s.scope === "cross" && !s.rideOnly && segs.length > 1) {
+        if (idx > 0) drop.from = true;
+        if (idx < segs.length - 1) drop.to = true;
+      }
+      [["from", s.from], ["to", s.to]].forEach(function (pair) {
+        if (drop[pair[0]]) return;
+        var p = pair[1];
         if (!p) return;
-        var k = q(p.lat) + "," + q(p.lng);
-        if (seen[k]) return;
-        seen[k] = true;
+        for (var i = 0; i < out.length; i += 1) {
+          if (sameNode(out[i], p)) return;
+        }
         out.push(p);
       });
     });
@@ -1280,6 +1336,8 @@
       );
       if (!s.name) return;
       if (!labelAll && !s.big) return;
+      // 编号节点（起/终/途经站）已经画过名字：再写一遍会在同一点叠出两颗"深圳北站"
+      if (nodeNames[nodeName({ name: s.name })]) return;
       addPin(esc(s.name), pt, 6, -7, "route-station-name");
     });
   }
@@ -1357,8 +1415,10 @@
         if (!isWalk) {
           rides.push(leg);
           // 站点环只标选中的那套：三套各标一遍，同一站会套三个圈，
-          // 地图上一片麻点，反而看不出自己在看哪条
-          if (isAct) drawStations(leg, style);
+          // 地图上一片麻点，反而看不出自己在看哪条。
+          // 拆出来的城际段只画头尾站（+ 中转站），这两站已是编号节点，不再叠圆点
+          if (seg.rideOnly) { /* 站点由编号节点标出 */ }
+          else if (isAct) drawStations(leg, style);
         }
       });
 
@@ -1462,21 +1522,35 @@
     // 站点标记：路线段按起点绿、终点橙、中间带序号；多点/单点标记按序显示圆点
     var marked = st.points.length > 0;
     var nodes = marked ? st.points : collectNodes(st.segs);
+    // 全程的"起 / 终"钉死在**第一段的起点**与**最后一段的终点**（多段时就是
+    // 第一段头、最后一段尾）。不能拿 nodes[0] / nodes[last] 充当：跨城复合段
+    // 的端点会被 sameNode 合并、环线回到起点时尾也会被吞掉，最后一个节点
+    // 未必是真正的终点。
+    var head = !marked && st.segs.length ? st.segs[0].from : null;
+    var foot = !marked && st.segs.length ? st.segs[st.segs.length - 1].to : null;
+    nodeNames = {};
+    nodes.forEach(function (p) {
+      var key = nodeName(p);
+      if (key) nodeNames[key] = true;
+    });
     nodes.forEach(function (p, i) {
-      var isStart = i === 0;
-      var isEnd = i === nodes.length - 1 && nodes.length > 1;
+      var isStart = !!head && sameNode(p, head);
+      var isEnd = !!foot && sameNode(p, foot) && !isStart;
       var text = marked
         ? (nodes.length > 1 ? String(i + 1) : "●")
-        : isStart ? "起" : isEnd ? "终" : String(i + 1);
+        : isStart ? "起" : isEnd ? "终" : String(i);
       var cls = "route-stop" + (marked
         ? (nodes.length > 1 ? " mark" : " start")
         : (isEnd ? " end" : isStart ? " start" : "")) +
         (marked && st.activePoint === i ? " on" : "");
+      // 起 / 终比途经点大一圈（26px），偏移取 -13 才居中
+      var off = isStart || isEnd ? -13 : -11;
       addPin(
         '<span class="' + cls + '">' + esc(text) + "</span>",
         toPoint(p.lat, p.lng),
-        -11,
-        -11
+        off,
+        off,
+        isStart ? "pin-start" : isEnd ? "pin-end" : ""
       );
       // 名字放到序号圆点**右侧**，不放在正下方：底图自己的 POI 文字
       // 一律压在点位正下方，放同一个位置必然撞字（景点/商场尤其密）。
@@ -2124,7 +2198,9 @@
       "/api/intercity?mode=" + encodeURIComponent(seg.mode) +
       "&from=" + encodeURIComponent(fix(seg.from.lat) + "," + fix(seg.from.lng)) +
       "&to=" + encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng)) +
-      (seg.date ? "&date=" + encodeURIComponent(seg.date) : "");
+      (seg.date ? "&date=" + encodeURIComponent(seg.date) : "") +
+      (seg.trainCode ? "&train=" + encodeURIComponent(seg.trainCode) : "") +
+      (seg.departAfter ? "&depart_after=" + encodeURIComponent(seg.departAfter) : "");
 
     return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (res) {
@@ -2375,6 +2451,14 @@
         st.points = points;
         st.active = -1;
         st.activePoint = -1;
+        // 跨城拆段自带几何（/api/intercity 的 legs 子集）：直接进缓存，不再重复请求
+        segs.forEach(function (seg) {
+          if (seg && seg.preloaded && seg.preloaded.length) {
+            transitCache[cacheKeyOf(seg)] = {
+              variants: [{ variant: 0, legs: seg.preloaded }]
+            };
+          }
+        });
         // 换一批数据（切版本/重新规划）→ 方案选择回到第一套。
         // 留着上一批的下标，新数据段数更少时会指向不存在的方案。
         st.activeOpt = [];
@@ -2383,6 +2467,11 @@
 
         drawAll();
         if (segs.length || st.points.length) fitAll();
+
+        // 拆出来的城际段把 trip 直接挂在段上：补一次状态条提示（班次、须几点出发）
+        segs.forEach(function (seg, i) {
+          if (seg && seg.trip) storeTrip(i, seg.trip);
+        });
 
         // 蓝点在后台补，不抢视野。
         // **空路线时定位失败不提示**：面板本来就是空的，一条"定位不可用"只会被

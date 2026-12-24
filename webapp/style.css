@@ -1155,6 +1155,12 @@ body.lb-open { overflow: hidden; }
 }
 .route-stop.end { background: var(--accent); border-color: #fff; color: #fff; }
 .route-stop.start { background: var(--ok); border-color: #fff; color: #fff; }
+/* 全程起点 / 终点比途经点大一圈、层级也最高：它们是"整条路线从哪到哪"的
+   第一眼信息，不能被站点的 8px 圆点或我的位置蓝点盖住。 */
+.route-stop.start, .route-stop.end {
+  width: 26px; height: 26px; font-size: 13px;
+  box-shadow: 0 2px 6px rgba(23, 32, 46, .35), 0 0 0 2px rgba(255, 255, 255, .9);
+}
 .route-stop.mark { background: var(--brand); border-color: #fff; color: #fff; }
 .route-stop.on { box-shadow: 0 0 0 4px var(--brand-soft), 0 1px 4px rgba(23, 32, 46, .3); }
 
@@ -1167,6 +1173,9 @@ body.lb-open { overflow: hidden; }
   pointer-events: none; white-space: nowrap;
   will-change: transform;
 }
+/* 起 / 终两颗导航钉压在最上层：站点的 8px 圆点、我的位置蓝点在它们之上
+   会把"从哪到哪"遮掉一半。 */
+.route-pin.pin-start, .route-pin.pin-end { z-index: 6; }
 .route-name {
   color: #33404f; font-size: 11px; font-weight: 600; line-height: 1.25;
   text-shadow: 0 0 2px #fff, 0 1px 2px #fff, 0 -1px 2px #fff, 0 0 6px #fff;

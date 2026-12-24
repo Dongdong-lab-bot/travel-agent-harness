@@ -133,6 +133,68 @@ def test_pick_train_returns_none_when_everything_left_early():
     assert intercity.pick_train(pool, ["深圳北"], ["北京西"], depart_after=18 * 60) is None
 
 
+def test_pick_train_prefers_the_already_chosen_train():
+    """地图侧拿产物里的 option.code 取接驳时，必须锁定同一趟车。
+
+    否则 /api/intercity 会按"上午优先"重新挑一趟更早的车，中转行程的卡片
+    就变成"还没到贵阳、却已发车"的错班次（2026-12-24 毕节中转实测）。
+    """
+    pool = [
+        _train(no="G79", depart="08:00", arrive="16:08"),
+        _train(no="G65", depart="13:00", arrive="21:00"),
+    ]
+    chosen = intercity.pick_train(pool, ["深圳北"], ["北京西"], prefer_code="G65")
+    assert chosen["train_no"] == "G65"
+    # 指定的车次不在候选里时退回正常挑法，不报错
+    fallback = intercity.pick_train(pool, ["深圳北"], ["北京西"], prefer_code="G9999")
+    assert fallback["train_no"] == "G79"
+
+
+def test_named_station_only_matches_a_real_station_name():
+    names = ["贵阳", "贵阳北", "贵阳东"]
+    assert intercity._named_station("贵阳北站", names) == "贵阳北"
+    assert intercity._named_station("贵阳东站", names) == "贵阳东"
+    # 地点名/城市名不当成车站：深圳技术大学不能因为含"深圳"就被当成深圳站
+    assert intercity._named_station("深圳技术大学", ["深圳", "深圳北"]) == ""
+    assert intercity._named_station("贵阳市", names) == ""
+
+
+def test_explicit_destination_station_is_preferred_over_morning_train_elsewhere(monkeypatch):
+    """写明"贵阳北站"却挑到去贵阳东的车，会平白多出一段换站/重复规划。"""
+    index = {
+        "by_name": {"深圳北": "IOQ", "贵阳": "GIW", "贵阳北": "KQW", "贵阳东": "KWF"},
+        "by_code": {"IOQ": "深圳北", "GIW": "贵阳", "KQW": "贵阳北", "KWF": "贵阳东"},
+        "by_city": {"深圳": ["深圳北"], "贵阳": ["贵阳", "贵阳北", "贵阳东"]},
+    }
+    pool = [
+        _train(no="G2942", frm="深圳北", to="贵阳东", depart="07:03", arrive="11:23"),
+        _train(no="G2966", frm="深圳北", to="贵阳北", depart="08:08", arrive="12:50"),
+    ]
+    monkeypatch.setattr(intercity.train, "load_station_index", lambda session: (index, None))
+    monkeypatch.setattr(intercity, "_train_query", lambda *a, **k: pool)
+    monkeypatch.setattr(
+        intercity, "_city_of",
+        lambda point: "深圳" if point["lat"] < 30 else "贵阳",
+    )
+    monkeypatch.setattr(
+        intercity, "_place_point",
+        lambda name, city="": {"name": name, "lat": 22.6 if "深圳" in name else 26.6,
+                               "lng": 114.0 if "深圳" in name else 106.6},
+    )
+    monkeypatch.setattr(intercity, "_transit_legs", lambda a, b: ([], 30))
+
+    trip = intercity.build_trip(
+        {"name": "深圳技术大学", "lat": 22.7, "lng": 114.4},
+        {"name": "贵阳北站", "lat": 26.6, "lng": 106.6},
+        mode="rail",
+        date_text="2026-12-25",
+        origin_city="深圳",
+        destination_city="贵阳",
+    )
+    assert trip["option"]["to_station"] == "贵阳北"
+    assert trip["option"]["code"] == "G2966"
+
+
 # ------------------------------------------------------------------ 赶车时间
 
 
@@ -406,3 +468,47 @@ def test_tool_surfaces_the_rail_error_reason(monkeypatch):
     out = json.loads(intercity.plan_intercity("世界之窗", "故宫博物院", mode="rail", date="2026-11-22"))
     assert out["reason"] == "no_service"
     assert "IntercityError" in out["error"]
+    # 无直达时得提醒模型拆中转段，否则它会改用 search_train，地图缺整段高铁
+    assert "transfer station" in out["hint"]
+
+
+def test_tool_passes_depart_after_into_the_12306_query(monkeypatch):
+    """只拿最早 20 趟回来再筛，会把 11:30 之后的车全截掉，误报"没有直达"。
+
+    2026-12-24 实测：贵阳北→毕节 11:30 之后有 C5874/C6382 等多趟，
+    但 ``search_train`` 默认只回最早 20 趟（最晚 11:18），下午全被丢掉。
+    """
+    _stub_sources(monkeypatch, trains=[], board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    seen = []
+
+    def fake_query(from_station, to_station, date_text, limit=20, earliest_depart=""):
+        seen.append(earliest_depart)
+        return [_train(no="C5874", depart="11:30", arrive="12:45")]
+
+    monkeypatch.setattr(intercity, "_train_query", fake_query)
+    monkeypatch.setattr(
+        intercity, "_resolve_end",
+        lambda text: SHENZHEN if "世界" in text else BEIJING,
+    )
+    out = json.loads(
+        intercity.plan_intercity(
+            "世界之窗", "故宫博物院", mode="rail", date="2026-11-22", depart_after="11:30"
+        )
+    )
+    assert out.get("ok") is True, out
+    assert seen and seen[0] == "11:30"
+    assert out["option"]["code"] == "C5874"
+
+
+def test_core_stations_drop_county_stations():
+    """by_city 会把下辖县的站也算进来：遵义排第一的是桐梓北。
+
+    不筛掉的话 贵阳北站→遵义站 会挑到开往桐梓东的车（2026-12-24 实测）。
+    """
+    assert intercity._core_stations("遵义", ["桐梓北", "桐梓东", "遵义", "遵义西"]) == [
+        "遵义",
+        "遵义西",
+    ]
+    assert intercity._core_stations("深圳", ["福田", "深圳北", "深圳"]) == ["深圳北", "深圳"]
+    # 一个主城站都没有才退回全表（不猜）
+    assert intercity._core_stations("某地", ["甲", "乙"]) == ["甲", "乙"]

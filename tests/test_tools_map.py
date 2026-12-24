@@ -1120,3 +1120,51 @@ def test_mark_location_tool_registration_points_to_mark_location():
     params = inspect.signature(spec.func).parameters
     assert set(spec.parameters["properties"]) <= set(params)
     assert "raw" not in spec.parameters["properties"]
+
+
+# ----------------------------------------------------------------------
+# 跨城铁路被公交接口当"公交线"返回：必须挡回去，改用 plan_intercity
+# ----------------------------------------------------------------------
+
+#: 2026-12-24 实测：plan_route("贵阳北站", "遵义站", "transit") 从腾讯拿到
+#: 一张 "公交 · 45 分钟"、乘车段 line=G3432。照单落库会变成普通市内段卡片，
+#: 地图上没有高铁线。
+INTERCITY_RAIL_AS_TRANSIT = {
+    "status": 0,
+    "result": {
+        "routes": [
+            {
+                "distance": 119433,
+                "duration": 45,
+                "steps": [
+                    {
+                        "mode": "TRANSIT",
+                        "duration": 45,
+                        "lines": [
+                            {
+                                "vehicle": "TRAIN",
+                                "title": "G3432",
+                                "station_count": 1,
+                                "geton": {"title": "贵阳北"},
+                                "getoff": {"title": "遵义"},
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    },
+}
+
+
+def test_plan_route_rejects_cross_city_train_as_local_transit(monkeypatch):
+    _patch(monkeypatch, [("direction/v1/transit", INTERCITY_RAIL_AS_TRANSIT)])
+    result = json.loads(
+        map_tools.plan_route("26.619448,106.674437", "27.664388,106.947542", "transit")
+    )
+    assert "cross-city train" in result["error"]
+    assert result["line"] == "G3432"
+    assert "plan_intercity" in result["hint"]
+    # 挡回去就不能再给距离/耗时，否则模型会照常当市内公交讲
+    assert "distance_meters" not in result
+    assert "duration_minutes" not in result

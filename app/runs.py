@@ -123,6 +123,107 @@ def _with_location(text: str, location: dict[str, Any] | None) -> str:
     return text + _location_note(location)
 
 
+#: 同一段行程（同起终点）短时间内重复提问的窗口（秒）。
+#: 2026-12-24 实测：用户连问两次「从现在的位置到遵义」，每轮都重新查了一遍高铁、
+#: 重排了一遍路线。10 分钟内同一段行程只算一次 —— 第二次直接提醒看已有结果。
+REPEAT_ROUTE_WINDOW_S = 600
+
+#: 重复提问时的固定提醒：不跑模型、不调工具，避免再查一遍车次。
+REPEAT_ROUTE_REPLY = (
+    "小游已经给出了哦，快去看看吧～\n\n"
+    "刚才已经为同一段行程排过路线、查过车次了，右侧「路线」和地图里可以直接看。\n"
+    "如果要换出发地、出发时间或者车次，再告诉小游就好。"
+)
+
+#: 判断"同一段行程"时先从用户原话里剥掉的泛化词（剩下的就是地名）。
+#: 长词优先（排序后替换），避免"路线图"只被剥成"图"。
+_ROUTE_NOISE = (
+    "我想知道", "我想要", "我要", "我想", "我需要", "需要", "请问", "麻烦",
+    "帮我", "帮忙", "小游", "可以", "能不能", "给我", "规划", "安排",
+    "查询", "查一下", "查查", "查", "看看", "看一下", "一下",
+    "路线图", "路线", "线路", "行程", "全程", "路程",
+    "怎么走", "怎么去", "怎么到", "如何去", "怎么",
+    "坐高铁", "高铁", "坐火车", "火车", "动车", "地铁", "公交", "高速", "坐",
+    "我现在的位置", "现在的位置", "我现在", "当前位置", "这里", "这边",
+    "出发", "从", "到", "去", "的", "了", "吧", "呀", "啊", "哈", "呢", "吗",
+    "要", "请", "和", "跟",
+)
+
+#: 像在问"怎么去 / 给路线"的句子。
+_ROUTE_INTENT_RE = re.compile(
+    r"路线|线路|行程|全程|怎么去|怎么走|怎么到|规划|高铁|动车|火车|导航|路径|路程"
+)
+
+#: 标点与空白不参与判等（"现在的位置→遵义" / "现在的位置 到 遵义"）。
+_PUNCT_RE = re.compile(r"[\s，。！？、,.!?:：;；~～…\-—“”\"'（）()]")
+
+
+def _route_signature(text: str) -> str:
+    """剥掉"路线/全程/帮我查一下"这类泛化词，只留地名，用来判断是否同一段行程。"""
+    cleaned = _PUNCT_RE.sub("", str(text or ""))
+    for word in sorted(_ROUTE_NOISE, key=len, reverse=True):
+        cleaned = cleaned.replace(word, "")
+    return cleaned
+
+
+def _route_intent(text: str) -> bool:
+    return bool(_ROUTE_INTENT_RE.search(str(text or "")))
+
+
+def _same_route_text(current: str, previous: str) -> bool:
+    """两句用户原话是不是在问同一段行程（同起终点）。
+
+    只做**整句**相等，不做包含：包含会让"遵义"误命中"深圳北到遵义站"，
+    把换了出发地的提问也拦成重复。句尾的"站 / 市 / 区 / 县"不算差异
+    （"遵义站" = "遵义"）。
+    """
+    cur = _route_signature(current)
+    prev = _route_signature(previous)
+    if cur and prev:
+        for suffix in ("站", "市", "区", "县"):
+            if cur.endswith(suffix) and len(cur) > 1:
+                cur = cur[:-1]
+            if prev.endswith(suffix) and len(prev) > 1:
+                prev = prev[:-1]
+        return cur == prev
+    # 很短的一句（「要路线」「全程呢」）：两边都在问行程才算同一段
+    return _route_intent(current) and _route_intent(previous)
+
+
+def _repeat_route_reply(user_id: str, conversation_id: str, text: str) -> str:
+    """同一段行程在窗口内又问一次 → 返回固定提醒；不是重复返回空串。
+
+    为什么在跑模型前拦：模型看到历史里已经给过路线，往往仍会再调一遍
+    plan_route / plan_intercity / search_train。这里按"最近一次出了路线或车次
+    的那轮提问"比对，同起终点就完全不再跑模型与工具，直接请用户看已有结果。
+    """
+    if not _route_intent(text):
+        return ""
+    now = time.time()
+    arts = [
+        a
+        for kind in ("route", "trains")
+        for a in store.list_artifacts(user_id, conversation_id, kind=kind, limit=8)
+        if now - float(a.get("created_at") or 0) <= REPEAT_ROUTE_WINDOW_S
+    ]
+    if not arts:
+        return ""
+    latest = max(arts, key=lambda a: float(a.get("created_at") or 0))
+    latest_mid = str(latest.get("message_id") or "")
+    if not latest_mid:
+        return ""
+    rows = list(reversed(store.list_messages(user_id, conversation_id, limit=40)))
+    previous = ""
+    for row in rows:
+        if row.get("id") == latest_mid:
+            break
+        if row.get("role") == "user":
+            previous = str(row.get("content") or "")
+    if not previous:
+        return ""
+    return REPEAT_ROUTE_REPLY if _same_route_text(text, previous) else ""
+
+
 @dataclass
 class Run:
     run_id: str
@@ -428,7 +529,19 @@ class RunManager:
             watchdog.daemon = True
             watchdog.start()
         try:
-            answer = harness.run(prompt)
+            # 同一段行程短时间内又问一遍：不跑模型、不查车次，直接提醒看已有结果。
+            repeat_reply = ""
+            try:
+                repeat_reply = _repeat_route_reply(run.user_id, run.conversation_id, text)
+            except Exception:  # noqa: BLE001 —— 查重失败就照常跑，不能挡住正常提问
+                repeat_reply = ""
+            if repeat_reply:
+                # 照样记进对话历史，否则下一轮模型看不到这一问一答
+                harness.messages.append(Message.user(prompt))
+                harness.messages.append(Message.assistant(repeat_reply))
+                answer = repeat_reply
+            else:
+                answer = harness.run(prompt)
             # 第二道兜底：harness 的生成端校验之外，写库/广播前再清一次。
             # 单测直接调或未来某条新返回路径绕过了 harness 的闸门，这里仍兜住。
             answer, _removed = photo_refs.strip_invalid_local_photos(answer)

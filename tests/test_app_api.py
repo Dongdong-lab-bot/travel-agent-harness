@@ -1157,6 +1157,28 @@ def test_opening_only_carries_the_latest_route_batch(client):
     assert [r["payload"]["from"]["name"] for r in arts["routes"]] == ["新1", "新2"]
 
 
+def test_opening_carries_trains_of_the_same_reply(client):
+    """与路线同一条回复里的车次产物要一起带给前端。
+
+    2026-12-24 实测：模型只调了 search_train + plan_route，没调
+    plan_intercity，路线页只剩市内段、高铁站之间没线。前端需要同轮车次
+    把两个已出现的车站连起来（默认第一班车）。
+    """
+    conv = _new_conv(client)
+    m1 = store.append_message(conv["id"], "user", "旧问")
+    store.add_artifact(conv["id"], m1["id"], "route", {"from": {"name": "旧段"}, "segments": []})
+    store.add_artifact(conv["id"], m1["id"], "trains", {"trains": [{"train_no": "OLD"}]})
+    m2 = store.append_message(conv["id"], "user", "坪山去东莞")
+    store.add_artifact(conv["id"], m2["id"], "trains", {"trains": [{"train_no": "D1"}]})
+    store.add_artifact(conv["id"], m2["id"], "route", {"from": {"name": "市内1"}, "segments": []})
+    store.add_artifact(conv["id"], m2["id"], "trains", {"trains": [{"train_no": "D2"}]})
+
+    arts = client.get(f"/api/conversations/{conv['id']}/opening").json()["artifacts"]
+    assert [r["payload"]["from"]["name"] for r in arts["routes"]] == ["市内1"]
+    # 只带与路线同一条回复的两条车次，旧问那条不要，且按调用顺序排
+    assert [t["payload"]["trains"][0]["train_no"] for t in arts["trains"]] == ["D1", "D2"]
+
+
 def test_opening_limits_photos_to_twelve_latest(client):
     conv = _new_conv(client)
     for i in range(14):

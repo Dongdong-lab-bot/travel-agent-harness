@@ -131,6 +131,25 @@ def test_success_is_cached_forever(monkeypatch):
     assert len(calls) == 2
 
 
+def test_chosen_train_and_depart_time_are_forwarded_and_cached_separately(monkeypatch):
+    """地图侧按产物里的 option 锁定车次：中转行程不能用重新挑的早班车。"""
+    seen = []
+
+    def build(*a, **k):
+        seen.append(k)
+        return _trip()
+
+    monkeypatch.setattr(app_intercity.intercity, "build_trip", build)
+    app_intercity.intercity_path(ORIGIN, DEST, "rail", "2026-11-22", train="G8790", depart_after="12:38")
+    assert seen[-1]["prefer_code"] == "G8790"
+    assert seen[-1]["depart_after"] == 12 * 60 + 38
+
+    # 另一趟车不能命中上一趟的缓存（否则图上仍是旧班次）
+    app_intercity.intercity_path(ORIGIN, DEST, "rail", "2026-11-22", train="C5874", depart_after="11:30")
+    assert len(seen) == 2
+    assert seen[-1]["prefer_code"] == "C5874"
+
+
 def test_failure_is_retried_once_the_ttl_passes(monkeypatch):
     """12306 限流是暂时的：失败结论只钉 60 秒，之后要能重新问。
 

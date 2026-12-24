@@ -183,6 +183,19 @@ class LLMResponse:
         finish_reason = choice.get("finish_reason")
 
         tool_calls = [ToolCall.from_api(tc) for tc in (msg.get("tool_calls") or [])]
+        content = msg.get("content")
+
+        # 模型偶尔把工具调用写成 DSML 文本标记塞进正文（实测在强制收尾轮）。
+        # 不处理就会当最终答案直接展示给用户 —— 解析回真正的 tool_calls，正文删干净。
+        if isinstance(content, str) and "DSML" in content.upper():
+            from agent_harness import dsml
+
+            if dsml.had_markup(content):
+                content, leaked = dsml.extract(content)
+                if leaked and not tool_calls:
+                    tool_calls = leaked
+                if not content.strip():
+                    content = None
 
         warning = None
         if finish_reason == "length":
@@ -192,7 +205,7 @@ class LLMResponse:
             )
 
         return cls(
-            content=msg.get("content"),
+            content=content,
             tool_calls=tool_calls,
             finish_reason=finish_reason,
             usage=data.get("usage"),

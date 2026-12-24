@@ -879,6 +879,27 @@ def mark_location(
     return json.dumps(out, ensure_ascii=False)
 
 
+#: 车次号形状（G/D/C/K/T/Z + 数字）。市内公交/地铁不会有这种线路名。
+_TRAIN_SERVICE_RE = re.compile(r"^[GDCKTZ]\d{1,5}$")
+
+
+def _rail_service_line(legs: dict[str, Any]) -> str:
+    """公交方案里出现车次号就返回它（主方案与备选都看），没有返回空串。
+
+    只认 ``kind == "ride"`` 的 ``line`` —— 步行段没有 line；地铁"2号线"、
+    "M175路" 都不会误命中。
+    """
+    variants = [legs] + list((legs or {}).get("alternatives") or [])
+    for variant in variants:
+        for seg in (variant or {}).get("segments") or []:
+            if not isinstance(seg, dict) or seg.get("kind") != "ride":
+                continue
+            line = str(seg.get("line") or "").strip().upper()
+            if _TRAIN_SERVICE_RE.match(line):
+                return line
+    return ""
+
+
 @tool(
     name="plan_route",
     description=(
@@ -1042,6 +1063,26 @@ def plan_route(
                 "in mainland China and retry, or try another mode."
             ),
         )
+
+    # 公交方案里冒出车次号（G3432 / D... / C...）→ 这是跨城铁路，不是市内公交。
+    # 腾讯偶尔把城际列车当"公交线路"返回；照常当市内段落地，地图上就只剩一张
+    # "公交 · 45 分钟"卡片、没有高铁线（2026-12-24 贵阳北→遵义实测）。
+    # 直接挡回去，让模型改用 plan_intercity 拿真实车次并画跨城段。
+    if mode_key == "transit":
+        train_line = _rail_service_line(legs)
+        if train_line:
+            return err(
+                "MapError: this segment is a cross-city train, not local transit",
+                mode=mode_key,
+                line=train_line,
+                **{"from": origin["name"], "to": destination["name"]},
+                hint=(
+                    "Call plan_intercity(from_place=..., to_place=..., mode='rail') for "
+                    "cross-city rail legs (including transfer-city legs such as "
+                    "贵阳北→遵义). It returns real 12306 trains and draws the rail "
+                    "segment on the map; plan_route is only for trips within one city."
+                ),
+            )
 
     # 公交：把这次响应里的折线随产物落库，返回值只留一个键。
     # 落库失败（没有挂钩 / 库写不进去）就不给键 —— 前端退回按起终点现取，

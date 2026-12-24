@@ -177,6 +177,76 @@ def test_llmresponse_from_api_empty_choices():
 
 
 # ----------------------------------------------------------------------
+# DSML 泄漏（模型把工具调用写成正文标记）
+# ----------------------------------------------------------------------
+
+_DSML_SAMPLE = """\n\n<｜｜DSML｜｜ calls>
+<｜｜DSML｜｜ invoke name="search">
+<｜｜DSML｜｜ parameter name="query" string="true">珠海长隆 水上乐园 冬季 开放时间</｜｜DSML｜｜ parameter>
+<｜｜DSML｜｜ parameter name="max_results" string="false">8</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+<｜｜DSML｜｜ invoke name="fetch">
+<｜｜DSML｜｜ parameter name="url" string="true">https://www.chimelong.com/zh/waterpark/index.html</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>"""
+
+
+def test_llmresponse_from_api_recovers_dsml_tool_calls():
+    """实测 2026-12-24：收尾轮 content 里全是 DSML 标记、tool_calls 为空。
+
+    必须把标记解析回真正的 tool_calls、正文清空 —— 否则乱码会被当最终答案展示。
+    """
+    data = {"choices": [{"message": {"content": _DSML_SAMPLE}, "finish_reason": "stop"}]}
+
+    resp = LLMResponse.from_api(data)
+
+    assert resp.content is None
+    assert resp.has_tool_calls
+    assert [c.name for c in resp.tool_calls] == ["search", "fetch"]
+    assert json.loads(resp.tool_calls[0].arguments) == {
+        "query": "珠海长隆 水上乐园 冬季 开放时间",
+        "max_results": 8,
+    }
+    assert json.loads(resp.tool_calls[1].arguments) == {
+        "url": "https://www.chimelong.com/zh/waterpark/index.html"
+    }
+    assert all(c.id for c in resp.tool_calls)
+
+
+def test_llmresponse_from_api_strips_dsml_but_keeps_prose():
+    text = "先帮你查一下。" + _DSML_SAMPLE
+    data = {"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+
+    resp = LLMResponse.from_api(data)
+
+    assert resp.content == "先帮你查一下。"
+    assert [c.name for c in resp.tool_calls] == ["search", "fetch"]
+
+
+def test_llmresponse_from_api_truncated_dsml_never_reaches_content():
+    """被截断的残缺标记解析不出调用，但也不能留在正文里。"""
+    text = '答案在这里<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="search">\n<｜｜DSML｜｜ parameter name="query"'
+    data = {"choices": [{"message": {"content": text}, "finish_reason": "length"}]}
+
+    resp = LLMResponse.from_api(data)
+
+    assert resp.content == "答案在这里"
+    assert resp.tool_calls == []
+
+
+def test_dsml_single_bar_and_string_false_types():
+    from agent_harness import dsml
+
+    text = '查一下。<｜DSML｜invoke name="search"><｜DSML｜parameter name="q">abc</｜DSML｜parameter>'
+    text += '<｜DSML｜parameter name="limit" string="false">5</｜DSML｜parameter></｜DSML｜invoke> 完了'
+    cleaned, calls = dsml.extract(text)
+
+    assert cleaned == "查一下。 完了"
+    assert len(calls) == 1
+    assert json.loads(calls[0].arguments) == {"q": "abc", "limit": 5}
+
+
+# ----------------------------------------------------------------------
 # ToolResult
 # ----------------------------------------------------------------------
 
