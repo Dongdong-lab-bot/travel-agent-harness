@@ -18,15 +18,31 @@ else:
 
 
 def _norm(text):
-    text = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    text = unicodedata.normalize("NFKC", str(text or "")).translate(str.maketrans({"衞": "卫", "臺": "台"})).casefold()
     if _converter:
         text = _converter.convert(text)
     return re.sub(r"[\W_]+", "", text)
 
 
+def _poi_in_city(poi, city):
+    """POI 是否属于查询城市。
+
+    腾讯的 ``ad_info.city`` 在自治州/地区是州名（如延边朝鲜族自治州），而用户查的
+    是州府/县级市（延吉、大理）；这类情况再看具体地址里有没有城市名。
+    """
+    raw = poi.get("city")
+    if not raw:
+        return True
+    name = _norm(raw).removesuffix("市")
+    if name == city or (name and (name.startswith(city) or city.startswith(name))):
+        return True
+    address = _norm(poi.get("address"))
+    return bool(city) and city in address
+
+
 def _evidence(poi, row, city):
     """坐标接近只能佐证店名。不能用距离或品牌单独认定门店。"""
-    if poi.get("city") and _norm(poi["city"]).removesuffix("市") != city:
+    if not _poi_in_city(poi, city):
         return None
     left, right = _norm(poi["name"]), _norm(row.get("name"))
     if not left or not right:
@@ -70,7 +86,7 @@ def _same_name(poi, row, city):
 
     只用于「同名但坐标相隔较远」的参考价判断，不能替代坐标核验。
     """
-    if poi.get("city") and _norm(poi["city"]).removesuffix("市") != city:
+    if not _poi_in_city(poi, city):
         return False
     left, right = _norm(poi.get("name")), _norm(row.get("name"))
     if not left or not right:
@@ -167,6 +183,84 @@ def _bind(results, prices, city):
         poi["reference_price"] = ref
 
 
+def _keyword_query(city, poi):
+    """腾讯 POI 店名 → Trip.com 关键词查询串（去公司后缀/括号，必要时补城市名）。"""
+    name = str(poi.get("name") or "").strip()
+    name = re.sub(r"(有限责任公司|有限公司)$", "", name)
+    name = re.sub(r"[()（）\[\]【】·\u30fb|丨/\\]+", " ", name)
+    name = " ".join(name.split())
+    if not name:
+        return ""
+    return name if city in name else f"{city} {name}"
+
+
+def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms):
+    """整城列表只有前几张卡时，对未命中的 POI 按店名定向查 Trip.com 单店页。
+
+    先用关键词接口找 hotel_id，再用 searchType=H 的单店搜索页拿带坐标的卡片，
+    最后仍交给 `_bind`/`_evidence` 做同名 + 坐标核验，不凭店名相近直接采信。
+    """
+    if (
+        prices.get("is_live") is not True
+        or prices.get("currency") != "CNY"
+        or prices.get("fallback")
+    ):
+        return
+    city_id = prices.get("city_id") or live_price.resolve_hotel_city_id(city_key)
+    unmatched = [
+        p for p in results
+        if not p.get("quote") and not p.get("reference_price")
+    ]
+    if not city_id or not unmatched:
+        return
+    queries = {}
+    for poi in unmatched:
+        query = _keyword_query(city_key, poi)
+        if query:
+            queries[id(poi)] = query
+    if not queries:
+        return
+    try:
+        hits = live_price.keyword_hotel_candidates(
+            city_id, list(dict.fromkeys(queries.values())), checkin, checkout
+        )
+    except Exception:  # noqa: BLE001 —— 浏览器/接口失败不能把主流程报价打断
+        return
+    by_query = {}
+    for hit in hits:
+        if hit.get("city_id") not in (None, city_id):
+            continue
+        by_query.setdefault(hit.get("query"), []).append(hit)
+    fetched_at = prices.get("fetched_at") or live_price._now_iso()
+    for poi in unmatched:
+        candidates = by_query.get(queries.get(id(poi))) or []
+        tried = set()
+        for hit in candidates[:3]:
+            hotel_id = str(hit.get("hotel_id") or "")
+            if not hotel_id or hotel_id in tried:
+                continue
+            tried.add(hotel_id)
+            search_word = hit.get("keyword") or queries[id(poi)]
+            try:
+                rows, url = live_price.search_named_hotel_rows(
+                    city_id, hotel_id, search_word, checkin, checkout, adults, rooms
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            if not rows:
+                continue
+            sub = {
+                "hotels": rows,
+                "is_live": True,
+                "currency": "CNY",
+                "fetched_at": fetched_at,
+                "source_url": rows[0].get("booking_url") or url,
+            }
+            _bind([poi], sub, city_key)
+            if poi.get("quote"):
+                break
+
+
 @tool(
     name="search_nearby_prices",
     description=(
@@ -236,7 +330,7 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
     results = nearby.get("results")
     if not results:
         return json.dumps(nearby, ensure_ascii=False)
-    if any(p.get("city") and _norm(p["city"]).removesuffix("市") != city_key for p in results):
+    if any(p.get("city") and not _poi_in_city(p, city_key) for p in results):
         return err("地图结果与查询城市不一致，请核实城市和中心点。")
     for poi in results:
         poi["status"] = "暂未查到对应报价"
@@ -259,6 +353,8 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
             live_price._hotel_search(city_key, checkin, checkout, adults, rooms, 200)
         )
     _bind(results, prices, city_key)
+    if meal == "none" and prices.get("hotels") and not prices.get("fallback"):
+        _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms)
     if meal == "none" and prices.get("hotels") and not prices.get("fallback") and any("quote" not in p for p in results):
         extra, _ = live_price._stayapi_fallback_json(
             city_key, city_id=prices.get("city_id"), checkin=checkin, checkout=checkout,

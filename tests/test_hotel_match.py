@@ -104,6 +104,7 @@ def test_nearby_price_tool_only_returns_confirmed_rows(monkeypatch):
     monkeypatch.setattr(hm.live_price, "_hotel_search", lambda *args:
                         json.dumps(prices(ROW, dict(ROW, name="无关酒店", price_per_night_cny=12))))
     monkeypatch.setattr(hm.live_price, "_stayapi_fallback_json", lambda *a, **kw: (None, "offline"))
+    monkeypatch.setattr(hm.live_price, "keyword_hotel_candidates", lambda *a, **kw: [])
     args = ("深圳", "22.544638,114.091156", "2026-12-29", "2026-12-31")
     data = json.loads(hm.search_nearby_prices(*args))
     assert data["matched_count"] == 1 and data["nights"] == 2
@@ -142,6 +143,62 @@ def test_same_name_far_becomes_reference_price_not_quote():
     tip = POI.copy()
     hm._bind([tip], prices(near), "深圳")
     assert tip["quote"]["total_price_cny"] == 1100 and "reference_price" not in tip
+
+
+def test_autonomous_prefecture_poi_county_city_is_same_city():
+    """腾讯 ad_info.city 给州名（延边朝鲜族自治州），用户查州府延吉不能判成跨城。"""
+    poi = {"name": "巴尔鲁娜酒店(延吉延边大学西市场店)", "city": "延边朝鲜族自治州",
+           "address": "吉林省延边朝鲜族自治州延吉市海兰路171-3号",
+           "location": {"lat": 42.9064, "lng": 129.5094}}
+    row = {"name": "巴爾魯娜酒店(延吉延邊大學西市場店)", "location": {"lat": 42.9065, "lng": 129.5095},
+           "price_per_night_cny": 300, "total_price_cny": 376}
+    assert hm._poi_in_city(poi, "延吉")
+    assert hm._evidence(poi, row, "延吉")
+    other = {"name": "某酒店", "city": "深圳市", "address": "广东省深圳市福田区某路1号"}
+    assert not hm._poi_in_city(other, "延吉")
+
+
+def test_named_hotel_lookup_binds_unmatched_poi_with_coordinate_check(monkeypatch):
+    """整城列表只有前 5 家时，未命中的 POI 按店名找 hotel_id 再查单店页。"""
+    poi = {"name": "海友酒店(景德镇陶溪川店)", "city": "景德镇市",
+           "address": "江西省景德镇市珠山区某路1号",
+           "location": {"lat": 29.286227, "lng": 117.221811}}
+    other = {"name": "嘉州里酒店", "city": "景德镇市", "address": "江西省景德镇市某路2号",
+             "location": {"lat": 29.29, "lng": 117.21}}
+    nearby = json.dumps({"results": [poi, other], "auto_extend": False})
+    monkeypatch.setattr(hm.live_price, "_china_today", lambda: date(2026, 12, 20))
+    monkeypatch.setattr(hm.maps, "search_nearby", lambda *a, **kw: nearby)
+    monkeypatch.setattr(hm.live_price, "_hotel_search", lambda *a, **kw: json.dumps({
+        "city_id": 305, "is_live": True, "currency": "CNY", "fetched_at": "2026-12-20T10:00",
+        "source_url": "https://hk.trip.com/hotels/list?city=305",
+        "hotels": [{"name": "無關酒店", "location": {"lat": 29.30, "lng": 117.20},
+                    "price_per_night_cny": 200, "total_price_cny": 400}]}))
+    monkeypatch.setattr(hm.live_price, "_stayapi_fallback_json", lambda *a, **kw: (None, "offline"))
+    calls = []
+
+    def fake_candidates(city_id, queries, checkin, checkout):
+        calls.append((city_id, list(queries)))
+        return [{"query": queries[0], "keyword": "海友酒店（景德鎮陶溪川店）",
+                 "hotel_id": "121052474", "city_id": 305}]
+
+    def fake_named(city_id, hotel_id, word, checkin, checkout, adults, rooms):
+        assert hotel_id == "121052474"
+        return ([{"name": "海友酒店(景德鎮陶溪川店)", "hotel_id": "121052474",
+                  "location": {"lat": 29.286227, "lng": 117.221811},
+                  "price_per_night_cny": 169, "total_price_cny": 338,
+                  "booking_url": "https://hk.trip.com/hotels/detail/?hotelId=121052474"}],
+                "https://hk.trip.com/hotels/list?city=305&searchType=H")
+
+    monkeypatch.setattr(hm.live_price, "keyword_hotel_candidates", fake_candidates)
+    monkeypatch.setattr(hm.live_price, "search_named_hotel_rows", fake_named)
+    data = json.loads(hm.search_nearby_prices("景德镇", "29.286227,117.221811", "2026-12-29", "2026-12-31"))
+    assert calls and calls[0][0] == 305
+    first, second = data["results"]
+    assert first["quote"]["total_price_cny"] == 338 and first["quote"]["platform_name"] == "海友酒店(景德鎮陶溪川店)"
+    assert "quote" not in second and "reference_price" not in second
+    # 店名相同但坐标对不上时仍不采信
+    assert hm._evidence(poi, {"name": "海友酒店(景德鎮陶溪川店)",
+                              "location": {"lat": 29.30, "lng": 117.20}}, "景德镇") is None
 
 
 def test_nearby_prices_meal_info_and_require(monkeypatch):

@@ -24,6 +24,7 @@ web/assets/spots/
 data/live_price_profile/
 data/live_price_tmp/
 data/playwright_tmp/
+data/live_price_city_ids_dynamic.json
 
 # WorkBuddy 本地工作日志（内部记录，不入库）
 .workbuddy/

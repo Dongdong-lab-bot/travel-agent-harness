@@ -125,6 +125,44 @@ def test_city_and_airport_resolution_does_not_guess_unknown():
     assert live_price.resolve_hotel_city_id("0") is None
 
 
+def test_dynamic_city_resolution_uses_keyword_lookup_and_cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(live_price, "_DYNAMIC_CITY_IDS_PATH", tmp_path / "dyn.json")
+    called = {}
+
+    def fake_lookup(keywords, **kwargs):
+        called["keywords"] = keywords
+        return [{"query": "毕节", "keyword": "畢節", "trip_type": "CT", "hotel_id": "",
+                 "city_id": 22031, "city_name": "畢節"}]
+
+    monkeypatch.setattr(live_price, "keyword_lookup", fake_lookup)
+    assert live_price.resolve_hotel_city_id_dynamic("毕节") == 22031
+    assert called["keywords"] == ["毕节"]
+    assert (tmp_path / "dyn.json").exists()
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("写入缓存后不应再次启动浏览器")
+
+    monkeypatch.setattr(live_price, "keyword_lookup", forbidden)
+    assert live_price.resolve_hotel_city_id_dynamic("毕节") == 22031
+
+    monkeypatch.setattr(live_price, "keyword_lookup", lambda *a, **k: [])
+    assert live_price.resolve_hotel_city_id_dynamic("完全不存在的地方") is None
+
+
+def test_named_hotel_url_carries_hotel_id_search_value():
+    url = live_price._named_hotel_url(305, "121052474", "海友酒店", "2026-12-29", "2026-12-31", 2, 1)
+    assert "city=305" in url and "searchType=H" in url
+    assert "searchValue=31%7C121052474_31_121052474_1" in url
+    assert "crn=1" in url and "checkin=2026-12-29" in url
+
+
+def test_city_table_covers_prefecture_level_cold_cities():
+    assert live_price.resolve_hotel_city_id("毕节") == 22031
+    assert live_price.resolve_hotel_city_id("汕尾") == 1436
+    assert live_price.resolve_hotel_city_id("恩施") is not None
+    assert live_price.resolve_hotel_city_id("大兴安岭") is not None
+
+
 def test_search_live_flights_uses_ctrip_page_and_returns_live_metadata(monkeypatch):
     called: dict = {}
     monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))

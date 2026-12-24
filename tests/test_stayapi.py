@@ -319,6 +319,7 @@ def test_live_price_falls_back_to_stayapi_for_unknown_city(monkeypatch):
     from agent_harness.tools import live_price
 
     monkeypatch.setattr(live_price, "_china_today", lambda: __import__("datetime").date(2026, 12, 18))
+    monkeypatch.setattr(live_price, "resolve_hotel_city_id_dynamic", lambda _city: None)
     monkeypatch.setattr(
         live_price,
         "_fetch_hotel_html",
@@ -351,7 +352,7 @@ def test_live_price_falls_back_to_stayapi_for_unknown_city(monkeypatch):
         }, None
 
     monkeypatch.setattr(_stayapi, "search_booking_hotels", fake_search)
-    data = json.loads(live_price.search_live_hotels("茂名", "2026-12-26", "2026-12-28"))
+    data = json.loads(live_price.search_live_hotels("未知小城", "2026-12-26", "2026-12-28"))
     assert "error" not in data
     assert data["fallback"] is True and data["fallback_reason"] == "trip_unknown_city"
     assert "StayAPI" in data["source"] and "Booking.com" in data["source"]
@@ -412,15 +413,25 @@ def test_live_price_falls_back_when_trip_page_has_no_priced_hotel(monkeypatch):
 def test_live_price_unknown_city_keeps_error_when_fallback_has_no_hotels(monkeypatch):
     from agent_harness.tools import live_price
 
+    monkeypatch.setattr(live_price, "resolve_hotel_city_id_dynamic", lambda _city: None)
     monkeypatch.setattr(_stayapi, "get_stayapi_keys", lambda: [(1, "k1")])
     monkeypatch.setattr(
         _stayapi,
         "search_booking_hotels",
         lambda *_a, **_k: ({"hotels": [], "count": 0, "source_url": "", "dest_id": None, "dest_label": ""}, None),
     )
-    data = json.loads(live_price.search_live_hotels("茂名", "2026-12-26", "2026-12-28"))
+    data = json.loads(live_price.search_live_hotels("未知小城", "2026-12-26", "2026-12-28"))
     assert "unknown city" in data["error"]
     assert "fallback" not in data
+
+
+def test_prefecture_city_known_in_table_no_longer_unknown():
+    """茂名、毕节这类地级市已补进城市表，不应再走 unknown city 兜底。"""
+    from agent_harness.tools import live_price
+
+    assert live_price.resolve_hotel_city_id("茂名") == live_price.resolve_hotel_city_id("茂名市")
+    assert live_price.resolve_hotel_city_id("茂名") is not None
+    assert live_price.resolve_hotel_city_id("毕节") == 22031
 
 
 def test_live_price_exposes_stayapi_in_tool_description_and_prompt():

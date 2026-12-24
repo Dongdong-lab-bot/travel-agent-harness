@@ -31,6 +31,7 @@ import os
 import re
 import tempfile
 import threading
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,13 @@ from agent_harness import tool_cache
 from agent_harness.registry import tool
 from agent_harness.tools import _stayapi, fetch_js
 from agent_harness.tools._http import USER_AGENT, clamp_int, err
+
+try:
+    from opencc import OpenCC
+except ImportError:  # 旧环境没有 opencc 时仍可做同字形比较
+    _opencc_t2s = None
+else:
+    _opencc_t2s = OpenCC("t2s")
 
 __all__ = [
     "search_live_flights",
@@ -59,11 +67,13 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _PROFILE_DIR = _PROJECT_ROOT / "data" / "live_price_profile"
 _TEMP_DIR = _PROJECT_ROOT / "data" / "live_price_tmp"
 _CITY_IDS_PATH = Path(__file__).with_name("_live_price_cities.json")
+_DYNAMIC_CITY_IDS_PATH = _PROJECT_ROOT / "data" / "live_price_city_ids_dynamic.json"
 _BROWSER_LOCK = threading.RLock()
 _TZ_CN = timezone(timedelta(hours=8))
 
 FLIGHT_SOURCE_URL = "https://flights.ctrip.com/online/list/oneway-{origin}-{destination}"
 HOTEL_HOST = "hk.trip.com"
+_KEYWORD_API_URL = f"https://{HOTEL_HOST}/restapi/soa2/34951/getHotelKeywords"
 
 #: 用户输入的中文城市/地区名（含常见别名）→ 机场/城市 IATA 三字码。
 #: Ctrip 的国内航班列表 URL 接受城市三字码（BJS/SHA/CTU…）或机场三字码。
@@ -210,6 +220,320 @@ def resolve_hotel_city_id(value: Any) -> int | None:
             if stripped in _HOTEL_CITY_IDS:
                 return _HOTEL_CITY_IDS[stripped]
     return _HOTEL_CITY_IDS.get(compact) or _HOTEL_CITY_IDS.get(text)
+
+
+def _city_key(value: Any) -> str:
+    """城市/地区名归一：繁转简、去标点、去掉行政后缀，只用于同名比较。"""
+    text = unicodedata.normalize("NFKC", str(value or "")).translate(str.maketrans({"衞": "卫", "臺": "台"})).strip().casefold()
+    if _opencc_t2s is not None:
+        text = _opencc_t2s.convert(text)
+    text = re.sub(r"[\W_]+", "", text)
+    for suffix in ("特别行政区", "自治州", "自治县", "地区", "盟", "市", "省"):
+        if text.endswith(suffix) and len(text) > len(suffix):
+            return text[: -len(suffix)]
+    return text
+
+
+def _load_dynamic_city_ids() -> dict[str, int]:
+    try:
+        raw = json.loads(_DYNAMIC_CITY_IDS_PATH.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 —— 运行时缓存缺失/损坏时按没有缓存处理
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        try:
+            out[str(key)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _save_dynamic_city_id(name: str, city_id: int) -> None:
+    try:
+        cache = _load_dynamic_city_ids()
+        cache[name] = int(city_id)
+        _DYNAMIC_CITY_IDS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _DYNAMIC_CITY_IDS_PATH.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
+        )
+    except Exception:  # noqa: BLE001 —— 缓存写不进去不影响本次结果
+        pass
+
+
+_KEYWORD_FETCH_JS = """
+async ([url, payloads]) => {
+  const out = [];
+  for (const payload of payloads) {
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+        credentials: 'include'
+      });
+      out.push({status: r.status, text: await r.text()});
+    } catch (e) {
+      out.push({status: 0, text: String(e)});
+    }
+  }
+  return out;
+}
+"""
+
+
+def _keyword_dates(checkin: Any, checkout: Any) -> tuple[str, str]:
+    try:
+        start = _parse_date(checkin, "checkin")
+        end = _parse_date(checkout, "checkout")
+        if end <= start:
+            raise ValueError("checkout must be after checkin")
+        return start.isoformat(), end.isoformat()
+    except Exception:  # noqa: BLE001 —— 关键词接口只借用日期上下文，缺省用明天起两晚
+        start = _china_today() + timedelta(days=1)
+        return start.isoformat(), (start + timedelta(days=2)).isoformat()
+
+
+def _keyword_payload(keyword: str, city_id: int | None, checkin: str, checkout: str) -> dict[str, Any]:
+    return {
+        "queryInfo": {"keyword": keyword, "actionType": "destination"},
+        "head": {
+            "platform": "PC",
+            "cver": "0",
+            "cid": "1798108463626.3f71zwWBI3N3",
+            "bu": "IBU",
+            "group": "trip",
+            "aid": "",
+            "sid": "",
+            "ouid": "",
+            "locale": "zh-HK",
+            "region": "HK",
+            "timezone": "8",
+            "currency": "CNY",
+            "pageId": "10320668148",
+            "vid": "1798108463626.3f71zwWBI3N3",
+            "guid": "",
+            "isSSR": False,
+            "extension": [
+                {"name": "cityId", "value": str(city_id or 38)},
+                {"name": "checkIn", "value": checkin},
+                {"name": "checkOut", "value": checkout},
+            ],
+        },
+    }
+
+
+def _parse_keyword_response(query: str, text: str) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(text or "")
+    except (TypeError, ValueError):
+        return []
+    keywords = (
+        ((data.get("data") or {}).get("mainKeywordList") or {}).get("keywords")
+        if isinstance(data, dict)
+        else None
+    )
+    if not isinstance(keywords, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in keywords:
+        if not isinstance(item, dict):
+            continue
+        keyword = item.get("keyword") if isinstance(item.get("keyword"), dict) else {}
+        info = keyword.get("keywordContentInfo") if isinstance(keyword.get("keywordContentInfo"), dict) else {}
+        hotel = keyword.get("hotelInfo") if isinstance(keyword.get("hotelInfo"), dict) else {}
+        control = item.get("controlInfo") if isinstance(item.get("controlInfo"), dict) else {}
+        region = control.get("regionInfo") if isinstance(control.get("regionInfo"), dict) else {}
+        basic = region.get("basicCityModel") if isinstance(region.get("basicCityModel"), dict) else {}
+        display = region.get("displayCityModel") if isinstance(region.get("displayCityModel"), dict) else {}
+        raw_city = basic.get("cityId")
+        try:
+            hit_city = int(raw_city) if raw_city is not None and str(raw_city).isdigit() else None
+        except (TypeError, ValueError):
+            hit_city = None
+        out.append(
+            {
+                "query": query,
+                "keyword": _clean_text(info.get("keyword")),
+                "trip_type": _clean_text(info.get("tripType")),
+                "hotel_id": _clean_text(hotel.get("hotelId")),
+                "city_id": hit_city,
+                "city_name": _clean_text(display.get("cityName")),
+            }
+        )
+    return out
+
+
+def keyword_lookup(
+    keywords: list[str],
+    *,
+    city_id: int | None = None,
+    checkin: str = "",
+    checkout: str = "",
+) -> list[dict[str, Any]]:
+    """在持久化可见浏览器上下文内批量调用 Trip.com 关键词接口。
+
+    直接 requests 请求该接口会被 whaleguard 以 HTTP 430 拦截，因此必须复用
+    与实时报价同一条可见浏览器链路；只读公开联想结果，不绕过任何验证。
+    """
+    queries = [_clean_text(k) for k in keywords if _clean_text(k)]
+    if not queries:
+        return []
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            "Playwright is not installed. Run: pip install -r requirements-web.txt"
+        ) from exc
+    ci, co = _keyword_dates(checkin, checkout)
+    payloads = [_keyword_payload(q, city_id, ci, co) for q in queries]
+    with _BROWSER_LOCK:
+        if not fetch_js._BROWSER_SLOTS.acquire(timeout=fetch_js._BROWSER_SLOT_WAIT_S):
+            raise RuntimeError("browser busy: another page is still rendering")
+        try:
+            _prepare_browser_env()
+            with sync_playwright() as driver:
+                context = _launch_persistent_context(driver)
+                try:
+                    context.add_init_script(fetch_js._INIT_SCRIPT)
+                    page = context.pages[0] if context.pages else context.new_page()
+                    page.goto(
+                        _hotel_url(int(city_id or 38), ci, co, 2, 1),
+                        timeout=45000,
+                        wait_until="domcontentloaded",
+                    )
+                    page.wait_for_timeout(1500)
+                    responses = page.evaluate(_KEYWORD_FETCH_JS, [_KEYWORD_API_URL, payloads])
+                finally:
+                    try:
+                        context.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            fetch_js._BROWSER_SLOTS.release()
+    out: list[dict[str, Any]] = []
+    if isinstance(responses, list):
+        for query, response in zip(queries, responses):
+            if isinstance(response, dict) and response.get("status") == 200:
+                out.extend(_parse_keyword_response(query, str(response.get("text") or "")))
+    return out
+
+
+def resolve_hotel_city_id_dynamic(city: Any) -> int | None:
+    """静态城市表查不到时，用 Trip.com 关键词接口动态解析并缓存 cityId。"""
+    text = _clean_text(city)
+    if not text or text.isdigit():
+        return None
+    compact = text.replace(" ", "")
+    cached = _load_dynamic_city_ids()
+    for key in (compact, _city_key(compact)):
+        if key and key in cached:
+            return cached[key]
+    try:
+        hits = keyword_lookup([compact], city_id=None)
+    except Exception:  # noqa: BLE001 —— 浏览器不可用/网络失败时按未解析处理
+        return None
+    target = _city_key(compact)
+    for hit in hits:
+        if hit.get("trip_type") != "CT" or not hit.get("city_id"):
+            continue
+        name_key = _city_key(hit.get("city_name") or hit.get("keyword"))
+        if target and name_key == target:
+            _save_dynamic_city_id(compact, int(hit["city_id"]))
+            return int(hit["city_id"])
+    return None
+
+
+def keyword_hotel_candidates(
+    city_id: int,
+    keywords: list[str],
+    checkin: str,
+    checkout: str,
+) -> list[dict[str, Any]]:
+    """按店名关键词找 Trip.com 酒店候选（只返回酒店条目 hotel_id）。"""
+    hits = keyword_lookup(keywords, city_id=city_id, checkin=checkin, checkout=checkout)
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for hit in hits:
+        if hit.get("trip_type") != "H" or not hit.get("hotel_id"):
+            continue
+        key = (str(hit.get("query") or ""), str(hit["hotel_id"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
+    return out
+
+
+def _named_hotel_url(
+    city_id: int,
+    hotel_id: str,
+    search_word: str,
+    checkin: str,
+    checkout: str,
+    adults: int,
+    rooms: int,
+) -> str:
+    query = urlencode(
+        {
+            "city": city_id,
+            "checkin": checkin,
+            "checkout": checkout,
+            "adult": adults,
+            "children": 0,
+            "crn": rooms,
+            "locale": "zh-CN",
+            "curr": "CNY",
+            "searchType": "H",
+            "searchWord": search_word,
+            "searchValue": f"31|{hotel_id}_31_{hotel_id}_1",
+        }
+    )
+    return f"https://{HOTEL_HOST}/hotels/list?{query}"
+
+
+def search_named_hotel_rows(
+    city_id: int,
+    hotel_id: str,
+    search_word: str,
+    checkin: str,
+    checkout: str,
+    adults: int,
+    rooms: int,
+) -> tuple[list[dict[str, Any]], str]:
+    """按已知 hotel_id 打开单店搜索页，返回解析到的卡片（通常 0 或 1 张）。
+
+    只走静态 HTML：无房/无结果时直接返回空列表，不再为每家未命中酒店各开一次浏览器。
+    """
+    url = _named_hotel_url(city_id, hotel_id, search_word, checkin, checkout, adults, rooms)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "zh-CN,zh;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    try:
+        response = requests.get(url, headers=headers, timeout=30)
+        response.raise_for_status()
+    except Exception:  # noqa: BLE001 —— 单店查询失败按没查到处理，不中断整次附近比价
+        return [], url
+    html = response.text or ""
+    if "hotel-card-versionb" not in html:
+        return [], response.url
+    try:
+        rows = parse_trip_hotels_html(
+            html,
+            city_id=city_id,
+            checkin=checkin,
+            checkout=checkout,
+            adults=adults,
+            rooms=rooms,
+            final_url=response.url,
+            limit=5,
+        )
+    except Exception:  # noqa: BLE001
+        rows = []
+    return rows, response.url
 
 
 def _prepare_browser_env() -> None:
@@ -975,8 +1299,11 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
 
     city_id = resolve_hotel_city_id(city)
     if city_id is None:
-        # 内置城市表主要覆盖热门城市（约 117 个）：茂名、漳州这类城市直接走
-        # StayAPI 兜底；没配 Key / 兜底也失败时仍给原来的 unknown city 错误。
+        # 静态表覆盖热门城市+全国地级市；仍不认识的（县级市/别名）再用 Trip.com
+        # 关键词接口动态解析一次并缓存到 data/，之后市内整城查询与店名兜底都能用。
+        city_id = resolve_hotel_city_id_dynamic(city)
+    if city_id is None:
+        # 内置城市表覆盖不足时先走 StayAPI 兜底；没配 Key / 兜底也失败时给原错误。
         fb, _fb_err = _stayapi_fallback_json(
             city,
             city_id=None,
