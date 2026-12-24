@@ -52,6 +52,7 @@
      打开的应该是新的那一版，而不是停在刚才回看的旧版上。 */
   var routeVersions = [];
   var viewMid = "";
+  var routeRequest = null;    // 等待中的版本与已展示的 viewMid 分开，失败可重试
 
   /* 行程版本：一次重新规划 = 一版（按 message_id 归组），与路线版本互不影响。
      ``planViewMid`` 语义同 ``viewMid``：空串 = 最新一版。 */
@@ -255,6 +256,7 @@
 
   function setTab(name) {
     if (TABS.indexOf(name) < 0) name = "flow";
+    if (name !== "route" || stayFocus) routeRequest = null;
     if (name !== "route") stayFocus = null;
     S.tab = name;
     $$("#tabs button").forEach(function (b) {
@@ -308,6 +310,7 @@
    */
   async function load(convId, seed, prefetched) {
     if (!convId) return;
+    routeRequest = null;
     currentConv = convId;
     var seq = ++loadSeq;
     // 打开会话 / 新一轮跑完 → 回到最新一版（回看旧版只是临时视图，不是状态）
@@ -417,7 +420,7 @@
   async function loadRouteBatch(convId, seq, wantMid) {
     var list;
     try {
-      list = (await api("/conversations/" + convId + "/artifacts?kind=route")).items || [];
+      list = (await api("/conversations/" + convId + "/artifacts?kind=route", { timeout: 12000 })).items || [];
     } catch (e) {
       return { routes: [], trains: [] };   // 路线是增强项，失败不连累其他选项卡
     }
@@ -429,15 +432,20 @@
     // 列表是 created_at DESC；取最后 N 条（=最早的那几段）再反转成工具调用顺序
     group = group.slice(-MAX_ROUTE_ARTS).reverse();
 
+    // 路段详情与同轮车次互不依赖。
+    var trainsPromise = loadTrainBatch(convId, seq, mid);
     var full = await Promise.all(
       group.map(function (a) {
-        return api("/artifacts/" + a.id).catch(function () { return null; });
+        return api("/artifacts/" + a.id, { timeout: 12000 }).catch(function () { return null; });
       })
     );
     if (seq !== loadSeq) return { routes: [], trains: [] };
+    if (wantMid && full.some(function (art) { return !art || !art.payload; })) {
+      return { routes: [], trains: [] };  // 不把缺段的历史路线当作完整结果
+    }
     // 同一条回复里的查车次产物：模型只调了 search_train 没落跨城路线时，
     // 前端据此把地图上已有的两个高铁站连起来（默认第一班车）
-    var trains = await loadTrainBatch(convId, seq, mid);
+    var trains = await trainsPromise;
     if (seq !== loadSeq) return { routes: [], trains: [] };
     return { routes: full.filter(Boolean), trains: trains };
   }
@@ -447,7 +455,7 @@
     if (!mid) return [];
     var list;
     try {
-      list = (await api("/conversations/" + convId + "/artifacts?kind=trains")).items || [];
+      list = (await api("/conversations/" + convId + "/artifacts?kind=trains", { timeout: 12000 })).items || [];
     } catch (e) {
       return [];
     }
@@ -458,7 +466,7 @@
     group = group.slice(-4).reverse();
     var full = await Promise.all(
       group.map(function (a) {
-        return api("/artifacts/" + a.id).catch(function () { return null; });
+        return api("/artifacts/" + a.id, { timeout: 12000 }).catch(function () { return null; });
       })
     );
     if (seq !== loadSeq) return [];
@@ -477,7 +485,7 @@
       return [];
     }
     try {
-      var data = await api("/conversations/" + convId + "/route_versions");
+      var data = await api("/conversations/" + convId + "/route_versions", { timeout: 12000 });
       var items = data.items || [];
       if (convId === currentConv) routeVersions = items;
       return items;
@@ -517,18 +525,38 @@
   async function showVersion(mid) {
     var convId = currentConv;
     if (!convId) return;
-    if (!routeVersions.length) await loadVersions(convId);
-
+    var target = String(mid || "");
+    stayFocus = null;
+    // opening 已经带回当前版本及其车次。再次点击时保留地图节点和抽屉。
+    if (target && loaded.routes && loaded.routes.length && loaded.routes.every(function (a) {
+      return a && a.payload && a.message_id === target;
+    })) {
+      routeRequest = null;
+      viewMid = target;
+      setTab("route");
+      return;
+    }
+    if (routeRequest && routeRequest.seq === loadSeq && routeRequest.mid === target &&
+        !routeRequest.failed) return;
     var seq = ++loadSeq;
-    viewMid = String(mid || "");
-    var batch = await loadRouteBatch(convId, seq, viewMid);
-    if (seq !== loadSeq) return;
-
+    var request = { mid: target, seq: seq, failed: false };
+    routeRequest = request;
+    setTab("route");
+    var versions = routeVersions.length ? null : loadVersions(convId);
+    var batch = await loadRouteBatch(convId, seq, target);
+    if (versions) await versions;
+    if (seq !== loadSeq || routeRequest !== request || convId !== currentConv) return;
+    if (!batch.routes.length) {
+      request.failed = true;
+      renderTab();
+      return;
+    }
+    routeRequest = null;
+    viewMid = target;
     loaded.routes = batch.routes;
     loaded.trains = batch.trains;
     lastRouteKey = "";
-    stayFocus = null;
-    setTab("route");     // 内部 renderRouteLayer()，读的就是刚换上去的这一批
+    renderTab();
   }
 
   // ------------------------------------------------------------ 住宿表格（版本 + 数据）
@@ -746,10 +774,20 @@
     if (!body) return;
     var name = S.tab;
 
-    // 地图页：文字区收起、地图铺满。**永远不写 #tab-body** —— 地图实例在里面会被销毁。
+    // 等待历史版本时用文字区显示状态，隐藏旧地图，保留独立的 SDK 容器。
     var wrap = $("#panel-body");
-    var mapMode = name === "route";
+    var request = name === "route" && routeRequest && routeRequest.seq === loadSeq ? routeRequest : null;
+    var mapMode = name === "route" && !request;
     if (wrap) wrap.classList.toggle("map-mode", mapMode);
+    if (request) {
+      body.innerHTML = request.failed
+        ? '<div class="empty-tab" role="alert">未能加载这一版地图。<button type="button" class="btn-ghost">重试</button></div>'
+        : '<div class="empty-tab" role="status">正在加载地图数据…</div>';
+      if (request.failed) body.querySelector("button").onclick = function () {
+        showVersion(request.mid);
+      };
+      return;
+    }
     if (mapMode) { renderRouteLayer(); return; }
 
     if (name === "flow") { body.innerHTML = renderFlow(); bindFlow(); }
