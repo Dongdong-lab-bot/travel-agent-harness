@@ -496,6 +496,47 @@ def _named_hotel_url(
     return f"https://{HOTEL_HOST}/hotels/list?{query}"
 
 
+def _trip_detail_address(html: str, hotel_id: str) -> str:
+    """只读当前门店的结构化地址，忽略推荐酒店、评论和跳转到其他店的页面。"""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(tag.string or "")
+        except ValueError:
+            continue
+        for item in data if isinstance(data, list) else [data]:
+            if not isinstance(item, dict) or item.get("@type") != "Hotel":
+                continue
+            if not re.search(rf"-hotel-detail-{re.escape(hotel_id)}/", str(item.get("url"))):
+                continue
+            address = item.get("address")
+            if isinstance(address, dict) and isinstance(address.get("streetAddress"), str):
+                return address["streetAddress"].strip()
+    return ""
+
+
+def trip_detail_address(hotel_id: str) -> str:
+    """按酒店编号核对地址，失败时保留原匹配结果。仅在本轮缓存地址，不缓存房价。"""
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", hotel_id):
+        return ""
+    checkpoint()
+    key = "trip_detail_address:" + hotel_id
+    cached = tool_cache.get(key)
+    if cached is not None:
+        return cached
+    try:
+        response = requests.get(
+            f"https://{HOTEL_HOST}/hotels/detail/?hotelId={hotel_id}",
+            headers={"User-Agent": USER_AGENT}, timeout=(2, 4), allow_redirects=False,
+        )
+        checkpoint()
+        address = _trip_detail_address(response.text, hotel_id) if response.status_code == 200 else ""
+    except requests.RequestException:
+        address = ""
+    tool_cache.put(key, address)
+    return address
+
+
 def search_named_hotel_rows(
     city_id: int,
     hotel_id: str,

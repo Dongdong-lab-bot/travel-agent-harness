@@ -41,7 +41,48 @@ def _poi_in_city(poi, city):
     return bool(city) and city in address
 
 
-def _evidence(poi, row, city):
+def _store_name(name, city):
+    """只拆末尾的分店标签，保留 LANTING 瀾庭等主体内部的空格所连接的文字。"""
+    text = unicodedata.normalize("NFKC", name).strip()
+    match = re.search(r"(?:\(([^()]+店)\)|\s+([^\s()]+店))$", text)
+    label = ""
+    if match:
+        label = _norm(match[1] or match[2]).removeprefix(city).removesuffix("店")
+        text = text[:match.start()]
+    return _norm(text).removeprefix(city + "市").removeprefix(city), label
+
+
+def _door_address(raw):
+    """腾讯会附上“(万达广场旁)”一类地标，保留楼栋、分号等实际地址信息。"""
+    text = unicodedata.normalize("NFKC", raw or "").strip()
+    return re.sub(r"(?<=号)\s*\([^()]*?(?:旁|附近|对面|隔壁|斜对面)\)$", "", text)
+
+
+def _same_door(address, detail, city):
+    """Trip 的街道排在区、市之前，腾讯通常是省市区在前。防止锦山大街与北锦山大街混淆。"""
+    # 归一化会吞掉连字符，30-5 号不能与 305 号合并。
+    if re.search(r"\d\s*[-－—/]\s*\d", address + " " + detail):
+        return False
+    address = _norm(address)
+    parts = [_norm(part) for part in re.split(r"[,，]", detail)]
+    street = parts[0]
+    if not re.fullmatch(r".{2,}(?:街|路|道|巷|弄)[0-9]+号", street):
+        return False
+    if len(parts) >= 3 and parts[2].removesuffix("市") != city:
+        return False
+    if not address.endswith(street):
+        return False
+    prefix = address[:-len(street)]
+    if prefix and not prefix.endswith(("省", "市", "区", "县", "镇", "乡", "街道")):
+        return False
+    if len(parts) >= 2 and parts[1].endswith(("区", "县")):
+        district = re.search(r"([^市区县]+[区县])(?:[^区县]*街道)?$", prefix)
+        if district and not district[1].endswith(parts[1]):
+            return False
+    return True
+
+
+def _evidence(poi, row, city, *, details=None):
     """坐标接近只能佐证店名。不能用距离或品牌单独认定门店。"""
     if not _poi_in_city(poi, city):
         return None
@@ -56,8 +97,30 @@ def _evidence(poi, row, city):
     if loc:
         p = poi["location"]
         distance = maps._haversine_meters(p["lat"], p["lng"], loc["lat"], loc["lng"])
-        if distance > 120:
+        if distance > 300:
             return None
+        if distance <= 40 or distance > 120:
+            main, branch = _store_name(poi["name"], city)
+            other, label = _store_name(row["name"], city)
+            same_main = main == other and len(main) >= 4
+            if distance > 120:
+                # 远距离只核验有报价、有门牌号的 Trip 候选，单次附近查询最多补查两家。
+                hid = str(row.get("hotel_id") or "")
+                address = _door_address(poi.get("address"))
+                if (not same_main or details is None or not hid
+                        or not re.search(r"[街路道巷弄]\d+号$", _norm(address))
+                        or not any((row.get(k) or 0) > 0 for k in ("price_per_night_cny", "total_price_cny"))):
+                    return None
+                if hid not in details and len(details) < 2:
+                    details[hid] = live_price.trip_detail_address(hid)
+                if _same_door(address, details.get(hid, ""), city):
+                    return "名称主体一致，Trip.com 详情页街道及门牌号一致"
+                return None
+            if details is not None and same_main and branch and label and branch != label:
+                short, long = sorted((branch, label), key=len)
+                if len(short) >= 2 and long.startswith(short):
+                    return "名称主体一致，分店标签为简称且坐标在40米内"
+                return None
         if a == b and len(a) >= 3:
             return "同名且坐标相近"
         # 只容许顺序变化或不影响身份的省略，不接受相似字替换（东站/西站）。
@@ -96,7 +159,7 @@ def _same_name(poi, row, city):
     return bool(a) and len(a) >= 3 and a == b
 
 
-def _bind(results, prices, city):
+def _bind(results, prices, city, *, details=None):
     """任一方向有多个可能的门店都不绑定。只把已确认的报价交给模型。"""
     if prices.get("is_live") is not True or prices.get("currency") != "CNY" or prices.get("is_mock"):
         return
@@ -104,11 +167,13 @@ def _bind(results, prices, city):
     candidates = {}
     reverse = {}
     source = "Booking.com" if prices.get("fallback") else "Trip.com"
+    if source == "Trip.com" and details is None:
+        details = {}
     for i, poi in enumerate(results):
         for j, row in enumerate(rows):
             if row.get("is_mock") or row.get("currency", "CNY") != "CNY":
                 continue
-            reason = _evidence(poi, row, city)
+            reason = _evidence(poi, row, city, details=details if source == "Trip.com" else None)
             if reason:
                 candidates.setdefault(i, []).append((j, reason))
                 reverse.setdefault(j, []).append(i)
@@ -124,6 +189,7 @@ def _bind(results, prices, city):
         if not any((row.get(k) or 0) > 0 for k in ("price_per_night_cny", "total_price_cny")):
             continue
         poi["status"] = "已匹配"
+        poi.pop("reference_price", None)
         poi["quote"] = {
             "reason": reason, "platform_name": row["name"],
             "source": source,
@@ -195,7 +261,7 @@ def _keyword_query(city, poi):
     return name if city in name else f"{city} {name}"
 
 
-def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms):
+def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms, *, details=None):
     """整城列表只有前几张卡时，对未命中的 POI 按店名定向查 Trip.com 单店页。
 
     先用关键词接口找 hotel_id，再用 searchType=H 的单店搜索页拿带坐标的卡片，
@@ -205,12 +271,13 @@ def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, ro
         prices.get("is_live") is not True
         or prices.get("currency") != "CNY"
         or prices.get("fallback")
+        or prices.get("is_mock")
     ):
         return
     city_id = prices.get("city_id") or live_price.resolve_hotel_city_id(city_key)
     unmatched = [
         p for p in results
-        if not p.get("quote") and not p.get("reference_price")
+        if not p.get("quote") and p.get("status") != "无法唯一确认门店"
     ]
     if not city_id or not unmatched:
         return
@@ -218,12 +285,16 @@ def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, ro
     for poi in unmatched:
         query = _keyword_query(city_key, poi)
         if query:
-            queries[id(poi)] = query
+            queries[id(poi)] = [query]
+            # 平台可能只收录另一种分店名，补一次主体名联想，共用原来的浏览器批次。
+            main, label = _store_name(poi["name"], city_key)
+            if label and len(main.removesuffix("酒店")) >= 4:
+                queries[id(poi)].append(f"{city_key} {main}")
     if not queries:
         return
     try:
         hits = live_price.keyword_hotel_candidates(
-            city_id, list(dict.fromkeys(queries.values())), checkin, checkout
+            city_id, list(dict.fromkeys(q for group in queries.values() for q in group)), checkin, checkout
         )
     except Exception:  # noqa: BLE001 —— 浏览器/接口失败不能把主流程报价打断
         return
@@ -233,34 +304,34 @@ def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, ro
             continue
         by_query.setdefault(hit.get("query"), []).append(hit)
     fetched_at = prices.get("fetched_at") or live_price._now_iso()
+    if details is None:
+        details = {}
+    tried = set()
+    offers = []
     for poi in unmatched:
-        candidates = by_query.get(queries.get(id(poi))) or []
-        tried = set()
-        for hit in candidates[:3]:
+        candidates = {}
+        for query in queries.get(id(poi), []):
+            for hit in by_query.get(query, []):
+                candidates.setdefault(str(hit.get("hotel_id") or ""), hit)
+        for hotel_id, hit in list(candidates.items())[:3]:
             checkpoint()
-            hotel_id = str(hit.get("hotel_id") or "")
             if not hotel_id or hotel_id in tried:
                 continue
             tried.add(hotel_id)
-            search_word = hit.get("keyword") or queries[id(poi)]
+            search_word = hit.get("keyword") or hit["query"]
             try:
                 rows, url = live_price.search_named_hotel_rows(
                     city_id, hotel_id, search_word, checkin, checkout, adults, rooms
                 )
             except Exception:  # noqa: BLE001
                 continue
-            if not rows:
-                continue
-            sub = {
-                "hotels": rows,
-                "is_live": True,
-                "currency": "CNY",
-                "fetched_at": fetched_at,
-                "source_url": rows[0].get("booking_url") or url,
-            }
-            _bind([poi], sub, city_key)
-            if poi.get("quote"):
-                break
+            # 单店页可能夹带推荐卡片。汇总目标店后统一检查双向唯一性。
+            for row in rows:
+                if str(row.get("hotel_id")) == hotel_id:
+                    offers.append(dict(row, booking_url=row.get("booking_url") or url))
+    if offers:
+        _bind(results, {"hotels": offers, "is_live": True, "currency": "CNY",
+                        "fetched_at": fetched_at}, city_key, details=details)
 
 
 @tool(
@@ -355,9 +426,10 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
             live_price._hotel_search(city_key, checkin, checkout, adults, rooms, 200)
         )
     checkpoint()
-    _bind(results, prices, city_key)
+    details = {}
+    _bind(results, prices, city_key, details=details)
     if meal == "none" and prices.get("hotels") and not prices.get("fallback"):
-        _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms)
+        _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms, details=details)
     checkpoint()
     if meal == "none" and prices.get("hotels") and not prices.get("fallback") and any("quote" not in p for p in results):
         extra, _ = live_price._stayapi_fallback_json(

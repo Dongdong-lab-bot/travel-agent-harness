@@ -201,6 +201,101 @@ def test_named_hotel_lookup_binds_unmatched_poi_with_coordinate_check(monkeypatc
                               "location": {"lat": 29.30, "lng": 117.20}}, "景德镇") is None
 
 
+def _pair(city, meters):
+    # 交接文档的店名、距离和总价。坐标只用于构造指定距离，不代表实际位置。
+    if city == "汕尾":
+        name, address = "LANTING澜庭·美居(汕尾城区店)", "汕尾市城区莲塘四街84号"
+        platform, hid, total = "LANTING 瀾庭·美居（汕尾城區市政府店）", "134393048", 182
+    else:
+        name = "丹东富力万达嘉华酒店(锦山大街店)"
+        address = "辽宁省丹东市振兴区花园街道锦山大街300号(万达广场旁)"
+        platform, hid, total = "丹東富力萬達嘉華酒店（安東老街萬達廣場店）", "668037", 640
+    poi = dict(name=name, address=address, city=city + "市", location=LOC)
+    row = dict(name=platform, hotel_id=hid, total_price_cny=total,
+               location=dict(LOC, lat=LOC["lat"] + meters / 111195))
+    return poi, row
+
+
+@pytest.mark.parametrize("city,meters", [("汕尾", 11.7), ("丹东", 221.6)])
+def test_handover_hotel_from_short_keyword(monkeypatch, city, meters):
+    poi, row = _pair(city, meters)
+    main = hm._store_name(poi["name"], city)[0]
+    query = f"{city} {main}"
+    calls = []
+
+    def candidates(cid, queries, *args):
+        assert query in queries
+        return [{"city_id": cid, "query": query, "hotel_id": row["hotel_id"]}]
+
+    def detail(hid):
+        calls.append(hid)
+        return "錦山大街300號, 振興區, 丹東, 118002"
+
+    monkeypatch.setattr(hm.live_price, "keyword_hotel_candidates", candidates)
+    monkeypatch.setattr(hm.live_price, "search_named_hotel_rows", lambda *a: ([row], "url"))
+    monkeypatch.setattr(hm.live_price, "trip_detail_address", detail)
+    hm._bind_by_hotel_name([poi], dict(prices(), city_id=1), city, "2027-01-12", "2027-01-14", 2, 1)
+    assert poi["quote"]["hotel_id"] == row["hotel_id"]
+    assert poi["quote"]["total_price_cny"] == row["total_price_cny"]
+    assert poi["quote"]["price_per_night_cny"] is None
+    assert calls == (["668037"] if city == "丹东" else [])
+
+
+@pytest.mark.parametrize("meters,detail", [
+    (221.6, "锦山大街301号"), (221.6, "北锦山大街300号"), (221.6, ""),
+    (221.6, "锦山大街300号, 元宝区, 丹东"), (221.6, "锦山大街300号, 振兴区, 其他市"),
+    (221.6, "锦山大街30-0号"), (301, "锦山大街300号"),
+])
+def test_distant_requires_exact_address(monkeypatch, meters, detail):
+    poi, row = _pair("丹东", meters)
+    calls = []
+    monkeypatch.setattr(hm.live_price, "trip_detail_address", lambda hid: calls.append(hid) or detail)
+    hm._bind([poi], prices(row), "丹东")
+    assert "quote" not in poi
+    assert calls == ([] if meters > 300 else ["668037"])
+
+
+@pytest.mark.parametrize("meters,platform", [
+    (41, "LANTING 澜庭美居(汕尾城区市政府店)"),
+    (12, "LANTING 澜庭美居(汕尾海滨店)"),
+    (12, "LANTING 澜庭公寓(汕尾城区市政府店)"),
+    (12, "LANTING 澜庭美居(汕尾城区2店)"),
+])
+def test_branch_conflicts(meters, platform):
+    poi, row = _pair("汕尾", meters)
+    hm._bind([poi], prices(dict(row, name=platform)), "汕尾")
+    assert "quote" not in poi
+
+
+def test_detail_cache_ambiguity_and_platform_guard(monkeypatch):
+    poi, row = _pair("丹东", 221.6)
+    other = poi.copy()
+    calls = []
+    monkeypatch.setattr(hm.live_price, "trip_detail_address", lambda hid: calls.append(hid) or "锦山大街300号")
+    hm._bind([poi], dict(prices(row), fallback=True), "丹东")
+    hm._bind([poi], prices(dict(row, total_price_cny=None)), "丹东")
+    assert not calls and "quote" not in poi
+    hm._bind([poi, other], prices(row), "丹东")
+    assert calls == ["668037"]
+    assert "quote" not in poi and "quote" not in other
+
+
+def test_trip_detail_parser_and_timeout(monkeypatch):
+    lp = hm.live_price
+    data = {"@type": "Hotel", "url": "https://www.trip.com/hotels/dandong-hotel-detail-668037/wanda/",
+            "address": {"streetAddress": "錦山大街300號, 振興區, 丹東"}}
+    html = f'<script type="application/ld+json">{json.dumps(data)}</script>'
+    assert lp._trip_detail_address(html, "668037") == data["address"]["streetAddress"]
+    assert not lp._trip_detail_address(html, "66803")
+    assert not lp._trip_detail_address("<p>錦山大街300號</p>", "668037")
+
+    def timeout(*a, **kw):
+        raise lp.requests.Timeout()
+
+    monkeypatch.setattr(lp.requests, "get", timeout)
+    assert not lp.trip_detail_address("668037")
+
+
 def test_nearby_prices_meal_info_and_require(monkeypatch):
     """提到餐饮标注是/否/不确定（未知），明确要餐食只保留“是”。"""
     monkeypatch.setattr(hm.live_price, "_china_today", lambda: date(2026, 12, 20))
