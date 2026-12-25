@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1f7aec">
   <title>旅小游</title>
+  <!-- 离线占位插画：只在断网时才插进 DOM，首屏不 preload 就永远赶不上——先在线时下好进浏览器缓存 -->
+  <link rel="preload" as="image" href="/assets/illustrations/xiaoyou-offline.png">
+  <link rel="preload" as="image" href="/assets/illustrations/map-unavailable.png">
   <link rel="stylesheet" href="/style.css?v=__VER__">
 </head>
 <body>
