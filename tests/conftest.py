@@ -26,6 +26,11 @@ def registry():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_travel_cache(monkeypatch, tmp_path):
+    monkeypatch.setenv("TRAVEL_CACHE_PATH", str(tmp_path / "travel_cache.db"))
+
+
+@pytest.fixture(autouse=True)
 def _disable_js_fallback(monkeypatch):
     """离线测试一律关闭 ``fetch`` 的"读不到就起浏览器"兜底。
 

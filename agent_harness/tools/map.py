@@ -1294,6 +1294,7 @@ def search_nearby(
     city: str = "",
     radius: int = NEARBY_DEFAULT_RADIUS,
     limit: int = NEARBY_DEFAULT_LIMIT,
+    *, _price_pool: bool = False,
 ) -> str:
     """用腾讯地点检索的周边模式找最近的候选 POI（JSON 文本）。"""
     if not isinstance(keyword, str) or not keyword.strip():
@@ -1378,7 +1379,7 @@ def search_nearby(
     radius_used = clamp_int(
         radius, NEARBY_RADIUS_MIN, NEARBY_RADIUS_MAX, NEARBY_DEFAULT_RADIUS
     )
-    limit_used = clamp_int(limit, 1, NEARBY_MAX_LIMIT, NEARBY_DEFAULT_LIMIT)
+    limit_used = 20 if lodging and _price_pool else clamp_int(limit, 1, NEARBY_MAX_LIMIT, NEARBY_DEFAULT_LIMIT)
     center_location = center.get("location") or {}
     center_lat = float(center_location["lat"])
     center_lng = float(center_location["lng"])

@@ -194,6 +194,7 @@ def _wire(
 
 
 def case_order() -> None:
+    _wire([], [], [])
     step("0) 演练顺序已钉成三家；生产是单源腾讯（两件事分开说）")
     check(
         _geo.PROVIDERS == DRILL_PROVIDERS,

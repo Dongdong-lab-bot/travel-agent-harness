@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import ipaddress
 import json
 import mimetypes
@@ -295,6 +296,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        from agent_harness.tools import _stayapi
+        logging.getLogger("uvicorn.error").info(
+            "StayAPI 备用酒店报价：%s", "已配置，尚未验证可用性" if _stayapi.has_keys() else "未配置"
+        )
         # 工作线程要把事件推回事件循环，必须先把 loop 记下来
         manager.set_loop(asyncio.get_running_loop())
         # 收紧 AnyIO 默认线程池（见 _THREADPOOL_TOKENS 注释）。RunVar 按事件循环

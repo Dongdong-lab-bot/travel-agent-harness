@@ -208,7 +208,7 @@
     return norm(text)
       .replace(/^#{1,4}\s*/, "")
       .replace(/^\d+\s*[.、)）:：]\s*/, "")
-      .replace(/^[-*•·]\s*/, "")
+      .replace(/^[-*\u2022·]\s*/, "")
       .replace(/^[\s\u3000]+/, "");
   }
 

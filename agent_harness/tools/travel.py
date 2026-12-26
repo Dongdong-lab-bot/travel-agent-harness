@@ -41,7 +41,7 @@ from typing import Any
 
 from agent_harness import photo_budget, photo_gate, photo_shown, tool_cache
 from agent_harness.registry import tool
-from agent_harness.tools import _amap, _baike, _geo, _images, _vision, _webimg
+from agent_harness.tools import _amap, _baike, _geo, _images, _poi_evidence, _vision, _webimg
 from agent_harness.tools._http import err
 from agent_harness.tools._http import TIMEOUT
 from agent_harness.tools._http import build_session
@@ -1797,12 +1797,12 @@ def _spot_photos_ex(
     return [], note, candidate if isinstance(candidate, dict) else None
 
 
-def _poi_info_cache_key(name: str, city: str = "") -> str | None:
+def _poi_info_cache_key(name: str, city: str = "", fields=None, visit_date="") -> str | None:
     """单轮缓存 key：同名同城的 ``poi_info`` 只真正联网一次。"""
     if not isinstance(name, str) or not name.strip():
         return None
     city_key = city.strip() if isinstance(city, str) else ""
-    return tool_cache.make_key("poi_info", [name.strip(), city_key], {})
+    return tool_cache.make_key("poi_info", [name.strip(), city_key, fields, visit_date], {})
 
 
 @tool(
@@ -1813,8 +1813,8 @@ def _poi_info_cache_key(name: str, city: str = "") -> str | None:
         "readable pages, then returns extracted sentences. "
         "It also returns the attraction's GCJ-02 `location` when the map service is "
         "available -- if you don't see it, just omit coordinates rather than guessing. "
-        "When a photo exists, `images[0]` carries a ready-made `markdown` line: copy that "
-        "line verbatim on its own line in your answer so the page shows the picture. "
+        "For tickets, hours, discounts, notices or transport, always pass fields. "
+        "This lightweight mode omits images and location. "
         "Never write an image URL that did not come from this tool. "
         "It does NOT summarise -- you must turn the returned facts into the final answer, "
         "and say so when a fact could not be confirmed."
@@ -1830,33 +1830,33 @@ def _poi_info_cache_key(name: str, city: str = "") -> str | None:
                 "type": "string",
                 "description": "city it is in, e.g. '杭州' (helps disambiguate)",
             },
+            "fields": {"type": "array", "items": {"type": "string", "enum": list(_poi_evidence.FIELDS)},
+                       "description": "按需传 tickets 门票、hours 开放时间、discounts 优惠、notice 公告、transport 交通。"},
+            "visit_date": {"type": "string", "description": "计划到访日期 YYYY-MM-DD，自动补查临时公告"},
         },
         "required": ["name"],
     },
 )
 @tool_cache.cached(_poi_info_cache_key)
-def poi_info(name: str, city: str = "") -> str:
+def poi_info(name: str, city: str = "", fields=None, visit_date="") -> str:
     """查询一个景点的门票/开放时间/交通等原始资料（JSON 文本）。"""
     if not isinstance(name, str) or not name.strip():
         return err("PoiInfoError: empty name")
 
     name = name.strip()
     city = (city or "").strip()
+    if fields is not None or visit_date:
+        return _poi_evidence.lookup(name, city, fields if fields is not None else ["hours", "tickets"], visit_date)
     query = f"{city} {name} 门票 开放时间 交通 攻略".strip()
 
     # ---- 第一步：找候选来源 ----
     try:
         found = json.loads(search(query, max_results=_POI_CANDIDATES))
     except Exception as exc:  # noqa: BLE001 —— search 理论上不抛，这里仍然兜住
-        return err(f"PoiInfoError: {type(exc).__name__}: {exc}"[:200], query=query)
+        found = {"error": type(exc).__name__}
 
     if not isinstance(found, dict) or found.get("error"):
-        return err(
-            "PoiInfoSearchFailed",
-            query=query,
-            detail=str((found or {}).get("error"))[:200],
-            hint="Web search is unavailable right now; tell the user the info could not be verified.",
-        )
+        found = {}
 
     candidates = [
         item
@@ -1883,10 +1883,12 @@ def poi_info(name: str, city: str = "") -> str:
             candidates = head + candidates
 
     # ---- 第二步：读可读的前几页，挑出关键句 ----
+    if not candidates:
+        return err("PoiInfoSearchFailed", query=query, hint="暂无可核实信息。")
     pages: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for item in candidates:
-        if len(pages) >= _POI_PAGES:
+        if sum(bool(p["facts"]) for p in pages) >= _POI_PAGES:
             break
         try:
             page = json.loads(fetch(item["url"], max_chars=_POI_PAGE_CHARS))
@@ -1924,6 +1926,8 @@ def poi_info(name: str, city: str = "") -> str:
             ),
         )
 
+    pages.sort(key=lambda p: not p["facts"])
+    pages = pages[:_POI_PAGES]
     location, location_note, location_source = _locate(name, city)
 
     payload: dict[str, Any] = {

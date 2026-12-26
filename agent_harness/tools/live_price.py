@@ -558,7 +558,7 @@ def search_named_hotel_rows(
     }
     try:
         checkpoint()
-        response = requests.get(url, headers=headers, timeout=30)
+        response = requests.get(url, headers=headers, timeout=(3, 6))
         response.raise_for_status()
     except Exception:  # noqa: BLE001 —— 单店查询失败按没查到处理，不中断整次附近比价
         return [], url
@@ -1397,6 +1397,7 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
             return fb
         return err(
             f"LiveHotelError: 读取酒店公开页失败：{type(exc).__name__}: {exc}"[:500],
+            city_id=city_id,
             source_url=url,
             hint="公开页可能改版或要求验证。不要编价格，可让用户打开 source_url 手动查看。",
         )
@@ -1422,6 +1423,7 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
             return fb
         return err(
             "LiveHotelError: 酒店页面要求人机验证，已停止自动读取",
+            blocked=True,
             source_url=final_url or url,
             hint="不要绕过验证，请用户手动打开链接后重试。",
         )
@@ -1463,6 +1465,7 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
             return fb
         return err(
             f"LiveHotelError: 页面解析失败：{type(exc).__name__}: {exc}"[:300],
+            city_id=city_id,
             source_url=final_url or url,
         )
 

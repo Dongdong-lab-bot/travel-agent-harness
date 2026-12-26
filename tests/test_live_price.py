@@ -243,6 +243,8 @@ def test_search_live_hotels_uses_city_id_crn_and_filters(monkeypatch):
 
 
 def test_search_live_hotels_bad_city_and_dates_do_not_fetch(monkeypatch):
+    # 未知城市会走浏览器联想查询；离线单测模拟未命中。
+    monkeypatch.setattr(live_price, "keyword_lookup", lambda *args, **kwargs: [])
     def forbidden(_url):
         raise AssertionError("参数错误时不应联网")
 

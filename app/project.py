@@ -216,6 +216,52 @@ def artifact_from_tool(
     return {"kind": kind, "title": title, "payload": payload}
 
 
+def _query_stats(payload: dict[str, Any]) -> dict[str, Any]:
+    """只保留固定分类和计数，原始错误可能含用户输入、URL 或密钥。"""
+    failed = payload.get("is_error")
+    name = payload.get("name")
+    if not failed and name not in ("search_nearby_prices", "poi_info"):
+        return {}
+    try:
+        data = json.loads(payload.get("content") or "{}")
+    except (ValueError, TypeError, RecursionError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    if failed:
+        error = str(data.get("error", "")).lower()
+        for token, reason in (
+            ("timeout", "请求超时"), ("timed out", "请求超时"), ("超时", "请求超时"),
+            ("poiinfosearchfailed", "景点搜索失败"), ("poiinfonoreadablesource", "网页不可读"),
+            ("unknown city", "无法识别城市"), ("人机验证", "页面要求验证"),
+            ("解析失败", "页面解析失败"), ("读取酒店公开页失败", "报价页读取失败"),
+            ("日期", "日期无效"), ("429", "请求受限"),
+        ):
+            if token in error:
+                return {"reason": reason}
+        return {"reason": "工具执行失败"}
+    if name == "search_nearby_prices" and isinstance(data.get("results"), list):
+        rows = [r for r in data["results"] if isinstance(r, dict)]
+        matched = sum(bool(r.get("quote")) for r in rows)
+        stats = {"candidates": len(rows), "matched": matched}
+        if type(data.get("pool_count")) is int and type(data.get("pool_matched")) is int:
+            stats.update(pool_count=data["pool_count"], pool_matched=data["pool_matched"])
+        if not rows:
+            stats["reason"] = "无符合条件的酒店"
+        elif any(r.get("status") == "本次报价查询失败" for r in rows):
+            stats["reason"] = "报价查询失败"
+        elif matched < len(rows):
+            stats["reason"] = "部分门店未核实" if matched else "未核实到本店报价"
+        return stats
+    if name == "poi_info" and isinstance(data.get("pages"), list):
+        if data.get("missing"):
+            return {"reason": "部分字段缺少证据" if data["pages"] else "未找到相关证据"}
+        pages = data["pages"]
+        if not any(isinstance(p, dict) and p.get("facts") for p in pages):
+            return {"reason": "未提取到关键句"}
+    return {}
+
+
 class RunAccumulator:
     """一轮 run 的计数器。run 结束时 ``meta()`` 一次算完。
 
@@ -261,6 +307,7 @@ class RunAccumulator:
                     "name": payload.get("name") or "",
                     "ms": ms,
                     "ok": not bool(payload.get("is_error")),
+                    **_query_stats(payload),
                 }
             )
             # 出处由调用方抽好传进来：同一份内容只解析一次（run 里要拿它入库）。

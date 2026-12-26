@@ -53,6 +53,8 @@
   var routeVersions = [];
   var viewMid = "";
   var routeRequest = null;    // 等待中的版本与已展示的 viewMid 分开，失败可重试
+  var detailRequest = null;
+  var sourceRequest = null;
 
   /* 行程版本：一次重新规划 = 一版（按 message_id 归组），与路线版本互不影响。
      ``planViewMid`` 语义同 ``viewMid``：空串 = 最新一版。 */
@@ -255,6 +257,8 @@
   };
 
   function setTab(name) {
+    if (detailRequest && name !== detailRequest.tab) detailRequest = null;
+    if (name !== "sources") sourceRequest = null;
     if (TABS.indexOf(name) < 0) name = "flow";
     if (name !== "route" || stayFocus) routeRequest = null;
     if (name !== "route") stayFocus = null;
@@ -266,6 +270,7 @@
   }
 
   function reset(convId) {
+    detailRequest = sourceRequest = null;
     loaded = {};
     flowOpen = {};
     currentConv = convId;
@@ -312,6 +317,7 @@
     if (!convId) return;
     routeRequest = null;
     currentConv = convId;
+    detailRequest = sourceRequest = null;
     var seq = ++loadSeq;
     // 打开会话 / 新一轮跑完 → 回到最新一版（回看旧版只是临时视图，不是状态）
     viewMid = "";
@@ -618,18 +624,41 @@
   }
 
   /** 切到某一版住宿表格（气泡下的「查看住宿」按钮、住宿页版本条都走这里）。 */
+  function beginDetail(tab, mid) {
+    if (detailRequest && detailRequest.tab === tab && detailRequest.mid === mid &&
+        !detailRequest.failed && detailRequest.seq === loadSeq) return null;
+    return (detailRequest = { tab: tab, mid: mid, seq: ++loadSeq });
+  }
+
+  function finishDetail(req, ok) {
+    if (detailRequest !== req || req.seq !== loadSeq) return;
+    if (ok) detailRequest = null;
+    else req.failed = true;
+    renderTab();
+  }
+
   async function showStayVersion(mid) {
     var convId = currentConv;
     if (!convId) return;
-    if (!stayVersions.length) await loadStayVersions(convId);
-    var v = stayVersionOf(mid);
-    if (!v) return;
-    var seq = ++loadSeq;
-    stayViewMid = String(mid || "");
-    var arts = await loadLodgingBatch(convId, seq, stayViewMid);
-    if (seq !== loadSeq) return;
-    loaded.lodgings = arts;
+    if (mid && loaded.lodgings && loaded.lodgings.length &&
+        loaded.lodgings.every(function (a) { return a && a.payload && a.message_id === mid; })) {
+      detailRequest = null;
+      stayViewMid = mid;
+      setTab("stays");
+      return;
+    }
+    var req = beginDetail("stays", mid);
+    if (!req) return;
     setTab("stays");
+    if (!stayVersions.length) await loadStayVersions(convId);
+    if (req !== detailRequest) return;
+    if (!stayVersionOf(mid)) return finishDetail(req, false);
+    var arts = await loadLodgingBatch(convId, req.seq, mid);
+    if (req !== detailRequest || req.seq !== loadSeq) return;
+    if (!arts.length) return finishDetail(req, false);
+    stayViewMid = mid;
+    loaded.lodgings = arts;
+    finishDetail(req, true);
   }
 
   /**
@@ -688,12 +717,19 @@
   async function showPlanVersion(mid) {
     var convId = currentConv;
     if (!convId) return;
+    if (mid && loaded.itinerary && loaded.itinerary.payload && loaded.itinerary.message_id === mid) {
+      detailRequest = null;
+      planViewMid = mid;
+      setTab("flow");
+      return;
+    }
+    var req = beginDetail("flow", mid);
+    if (!req) return;
+    setTab("flow");
     if (!planVersions.length) await loadPlanVersions(convId);
+    if (req !== detailRequest) return;
     var v = planVersionOf(mid);
-    if (!v) return;
-
-    var seq = ++loadSeq;
-    planViewMid = String(mid || "");
+    if (!v) return finishDetail(req, false);
     var art = null;
     try {
       if (v.artifact_id) {
@@ -709,16 +745,13 @@
         if (hit) art = await api("/artifacts/" + hit.id);
       }
     } catch (e) {
-      if (seq === loadSeq) planViewMid = "";
-      return;
+      return finishDetail(req, false);
     }
-    if (seq !== loadSeq) return;
-    if (!art || !art.payload) {
-      planViewMid = "";
-      return;
-    }
+    if (req !== detailRequest || req.seq !== loadSeq) return;
+    if (!art || !art.payload) return finishDetail(req, false);
+    planViewMid = mid;
     loaded.itinerary = art;
-    setTab("flow");
+    finishDetail(req, true);
   }
 
   function clearDots() {
@@ -779,6 +812,17 @@
     var request = name === "route" && routeRequest && routeRequest.seq === loadSeq ? routeRequest : null;
     var mapMode = name === "route" && !request;
     if (wrap) wrap.classList.toggle("map-mode", mapMode);
+    if (detailRequest && detailRequest.tab === name && detailRequest.seq === loadSeq) {
+      var pending = detailRequest;
+      var label = name === "flow" ? "行程" : "住宿";
+      body.innerHTML = pending.failed
+        ? '<div class="empty-tab" role="alert">未能加载这一版' + label + '。<button type="button" class="btn-ghost">重试</button></div>'
+        : '<div class="empty-tab" role="status">正在加载' + label + '…</div>';
+      if (pending.failed) body.querySelector("button").onclick = function () {
+        (name === "flow" ? showPlanVersion : showStayVersion)(pending.mid);
+      };
+      return;
+    }
     if (request) {
       body.innerHTML = request.failed
         ? '<div class="empty-tab" role="alert">未能加载这一版地图。<button type="button" class="btn-ghost">重试</button></div>'
@@ -2651,7 +2695,10 @@
     var sub = [];
     if (centerName) sub.push("中心：" + centerName);
     sub.push("共 " + rows.length + " 家");
-    if (p.radius_meters) sub.push("直线 " + fmtStayDistance(p.radius_meters) + "内");
+    var distanceLimit = p.max_distance_meters || p.radius_meters;
+    if (distanceLimit) sub.push("直线 " + fmtStayDistance(distanceLimit) + "内");
+    if (p.prefer_priced) sub.push("优先显示有本店报价的酒店");
+    if (p.missing_count) sub.push("有 " + p.missing_count + " 家原门店未找到");
     if (priced && p.checkin && p.checkout) {
       sub.push(p.checkin + " 至 " + p.checkout + (p.nights ? "（" + p.nights + " 晚）" : ""));
     }
@@ -2746,31 +2793,44 @@
   }
 
   async function showSources(messageId) {
-    // 已经在"来源"页就不要再 setTab：setTab → renderTab → renderSourcesTab，
-    // 而 currentSources 还没回来时 renderSourcesTab 又会调 showSources ——
-    // 会同步递归、刷出几百个 citations 请求（2026-12-15 浏览器实测）。
-    if (S.tab !== "sources") setTab("sources");
     var mid = messageId || (latestAssistantMessage() || {}).id;
     if (!mid) {
+      if (S.tab !== "sources") setTab("sources");
       $("#tab-body").innerHTML = empty("这一段对话还没有可查的来源。");
       return;
     }
+    if (sourceRequest && sourceRequest.mid === mid) return;
     if (currentSources && currentSources.message_id === mid) {
-      renderSourcesTab();
+      sourceRequest = null;
+      setTab("sources");
       return;
     }
+    // 先登记目标，避免切页时 renderSourcesTab 另查最新一条消息。
+    var req = sourceRequest = { mid: mid };
+    setTab("sources");
     try {
       var data = await api("/messages/" + mid + "/citations");
+      if (sourceRequest !== req) return;
       currentSources = { message_id: mid, items: data.items || [] };
     } catch (e) {
-      currentSources = { message_id: mid, items: [] };
+      if (sourceRequest !== req) return;
+      sourceRequest = null;
+      var body = $("#tab-body");
+      body.innerHTML = '<div class="empty-tab" role="alert">无法加载来源。<button type="button" class="btn-ghost">重试</button></div>';
+      body.querySelector("button").onclick = function () { showSources(mid); };
+      return;
     }
+    sourceRequest = null;
     renderSourcesTab();
   }
 
   function renderSourcesTab() {
     var body = $("#tab-body");
     if (!body) return;
+    if (sourceRequest) {
+      body.innerHTML = '<div class="empty-tab" role="status">正在加载来源…</div>';
+      return;
+    }
     if (!currentSources) {
       var m = latestAssistantMessage();
       if (m) { showSources(m.id); return; }

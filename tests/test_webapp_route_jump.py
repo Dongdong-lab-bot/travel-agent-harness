@@ -41,8 +41,12 @@ def test_jump_from_budget_before_network_returns(browser, width):
       App.api = async path => {
         if (path.endsWith('/opening')) return {
           conversation:{id:'c',messages:versions.map(v => ({
-            id:v.message_id,role:'assistant',content:'路线',status:'done'}))},
+            id:v.message_id,role:'assistant',meta:{sources:1},status:'done',
+            content:'[查看预订页](https://hk.trip.com/hotels/detail/?hotelId=7&rooms=1)'}))},
+          itinerary_versions:versions.map(v=>({...v,artifact_id:v.message_id})),
+          stay_versions:versions,
           route_versions:versions,artifacts:{routes:[art('new')]}};
+        if (path.endsWith('kind=lodging')) return {items:[art('old')]};
         if (path.endsWith('kind=route')) return {items:[art('old'),art('new')]};
         if (path.endsWith('kind=trains')) return {items:[]};
         return new Promise(resolve => waiting.push(resolve));
@@ -51,6 +55,17 @@ def test_jump_from_budget_before_network_returns(browser, width):
     for file in ("tabs.js", "chat.js"):
         page.add_script_tag(path=str(WEB / file))
     page.evaluate("Chat.open('c')")
+    link = page.locator('#messages a').first
+    assert link.get_attribute("href") == "https://hk.trip.com/hotels/detail/?hotelId=7&rooms=1"
+    assert link.get_attribute("target") == "_blank"
+    assert page.locator('link[rel=preconnect][href="https://hk.trip.com"]').count() == 1
+    page.context.route("https://hk.trip.com/**", lambda route: route.fulfill(body="ok"))
+    with page.expect_popup() as popup:
+        link.click()
+    assert popup.value.url == link.get_attribute("href")
+    assert popup.value.evaluate("window.opener === null")
+    assert "hk.trip.com" in page.locator("#toast").inner_text()
+    popup.value.close()
     page.evaluate("Tabs.setTab('budget')")
     page.locator('[data-route="new"]').click()
     assert page.locator('#tabs .on').get_attribute('data-tab') == 'route'
@@ -79,6 +94,23 @@ def test_jump_from_budget_before_network_returns(browser, width):
     page.get_by_role("button", name="重试", exact=True).click()
     page.evaluate("waiting.shift()(art('old'))")
     assert "old" in page.locator('#route-sheet').inner_text()
+    for kind, tab in [("plan", "flow"), ("stay", "stays"), ("sources", "sources")]:
+        page.evaluate("""kind => {
+          Tabs.setTab('budget');
+          const el = document.querySelector('[data-' + kind + '="old"]');
+          el.click(); el.click();
+        }""", kind)
+        assert page.locator('#tabs .on').get_attribute('data-tab') == tab
+        assert page.locator('#tab-body [role=status]').is_visible()
+        assert page.evaluate("waiting.length") == 1
+        page.evaluate("Tabs.setTab('budget'); waiting.shift()(art('old'))")
+        assert page.locator('#tabs .on').get_attribute('data-tab') == "budget"
+        assert not page.locator('#tab-body [role=status]').count()
+    page.evaluate("Tabs.showPlanVersion('old'); waiting.shift()(null)")
+    page.locator('#tab-body [role=alert] button').click()
+    page.evaluate("waiting.shift()(art('old'))")
+    page.evaluate("Tabs.showPlanVersion('old')")
+    assert page.evaluate("waiting.length") == 0
     page.close()
 
 

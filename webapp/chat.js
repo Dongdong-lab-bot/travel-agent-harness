@@ -518,7 +518,10 @@
         tools
           .map(function (t) {
             var mark = t.ok ? '<span style="color:var(--ok)">√</span>' : '<span style="color:var(--danger)">×</span>';
-            return "<li>" + mark + " " + esc(toolLabel(t.name)) + " · " + window.App.fmtDuration(t.ms) + "</li>";
+            var info = typeof t.matched === "number" ? " · 本店报价 " + t.matched + "/" + t.candidates : "";
+            if (t.pool_count > t.candidates) info += " · 全部候选 " + t.pool_matched + "/" + t.pool_count;
+            if (t.reason) info += " · " + t.reason;
+            return "<li>" + mark + " " + esc(toolLabel(t.name)) + " · " + window.App.fmtDuration(t.ms) + esc(info) + "</li>";
           })
           .join("")
       );
@@ -958,6 +961,21 @@
   // ------------------------------------------------------------ 交互绑定
 
   function bindMessageEvents(root) {
+    // 保留原生新标签页导航。只预连接已知预订站点，不预取用户的查询链接。
+    $$('a[target="_blank"]', root).forEach(function (a) {
+      if (["https://hk.trip.com", "https://www.trip.com", "https://www.booking.com",
+           "https://hotels.ctrip.com"].indexOf(a.origin) >= 0 &&
+          !document.head.querySelector('link[rel="preconnect"][href="' + a.origin + '"]')) {
+        var hint = document.createElement("link");
+        hint.rel = "preconnect";
+        hint.setAttribute("href", a.origin);
+        document.head.appendChild(hint);
+      }
+      a.addEventListener("click", function (ev) {
+        if (!ev.defaultPrevented && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.altKey)
+          window.App.toast("正在打开 " + a.hostname + "…");
+      });
+    });
     $$("[data-more]", root).forEach(function (el) {
       el.addEventListener("click", function () {
         var box = document.getElementById("detail-" + el.dataset.more);
@@ -966,6 +984,7 @@
     });
     $$("[data-sources]", root).forEach(function (el) {
       el.addEventListener("click", function () {
+        window.App.openPanel();
         window.Tabs.showSources(el.dataset.sources);
       });
     });

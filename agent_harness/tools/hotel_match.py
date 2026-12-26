@@ -7,7 +7,7 @@ import unicodedata
 
 from agent_harness.registry import tool
 from agent_harness.cancellation import checkpoint
-from agent_harness.tools import _stayapi, live_price, map as maps
+from agent_harness.tools import _batch, _stayapi, _travel_cache, live_price, map as maps
 from agent_harness.tools._http import err
 
 try:
@@ -261,26 +261,58 @@ def _keyword_query(city, poi):
     return name if city in name else f"{city} {name}"
 
 
-def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms, *, details=None):
+def _identity(city, poi, platform):
+    return [platform, city, poi.get("poi_id"), poi["name"], poi.get("address"), poi.get("location")]
+
+
+def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms, *, details=None, target=5):
     """整城列表只有前几张卡时，对未命中的 POI 按店名定向查 Trip.com 单店页。
 
     先用关键词接口找 hotel_id，再用 searchType=H 的单店搜索页拿带坐标的卡片，
     最后仍交给 `_bind`/`_evidence` 做同名 + 坐标核验，不凭店名相近直接采信。
     """
-    if (
-        prices.get("is_live") is not True
-        or prices.get("currency") != "CNY"
-        or prices.get("fallback")
-        or prices.get("is_mock")
-    ):
+    if (prices.get("blocked") or prices.get("fallback_reason") == "trip_blocked"
+            or prices.get("is_mock") or "人机验证" in str(prices.get("error", ""))
+            or prices.get("currency", "CNY") != "CNY"):
         return
     city_id = prices.get("city_id") or live_price.resolve_hotel_city_id(city_key)
     unmatched = [
         p for p in results
         if not p.get("quote") and p.get("status") != "无法唯一确认门店"
     ]
-    if not city_id or not unmatched:
+    if not city_id or not unmatched or sum("quote" in p for p in results) >= target:
         return
+    if details is None:
+        details = {}
+    tried = set()
+
+    def fetch_one(pair):
+        hid, word = pair
+        rows, url = live_price.search_named_hotel_rows(
+            city_id, hid, word, checkin, checkout, adults, rooms
+        )
+        return [dict(row, booking_url=row.get("booking_url") or url)
+                for row in rows if str(row.get("hotel_id")) == hid]
+
+    def bind_batch(pairs):
+        if not pairs:
+            return
+        tried.update(pairs)
+        offers = [r for group in _batch.collect(fetch_one, pairs.items(), 10) for r in group]
+        if offers:
+            _bind(results, {"hotels": offers, "is_live": True, "currency": "CNY",
+                            "fetched_at": live_price._now_iso()}, city_key, details=details)
+
+    # 历史 ID 只作查询线索，每次重新核验当前报价与门店。
+    cached = {}
+    for poi in unmatched[:6]:
+        record = _travel_cache.get("hotel", _identity(city_key, poi, "Trip.com"))
+        if record and str(record.get("id", "")).isdigit():
+            cached[record["id"]] = record.get("name") or poi["name"]
+    bind_batch(cached)
+    if sum("quote" in p for p in results) >= target:
+        return
+    unmatched = [p for p in unmatched if not p.get("quote") and p.get("status") != "无法唯一确认门店"][:6]
     queries = {}
     for poi in unmatched:
         query = _keyword_query(city_key, poi)
@@ -303,35 +335,21 @@ def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, ro
         if hit.get("city_id") not in (None, city_id):
             continue
         by_query.setdefault(hit.get("query"), []).append(hit)
-    fetched_at = prices.get("fetched_at") or live_price._now_iso()
-    if details is None:
-        details = {}
-    tried = set()
-    offers = []
+    groups = []
     for poi in unmatched:
         candidates = {}
         for query in queries.get(id(poi), []):
             for hit in by_query.get(query, []):
                 candidates.setdefault(str(hit.get("hotel_id") or ""), hit)
-        for hotel_id, hit in list(candidates.items())[:3]:
-            checkpoint()
-            if not hotel_id or hotel_id in tried:
-                continue
-            tried.add(hotel_id)
-            search_word = hit.get("keyword") or hit["query"]
-            try:
-                rows, url = live_price.search_named_hotel_rows(
-                    city_id, hotel_id, search_word, checkin, checkout, adults, rooms
-                )
-            except Exception:  # noqa: BLE001
-                continue
-            # 单店页可能夹带推荐卡片。汇总目标店后统一检查双向唯一性。
-            for row in rows:
-                if str(row.get("hotel_id")) == hotel_id:
-                    offers.append(dict(row, booking_url=row.get("booking_url") or url))
-    if offers:
-        _bind(results, {"hotels": offers, "is_live": True, "currency": "CNY",
-                        "fetched_at": fetched_at}, city_key, details=details)
+        groups.append(list(candidates.items())[:3])
+    pairs = {}
+    for rank in range(3):
+        for group in groups:
+            if rank < len(group):
+                hid, hit = group[rank]
+                if hid and hid not in tried and len(pairs) < 6:
+                    pairs[hid] = hit.get("keyword") or hit["query"]
+    bind_batch(pairs)
 
 
 @tool(
@@ -355,6 +373,11 @@ def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, ro
             "limit": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
             "adults": {"type": "integer", "default": 2},
             "rooms": {"type": "integer", "default": 1},
+            "prefer_priced": {"type": "boolean", "default": False,
+                              "description": "仅首次推荐并询价时为 true。最近、指定或追问原店时为 false。"},
+            "poi_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5,
+                        "description": "追问原店时按原顺序传地图 poi_id，只返回这些店。"},
+            "hotel_name": {"type": "string", "description": "用户点名且没有 poi_id 时的门店全名，含分店。"},
             "meal": {
                 "type": "string",
                 "enum": ["none", "info", "require"],
@@ -369,7 +392,16 @@ def _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, ro
     },
 )
 def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radius=1000,
-                         limit=3, adults=2, rooms=1, meal="none"):
+                         limit=3, adults=2, rooms=1, meal="none", prefer_priced=False, poi_ids=None,
+                         hotel_name=""):
+    if type(limit) is not int or not 1 <= limit <= 5:
+        return err("请指定 1 到 5 家住宿。")
+    if poi_ids is not None and (not isinstance(poi_ids, list) or not 1 <= len(poi_ids) <= 5
+                                or not all(isinstance(i, str) and i.strip() for i in poi_ids)):
+        return err("请提供原门店的地图编号。")
+    if not isinstance(hotel_name, str) or (hotel_name and (not _norm(hotel_name) or poi_ids)):
+        return err("请用原门店编号或门店全名指定酒店，不要同时传两者。")
+    recommend = prefer_priced is True and not poi_ids and not hotel_name
     city_key = _norm(city).removesuffix("市")
     if not city_key or city_key.isdigit() or not isinstance(center, str) or not center.strip():
         return err("请提供城市和附近检索的中心点。")
@@ -399,11 +431,25 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
         lat, lng = origin["location"]["lat"], origin["location"]["lng"]
         label = origin["name"]
     nearby = json.loads(maps.search_nearby(keyword, lat=lat, lng=lng, city=label,
-                                          radius=radius, limit=limit))
+                                          radius=radius, limit=limit, _price_pool=recommend or bool(poi_ids or hotel_name)))
     results = nearby.get("results")
     if not results:
         return json.dumps(nearby, ensure_ascii=False)
-    if any(p.get("city") and not _poi_in_city(p, city_key) for p in results):
+    if hotel_name:
+        results = [p for p in results if _same_name(p, {"name": hotel_name}, city_key)]
+        if len(results) != 1:
+            return err("附近未能唯一确认指定门店，请核对分店名或地址，不能换店。")
+        limit = 1
+    if poi_ids:
+        indexed = {p.get("poi_id"): p for p in results}
+        results = [indexed[i] for i in dict.fromkeys(poi_ids) if i in indexed]
+        nearby["missing_count"] = len(set(poi_ids)) - len(results)
+        if not results:
+            return err("没有找到原门店，不能用其他酒店替代。")
+        limit = len(results)
+    if recommend:
+        results = [p for p in results if _poi_in_city(p, city_key)]
+    if not results or any(p.get("city") and not _poi_in_city(p, city_key) for p in results):
         return err("地图结果与查询城市不一致，请核实城市和中心点。")
     for poi in results:
         poi["status"] = "暂未查到对应报价"
@@ -428,10 +474,12 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
     checkpoint()
     details = {}
     _bind(results, prices, city_key, details=details)
-    if meal == "none" and prices.get("hotels") and not prices.get("fallback"):
-        _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms, details=details)
+    target = limit if recommend else len(results)
+    if meal == "none" or (meal == "info" and not prices.get("fallback")):
+        _bind_by_hotel_name(results, prices, city_key, checkin, checkout, adults, rooms,
+                            details=details, target=target)
     checkpoint()
-    if meal == "none" and prices.get("hotels") and not prices.get("fallback") and any("quote" not in p for p in results):
+    if meal == "none" and prices.get("hotels") and not prices.get("fallback") and sum("quote" in p for p in results) < target:
         extra, _ = live_price._stayapi_fallback_json(
             city_key, city_id=prices.get("city_id"), checkin=checkin, checkout=checkout,
             nights=nights, adults=adults, rooms=rooms, limit=500, min_price=0, max_price=0,
@@ -440,14 +488,30 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
         if extra:
             _bind(results, json.loads(extra), city_key)
 
+    for poi in results:
+        quote = poi.get("quote")
+        if quote and quote.get("hotel_id"):
+            _travel_cache.put("hotel", _identity(city_key, poi, quote["source"]),
+                              {"id": quote["hotel_id"], "name": quote["platform_name"],
+                               "checked_at": quote["fetched_at"]}, 30 * 86400)
+    nearby["pool_count"] = len(results)
+    nearby["pool_matched"] = sum("quote" in p for p in results)
+    if recommend:
+        results.sort(key=lambda p: "quote" not in p)
     if meal != "none":
-        for poi in results:
-            info = poi.get("quote") or poi.get("reference_price") or {}
+        confirmed_meals = 0
+        for poi in results if meal == "require" else results[:limit]:
+            # 同名分店的含早状态不能用来筛选本店。
+            info = poi.get("quote") or {}
             hid = str(info.get("hotel_id") or "")
             if info.get("source") == "Booking.com" and hid.isdigit():
                 poi["meal"] = _stayapi.hotel_meal_status(
                     hid, checkin, checkout, adults=adults, rooms=rooms
                 )
+                if poi["meal"] == "yes":
+                    confirmed_meals += 1
+                    if meal == "require" and confirmed_meals >= limit:
+                        break
             else:
                 poi["meal"] = "unknown"
         if meal == "require":
@@ -460,7 +524,10 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
 
     if prices.get("error"):
         for poi in results:
-            poi["status"] = "本次报价查询失败"
+            if not poi.get("quote") and not poi.get("reference_price"):
+                poi["status"] = "本次报价查询失败"
+    results = results[:limit]
+    nearby.update(results=results, count=len(results), limit=limit, prefer_priced=recommend)
     note = (
         "按直线距离列出，每条带 address 具体地址（为空则省略，不能编造）。"
         "仅 quote 可报本店已核验的公开参考价，reference_price 是同名但坐标相距较远的参考价"
@@ -474,6 +541,11 @@ def search_nearby_prices(city, center, checkin, checkout, keyword="酒店", radi
         )
         if meal == "require":
             note += "已按用户要求只保留 meal=yes 的酒店；没有剩余就如实说明没查到提供餐食的酒店。"
+    if recommend or poi_ids:
+        order = "优先推荐有本店报价的酒店，同组按距离排序。" if recommend else "按原门店顺序列出。"
+        note = order + note.replace("按直线距离列出，", "")
+    if nearby.get("missing_count"):
+        note += "部分原门店本次未找到，请说明缺失数量，不要换店。"
     nearby.update(
         checkin=checkin, checkout=checkout, adults=adults, rooms=rooms, nights=nights,
         matched_count=sum("quote" in p for p in results),

@@ -168,6 +168,22 @@ def test_accumulator_sums_across_multiple_round_trips():
     assert [t["name"] for t in meta["tools"]] == ["search", "plan_itinerary"]
 
 
+def test_query_stats_keep_counts_and_safe_reasons():
+    acc = project.RunAccumulator()
+    hotel = _tool("search_nearby_prices", 32)
+    hotel.payload["content"] = json.dumps({"results": [{"quote": {"amount": 100}}, {}]})
+    acc.on_event(hotel)
+    poi = _tool("poi_info", 15, False)
+    poi.payload["content"] = json.dumps({"error": "PoiInfoSearchFailed: secret"})
+    acc.on_event(poi)
+    meta = acc.meta(run_id="sample")
+    assert meta["tool_ms"] == 47
+    assert meta["tools"][0]["matched"] == 1
+    assert meta["tools"][0]["candidates"] == 2
+    assert meta["tools"][1]["reason"] == "景点搜索失败"
+    assert "secret" not in str(meta)
+
+
 def test_cost_is_not_invented_when_no_price_is_configured():
     """单价没配就只报 token，不报钱 —— 给个假金额比不给更糟。"""
     acc = project.RunAccumulator()

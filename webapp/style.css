@@ -1387,3 +1387,6 @@ body.lb-open { overflow: hidden; }
 }
 .map-offline-title { font-size: 14px; font-weight: 600; color: var(--ink); }
 .map-offline-sub { font-size: 12px; color: var(--muted); line-height: 1.5; }
+/* 点击聊天链接和操作按钮时保留滚动与双指缩放，无需等待双击判定。 */
+#messages a, #messages button, #messages .chipm { touch-action: manipulation; }
+#messages a:active, #messages .chipm:active { opacity: .68; }

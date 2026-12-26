@@ -47,7 +47,7 @@ from agent_harness.models import (
     ToolResult,
 )
 from agent_harness import dsml, photo_budget, photo_refs, photo_shown, tool_cache
-from agent_harness.prompts import VACATION_SYSTEM_PROMPT
+from agent_harness.prompts import VACATION_SYSTEM_PROMPT, prompt_for_turn
 from agent_harness.registry import ToolRegistry
 
 __all__ = ["AgentHarness", "MEMORY_CHAR_BUDGET"]
@@ -185,8 +185,13 @@ class AgentHarness:
         tool_cache.begin()
         previous = list(self.messages) if self.should_stop else None
         try:
+            if self._base_prompt == VACATION_SYSTEM_PROMPT:
+                persona = self.system_prompt[len(self._base_prompt):]
+                self.messages[0] = Message.system(prompt_for_turn(user_input) + persona)
             return self._run_turn(user_input)
         finally:
+            if self._base_prompt == VACATION_SYSTEM_PROMPT:
+                self.messages[0] = Message.system(self.system_prompt)
             if previous is not None and self.should_stop and self.should_stop():
                 self.messages = previous
             # **必须收尾**：额度是 contextvar，同一线程里下一轮会沿用同一个上下文。
