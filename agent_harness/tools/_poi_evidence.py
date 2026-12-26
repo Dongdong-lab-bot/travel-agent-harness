@@ -6,7 +6,7 @@ from itertools import zip_longest
 from time import monotonic
 from urllib.parse import urlsplit
 
-from . import _batch, _travel_cache
+from . import _batch, _travel_cache, web_fetch, web_search
 from ._http import err
 
 # 查询短语、证据需包含的主题与值、常规证据有效期
@@ -24,19 +24,44 @@ FIELDS = {
 }
 
 
+# 已核实的公开参观须知，仅登记来源，不存票价或营业时间。
+_GUIDES = {
+    ("北京", "故宫博物院"): ["https://www.dpm.org.cn/Visit.html"],
+    ("北京", "故宫"): ["https://www.dpm.org.cn/Visit.html"],
+    ("景德镇", "中国陶瓷博物馆"): [
+        "https://jdz.gov.cn/zwgk/fdzdgknr/zdlyxxgk/shgysyyzdmsly/ggwh/t1085885.shtml",
+        "https://jdz.gov.cn/zjcd/mljdz/lylx/t932954.shtml",
+    ],
+}
+
+
 def _lookup(job):
     from . import travel
     key, query, name, city = job
     if key == "official":
+        region = city.removesuffix("市")
+        guides = _GUIDES.get((region, name.removeprefix(region)))
+        if guides:
+            return key, [{"url": u, "title": name} for u in guides]
         return key, [{"url": u, "title": ""} for u in travel._webimg.official_pages(name, city, limit=2)]
     data = json.loads(travel.search(query, max_results=4))
+    if data.get("source") == "bing":
+        # 跳转页不是正文，部分地区还会返回和景点无关的热门搜索。
+        direct = [x for x in data.get("results", []) if isinstance(x, dict)
+                  and not re.search(r"//(?:\w+\.)?bing\.com/ck/", x.get("url", ""))
+                  and name in str(x.get("title", "")) + str(x.get("snippet", ""))]
+        return key, direct or web_search._search_ddgs(query, 6)
     return key, [x for x in data.get("results") or [] if isinstance(x, dict)]
 
 
 def _read(item):
     from . import travel
     url = item["url"]
-    page = json.loads(travel.fetch(url, max_chars=8000))
+    token = web_fetch.poi_static.set(True)
+    try:
+        page = json.loads(travel.fetch(url, max_chars=16000))
+    finally:
+        web_fetch.poi_static.reset(token)
     content = page.get("content") or ""
     if page.get("error") or not content.strip():
         return {"url": url, "error": "unreadable"}
@@ -77,7 +102,8 @@ def lookup(name, city, fields, visit_date):
         deadline = monotonic() + 24
         jobs = [("official", "", name, city)]
         for k in missing:
-            query = " ".join(filter(None, [city, name, visit_date if k == "notice" else "", FIELDS[k][0]]))
+            query = " ".join(filter(None, [city if city not in name else "", name,
+                                           visit_date if k == "notice" else "", FIELDS[k][0]]))
             jobs.append((k, query, name, city))
         found = dict(_batch.collect(_lookup, jobs, 10))
         # 官网候选优先；各字段轮流取，避免第一个搜索词占满预算。
@@ -117,6 +143,8 @@ def lookup(name, city, fields, visit_date):
                 if name not in page["title"] + content and not page["official_candidate"]:
                     continue
                 read += 1
+                content = re.sub(r"(?<=\d:\d)\s+(?=\d\b)", "", content)
+                content = re.sub(r"([：:])\s*\n\s*(?=\d)", r"\1", content)
                 sentences = re.split(r"[。；！？\n]", content)
                 for k in missing:
                     _, subject, value, _ = FIELDS[k]
@@ -132,9 +160,14 @@ def lookup(name, city, fields, visit_date):
                         line = line[:240]
                         if visit_date and not _applies(line, date.fromisoformat(visit_date)):
                             continue
+                        if k == "hours" and re.search(r"\d[:：]\d", line):
+                            season = next((s for s in reversed(sentences[max(0, i-5):i])
+                                           if re.search("淡季|旺季", s) and len(s) < 50), "")
+                            if season:
+                                line = season + " " + line
                         if re.search(value, line) and line not in facts:
                             facts.append(line)
-                        if len(facts) == 3:
+                        if len(facts) == (10 if k == "hours" else 5):
                             break
                     if facts and len(rows[k]) < 3:
                         rows[k].append(dict(page, facts=facts))

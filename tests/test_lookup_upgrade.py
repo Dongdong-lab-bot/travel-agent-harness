@@ -72,6 +72,21 @@ def test_expiry_and_disable(monkeypatch):
     assert _travel_cache.get("hotel", ["x"]) is None
 
 
+def test_redirects_fall_through_to_direct_sources(monkeypatch):
+    from agent_harness.tools import web_search, web_fetch
+    monkeypatch.setattr(travel._webimg, "official_pages", lambda *a, **kw: [])
+    monkeypatch.setattr(travel, "search", lambda *a, **kw: json.dumps({
+        "source": "bing", "results": [{"title": "测试公园", "url": "https://www.bing.com/ck/a?a"}]}))
+    monkeypatch.setattr(web_search, "_search_ddgs", lambda *a: [{"url": "https://test.example/park"}])
+    def read(url, **kw):
+        assert url == "https://test.example/park" and web_fetch.poi_static.get()
+        return json.dumps({"content": "测试公园\n淡季\n开放入馆时间：\n8:30\n闭馆时间：\n16:30"})
+    monkeypatch.setattr(travel, "fetch", read)
+    result = json.loads(travel.poi_info("测试公园", "深圳", ["hours"]))
+    assert "淡季 闭馆时间：16:30" in result["pages"][0]["facts"]
+    assert not web_fetch.poi_static.get()
+
+
 def test_field_lookup_skips_irrelevant_and_caches_success(monkeypatch):
     log = []
     def search(q, **kw):

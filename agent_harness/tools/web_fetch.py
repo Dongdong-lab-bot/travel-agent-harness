@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlparse
 
@@ -53,6 +54,9 @@ __all__ = [
 DEFAULT_MAX_CHARS = 8000
 MIN_MAX_CHARS = 500
 MAX_MAX_CHARS = 20000
+
+# 景点并发检索需保留表格、分栏时刻和票价，避免在后台批量拉起浏览器。
+poi_static = ContextVar("poi_static", default=False)
 
 #: 正文短于这个长度就认为"抽取失败"，尝试降级方案
 _MIN_USEFUL_LEN = 120
@@ -213,7 +217,7 @@ _JS_FALLBACK_ENV = "FETCH_JS_FALLBACK"
 
 def js_fallback_enabled() -> bool:
     """浏览器兜底是否开启（默认开启）。"""
-    return get_env(_JS_FALLBACK_ENV, "1").strip().lower() not in (
+    return not poi_static.get() and get_env(_JS_FALLBACK_ENV, "1").strip().lower() not in (
         "0",
         "false",
         "no",
@@ -345,7 +349,7 @@ def fetch(url: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
 
     # ---------- 抓取 ----------
     try:
-        response = build_session().get(url, timeout=25, allow_redirects=True)
+        response = build_session().get(url, timeout=(3, 5) if poi_static.get() else 25, allow_redirects=True)
     except Exception as exc:  # noqa: BLE001 —— 一律转错误 JSON
         return err(f"FetchError: {type(exc).__name__}: {exc}"[:300], url=url)
 
@@ -371,15 +375,21 @@ def fetch(url: str, max_chars: int = DEFAULT_MAX_CHARS) -> str:
     text = ""
     extractor = "none"
     try:
-        extracted = trafilatura.extract(
-            html,
-            include_comments=False,
-            include_tables=True,
-            url=response.url,
-        )
+        if poi_static.get():
+            soup = BeautifulSoup(html, "html.parser")
+            for tag in soup(list(_NOISE_TAGS)):
+                tag.decompose()
+            extracted = "\n".join((soup.body or soup).stripped_strings)
+        else:
+            extracted = trafilatura.extract(
+                html,
+                include_comments=False,
+                include_tables=True,
+                url=response.url,
+            )
         if extracted:
             text = extracted
-            extractor = "trafilatura"
+            extractor = "poi_static" if poi_static.get() else "trafilatura"
     except Exception:  # noqa: BLE001 —— 抽取失败不是致命错误，走降级
         text = ""
 
