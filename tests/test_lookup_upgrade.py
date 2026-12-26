@@ -72,6 +72,14 @@ def test_expiry_and_disable(monkeypatch):
     assert _travel_cache.get("hotel", ["x"]) is None
 
 
+def test_guide_ignores_neighboring_places_and_joins_split_times():
+    from agent_harness.tools._poi_evidence import _index_section, _join_lines
+    text = "甲馆\n详情>>\n票价70元\n购票入口\n乙馆\n详情>>\n免费"
+    assert _index_section(text, "甲馆") == "甲馆\n票价70元"
+    assert not _index_section(text, "丙馆")
+    assert _join_lines("16:30停止\n进馆,\n17:0\n0\n正式闭馆") == "16:30停止进馆,17:00正式闭馆"
+
+
 def test_redirects_fall_through_to_direct_sources(monkeypatch):
     from agent_harness.tools import web_search, web_fetch
     monkeypatch.setattr(travel._webimg, "official_pages", lambda *a, **kw: [])
@@ -82,7 +90,7 @@ def test_redirects_fall_through_to_direct_sources(monkeypatch):
         assert url == "https://test.example/park" and web_fetch.poi_static.get()
         return json.dumps({"content": "测试公园\n淡季\n开放入馆时间：\n8:30\n闭馆时间：\n16:30"})
     monkeypatch.setattr(travel, "fetch", read)
-    result = json.loads(travel.poi_info("测试公园", "深圳", ["hours"]))
+    result = json.loads(travel.poi_info("测试公园", "广州", ["hours"]))
     assert "淡季 闭馆时间：16:30" in result["pages"][0]["facts"]
     assert not web_fetch.poi_static.get()
 

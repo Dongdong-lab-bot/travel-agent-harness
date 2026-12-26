@@ -11,9 +11,9 @@ from ._http import err
 
 # 查询短语、证据需包含的主题与值、常规证据有效期
 FIELDS = {
-    "tickets": ("官方门票 票价", r"门票|票价|成人票|全价票|入园费|免票|免费开放",
+    "tickets": ("官方门票 票价", r"门票|票价|成人票|日场成人|全价票|入园费|免票|免费开放",
                 r"\d+\s*元|[￥\u00a5]\s*\d|免票|免费", 43200),
-    "hours": ("开放时间 入园须知", r"开放|营业|开馆|闭馆|入园|入馆|开园|闭园",
+    "hours": ("开放时间 入园须知", r"开放|营业|运营时间|开馆|闭馆|入园|入馆|开园|闭园",
               r"\d{1,2}\s*[:：点时]|(?:周[一二三四五六日天]|临时|全天|暂停|今日)(?:不开放|闭馆|闭园)|全天开放|24小时", 43200),
     "discounts": ("官方优惠政策 学生票", r"优待|优惠|学生|儿童|老人|老年|残疾|军人|半价",
                   r"半价|免费|免票|折|元|周岁|凭|不享受", 21600),
@@ -25,6 +25,7 @@ FIELDS = {
 
 
 # 已核实的公开参观须知，仅登记来源，不存票价或营业时间。
+_SZ_INDEX = "https://m.bendibao.com/tour/jingdianbao/index.php"
 _GUIDES = {
     ("北京", "故宫博物院"): ["https://www.dpm.org.cn/Visit.html"],
     ("北京", "故宫"): ["https://www.dpm.org.cn/Visit.html"],
@@ -63,10 +64,33 @@ def _read(item):
     finally:
         web_fetch.poi_static.reset(token)
     content = page.get("content") or ""
+    if url == _SZ_INDEX:
+        # 聚合页只读取名称精确对应的详情头，杜绝串到下一景点或节庆促销。
+        content = _index_section(content, item.get("spot", ""))
     if page.get("error") or not content.strip():
         return {"url": url, "error": "unreadable"}
     return {"url": url, "title": str(page.get("title") or item.get("title") or "")[:180],
             "content": content, "official_candidate": item["official_candidate"]}
+
+
+def _index_section(content, spot):
+    lines = content.splitlines()
+    for i, line in enumerate(lines):
+        if i and line.strip() == "详情>>" and lines[i-1].strip() == spot:
+            section = [spot]
+            for row in lines[i+1:i+5]:
+                if row.strip() in ("购票入口", "详情>>") or not row.strip():
+                    break
+                section.append(row)
+            return "\n".join(section)
+    return ""
+
+
+def _join_lines(content):
+    # 有些政府公示由富文本编辑器生成，一个时间、词组会分成多个 span。
+    content = re.sub(r"(?<=\d:\d)\s+(?=\d\b)", "", content)
+    content = re.sub(r"([：:,，])\s*\n\s*(?=\d)", r"\1", content)
+    return re.sub(r"(?<=停止)\s+(?=进馆|入馆|入园)|(?<=\d)\s+(?=正式闭馆|闭馆时间为)|(?<=节假)\s+(?=日)", "", content)
 
 
 def _applies(line, visit_date):
@@ -108,6 +132,9 @@ def lookup(name, city, fields, visit_date):
         found = dict(_batch.collect(_lookup, jobs, 10))
         # 官网候选优先；各字段轮流取，避免第一个搜索词占满预算。
         items = list(found.get("official", []))
+        if city.removesuffix("市") == "深圳":
+            spot = name if name.startswith("深圳") else "深圳" + name
+            items.insert(0, {"url": _SZ_INDEX, "spot": spot})
         for group in zip_longest(*(found.get(k, []) for k in missing)):
             items.extend(x for x in group if isinstance(x, dict))
         urls = {}
@@ -143,8 +170,7 @@ def lookup(name, city, fields, visit_date):
                 if name not in page["title"] + content and not page["official_candidate"]:
                     continue
                 read += 1
-                content = re.sub(r"(?<=\d:\d)\s+(?=\d\b)", "", content)
-                content = re.sub(r"([：:])\s*\n\s*(?=\d)", r"\1", content)
+                content = _join_lines(content)
                 sentences = re.split(r"[。；！？\n]", content)
                 for k in missing:
                     _, subject, value, _ = FIELDS[k]
