@@ -817,7 +817,7 @@
       var label = name === "flow" ? "行程" : "住宿";
       body.innerHTML = pending.failed
         ? '<div class="empty-tab" role="alert">未能加载这一版' + label + '。<button type="button" class="btn-ghost">重试</button></div>'
-        : '<div class="empty-tab" role="status">正在加载' + label + '…</div>';
+        : window.App.loadingHtml("正在加载" + label, true);
       if (pending.failed) body.querySelector("button").onclick = function () {
         (name === "flow" ? showPlanVersion : showStayVersion)(pending.mid);
       };
@@ -826,7 +826,7 @@
     if (request) {
       body.innerHTML = request.failed
         ? '<div class="empty-tab" role="alert">未能加载这一版地图。<button type="button" class="btn-ghost">重试</button></div>'
-        : '<div class="empty-tab" role="status">正在加载地图数据…</div>';
+        : window.App.loadingHtml("正在加载地图数据", true);
       if (request.failed) body.querySelector("button").onclick = function () {
         showVersion(request.mid);
       };
@@ -2828,7 +2828,7 @@
     var body = $("#tab-body");
     if (!body) return;
     if (sourceRequest) {
-      body.innerHTML = '<div class="empty-tab" role="status">正在加载来源…</div>';
+      body.innerHTML = window.App.loadingHtml("正在加载来源", true);
       return;
     }
     if (!currentSources) {

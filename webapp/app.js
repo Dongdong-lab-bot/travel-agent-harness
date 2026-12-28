@@ -75,6 +75,23 @@
 
   function esc(s) { return window.MD ? window.MD.escape(s) : String(s); }
 
+  /** 加载内容时的小游循环动图占位（点击会话、右侧面板等待数据时共用）。
+   *
+   * 动图是 8fps / 200px 的透明 WebP，循环眨眼＋光环闪烁；系统开了
+   * 「减弱动态效果」时由 <picture> 换静态 PNG，避免无休止的动效。
+   * ``small`` 给右侧面板等窄区域用。文案由调用方传入，这里补省略号。
+   */
+  function loadingHtml(text, small) {
+    return (
+      '<div class="xy-loading' + (small ? " sm" : "") + '" role="status" aria-live="polite">' +
+      '<picture><source media="(prefers-reduced-motion: reduce)" ' +
+      'srcset="/assets/illustrations/xiaoyou-loading.png">' +
+      '<img class="xy-loading-img" src="/assets/illustrations/xiaoyou-loading.webp" ' +
+      'alt="" width="200" height="200" decoding="async"></picture>' +
+      '<div class="xy-loading-text">' + esc(text) + "…</div></div>"
+    );
+  }
+
   /** ``"22.482923,113.916454"`` —— ``plan_route`` 的坐标入参就长这样。 */
   var COORD_RE = /^\s*-?\d{1,3}(?:\.\d+)?\s*[,，]\s*-?\d{1,3}(?:\.\d+)?\s*$/;
 
@@ -1040,6 +1057,7 @@
     $: $,
     $$: $$,
     esc: esc,
+    loadingHtml: loadingHtml,
     placeName: placeName,
     toast: toast,
     go: go,

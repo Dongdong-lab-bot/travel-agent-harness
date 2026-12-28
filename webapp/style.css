@@ -560,20 +560,22 @@ body.lb-open { overflow: hidden; }
 #panel-body.map-mode #tab-body { display: none; }
 .empty-tab { color: var(--muted); font-size: 13.5px; text-align: center; padding: 40px 10px; }
 
-/* 打开会话的占位骨架（2026-12-15）：点击瞬间出现，聚合接口回来后被整块替换 */
-.open-skeleton { max-width: 760px; margin: 26px auto 0; padding: 0 6px; }
-.open-skeleton i {
-  display: block; height: 13px; border-radius: 7px; margin-bottom: 14px;
-  background: linear-gradient(90deg, var(--line) 25%, #f3f6fa 37%, var(--line) 63%);
-  background-size: 400% 100%;
-  animation: sk-shimmer 1.3s ease infinite;
+/* 打开会话 / 面板等待数据时的小游循环动图（2026-12-28）：点击瞬间出现，
+   数据回来后被整块替换。动图本身循环，这里只负责居中与大小；系统开启
+   「减弱动态效果」时 <picture> 会换成静态 PNG。 */
+.xy-loading {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 4px; min-height: 58vh; padding: 24px 16px; text-align: center;
 }
-.open-skeleton i:nth-child(1) { width: 42%; height: 18px; margin-bottom: 20px; }
-.open-skeleton i:nth-child(2) { width: 88%; }
-.open-skeleton i:nth-child(3) { width: 72%; }
-.open-skeleton i:nth-child(4) { width: 80%; }
-@keyframes sk-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
-@media (prefers-reduced-motion: reduce) { .open-skeleton i { animation: none; } }
+.xy-loading picture { display: block; width: 100%; }
+.xy-loading-img {
+  display: block; width: 148px; max-width: 50%; height: auto; margin: 0 auto;
+  user-select: none; pointer-events: none;
+}
+.xy-loading-text { font-size: 13px; color: var(--muted); line-height: 1.5; }
+.xy-loading.sm { min-height: 32vh; gap: 2px; padding: 18px 10px; }
+.xy-loading.sm .xy-loading-img { width: 68px; max-width: none; }
+.xy-loading.sm .xy-loading-text { font-size: 12.5px; }
 
 .bud-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
 .bud-row .n { width: 84px; color: var(--ink-2); flex: none; }

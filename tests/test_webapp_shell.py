@@ -708,20 +708,20 @@ def test_route_segments_read_the_missing_marker_and_the_date():
 def test_open_paints_placeholder_before_awaiting_the_bundle():
     """点击会话到接口返回之间，旧面板不能还挂在那儿。
 
-    顺序必须是：先 reset 面板 + 放骨架 → 再 await /opening。反过来（等数据回来
-    才清屏）在 400ms RTT 线路上就是"点了没反应"。
+    顺序必须是：先 reset 面板 + 放加载动图 → 再 await /opening。反过来（等数据
+    回来才清屏）在 400ms RTT 线路上就是"点了没反应"。
     """
     open_inner = _fn(CHAT_SRC, "openInner", "  /** 服务器消息")
     fetch_at = open_inner.index('api("/conversations/" + id + "/opening", { timeout:')
     reset_at = open_inner.index("Tabs.reset(id)")
-    skel_at = open_inner.index("openingSkeleton()")
-    assert reset_at < fetch_at and skel_at < fetch_at
+    loading_at = open_inner.index('loadingHtml("正在加载聊天内容")')
+    assert reset_at < fetch_at and loading_at < fetch_at
     # 早期清理后，数据到达时不再 reset 一次（那会把刚渲染的占位/面板状态清掉）
     assert open_inner.count("Tabs.reset(") == 1
     # 标题先用侧栏里已知的，不必等接口
     assert "earlyTitle" in open_inner
-    # 面板也有加载提示，不会一闪"还没有行程"
-    assert "正在加载…" in open_inner
+    # 面板也有加载动图提示，不会一闪"还没有行程"
+    assert 'loadingHtml("正在加载内容", true)' in open_inner
 
 
 def test_late_open_response_cannot_overwrite_the_newer_conversation():
@@ -729,10 +729,42 @@ def test_late_open_response_cannot_overwrite_the_newer_conversation():
     assert open_inner.count("S.currentId !== id") >= 1
 
 
-def test_loading_skeleton_is_styled():
-    assert ".open-skeleton" in CSS
-    assert "@keyframes sk-shimmer" in CSS
-    assert "prefers-reduced-motion" in CSS
+def test_loading_mascot_is_a_looping_webp_with_static_fallback():
+    """加载内容时显示循环小游动图（点击会话、右侧面板等待），减弱动效换静态图。"""
+    from PIL import Image
+
+    webp = ROOT / "webapp" / "assets" / "illustrations" / "xiaoyou-loading.webp"
+    png = ROOT / "webapp" / "assets" / "illustrations" / "xiaoyou-loading.png"
+    assert webp.is_file() and png.is_file()
+    with Image.open(webp) as im:
+        assert getattr(im, "n_frames", 1) >= 24
+        assert im.info.get("loop") == 0
+        im.seek(1)
+        im.load()
+        assert im.info.get("duration", 0) > 0
+    with Image.open(png) as im:
+        assert im.size == (240, 240)
+
+    # 统一由一个 helper 输出：动图 + 减弱动效静态图 + 角色/播报语义
+    assert "function loadingHtml(" in APP and "loadingHtml: loadingHtml" in APP
+    assert 'source media="(prefers-reduced-motion: reduce)"' in APP
+    assert "/assets/illustrations/xiaoyou-loading.webp" in APP
+    assert "/assets/illustrations/xiaoyou-loading.png" in APP
+    assert 'role="status" aria-live="polite"' in APP
+    assert "正在加载聊天内容" in CHAT_SRC
+    assert "function openingSkeleton" not in CHAT_SRC
+    assert 'loadingHtml("正在加载内容", true)' in CHAT_SRC
+    assert 'loadingHtml("正在加载地图数据", true)' in TABS
+    assert 'loadingHtml("正在加载来源", true)' in TABS
+    assert 'loadingHtml("正在加载" + label, true)' in TABS
+
+    # 首屏就把动图收进缓存，点会话时不用现等一张 200KB 的图
+    assert "xiaoyou-loading.webp" in HTML and 'rel="preload"' in HTML
+
+    # 样式：聊天区大、面板小；旧骨架样式已移除
+    assert ".xy-loading {" in CSS and ".xy-loading-img {" in CSS
+    assert ".xy-loading.sm" in CSS and ".xy-loading.sm .xy-loading-img" in CSS
+    assert ".open-skeleton" not in CSS
 
 
 def test_stay_tab_table_versions_and_map_focus_are_wired():
