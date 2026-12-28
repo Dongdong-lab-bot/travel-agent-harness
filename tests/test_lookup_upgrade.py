@@ -19,7 +19,6 @@ def hotels(monkeypatch):
             for i in range(1, 10)]
     monkeypatch.setattr(_geo, "poi_search", lambda *a, **kw: ({"status": 0, "data": rows}, None))
     monkeypatch.setattr(hm.live_price, "keyword_hotel_candidates", lambda *a: [])
-    monkeypatch.setattr(hm.live_price, "_stayapi_fallback_json", lambda *a, **kw: (None, "offline"))
     offers = [{"name": row["title"], "location": row["location"], "hotel_id": row["id"],
                "total_price_cny": 200 + i} for i, row in enumerate(rows)]
     return offers

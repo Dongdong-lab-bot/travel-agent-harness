@@ -47,8 +47,8 @@ def test_reordered_branch_requires_close_coordinates():
     assert not hm._evidence(hotel, dict(offer, location=None), "深圳")
 
 
-def test_booking_bilingual_name_is_matched_when_coordinates_agree():
-    """Booking 店名常把英文和中文拼在一起：坐标 ≤120m 且中文名是子串就认。"""
+def test_bilingual_name_is_matched_when_coordinates_agree():
+    """个别候选店名把英文和中文拼在一起：坐标 ≤120m 且中文名是子串就认。"""
     poi = dict(
         POI,
         name="深圳福田CBD市民中心亚朵酒店",
@@ -86,14 +86,14 @@ def test_no_ambiguous_or_cross_city_binding():
     assert "quote" not in a and "quote" not in b
 
 
-def test_booking_requires_matching_street_number():
+def test_address_only_candidate_requires_matching_street_number():
     poi = dict(POI, address="广东省深圳市福田区振华路60号")
     row = dict(ROW, name=POI["name"], location=None, address="福田区振华路61号")
     hm._bind([poi], prices(row), "深圳")
     assert "quote" not in poi
     row["address"] = "福田区振华路60号"
-    hm._bind([poi], dict(prices(row), fallback=True), "深圳")
-    assert poi["quote"]["source"] == "Booking.com"
+    hm._bind([poi], prices(row), "深圳")
+    assert poi["quote"]["source"] == "Trip.com"
 
 
 def test_nearby_price_tool_only_returns_confirmed_rows(monkeypatch):
@@ -103,7 +103,6 @@ def test_nearby_price_tool_only_returns_confirmed_rows(monkeypatch):
         "results": [POI, dict(POI, name="同楼另一家酒店")], "auto_extend": False}))
     monkeypatch.setattr(hm.live_price, "_hotel_search", lambda *args:
                         json.dumps(prices(ROW, dict(ROW, name="无关酒店", price_per_night_cny=12))))
-    monkeypatch.setattr(hm.live_price, "_stayapi_fallback_json", lambda *a, **kw: (None, "offline"))
     monkeypatch.setattr(hm.live_price, "keyword_hotel_candidates", lambda *a, **kw: [])
     args = ("深圳", "22.544638,114.091156", "2026-12-29", "2026-12-31")
     data = json.loads(hm.search_nearby_prices(*args))
@@ -173,7 +172,6 @@ def test_named_hotel_lookup_binds_unmatched_poi_with_coordinate_check(monkeypatc
         "source_url": "https://hk.trip.com/hotels/list?city=305",
         "hotels": [{"name": "無關酒店", "location": {"lat": 29.30, "lng": 117.20},
                     "price_per_night_cny": 200, "total_price_cny": 400}]}))
-    monkeypatch.setattr(hm.live_price, "_stayapi_fallback_json", lambda *a, **kw: (None, "offline"))
     calls = []
 
     def fake_candidates(city_id, queries, checkin, checkout):
@@ -267,12 +265,11 @@ def test_branch_conflicts(meters, platform):
     assert "quote" not in poi
 
 
-def test_detail_cache_ambiguity_and_platform_guard(monkeypatch):
+def test_detail_cache_ambiguity(monkeypatch):
     poi, row = _pair("丹东", 221.6)
     other = poi.copy()
     calls = []
     monkeypatch.setattr(hm.live_price, "trip_detail_address", lambda hid: calls.append(hid) or "锦山大街300号")
-    hm._bind([poi], dict(prices(row), fallback=True), "丹东")
     hm._bind([poi], prices(dict(row, total_price_cny=None)), "丹东")
     assert not calls and "quote" not in poi
     hm._bind([poi, other], prices(row), "丹东")
@@ -297,7 +294,7 @@ def test_trip_detail_parser_and_timeout(monkeypatch):
 
 
 def test_nearby_prices_meal_info_and_require(monkeypatch):
-    """提到餐饮标注是/否/不确定（未知），明确要餐食只保留“是”。"""
+    """Trip.com 公开页不提供餐食信息：只标 unknown；明确要餐食时不保留无法确认的店。"""
     monkeypatch.setattr(hm.live_price, "_china_today", lambda: date(2026, 12, 20))
     a = {"name": "海景酒店", "address": "某路1号", "city": "深圳市",
          "location": {"lat": 22.54, "lng": 114.05}, "distance_meters": 100}
@@ -308,32 +305,56 @@ def test_nearby_prices_meal_info_and_require(monkeypatch):
     row = {"name": "海景酒店", "location": {"lat": 22.54, "lng": 114.05},
            "price_per_night_cny": 300, "total_price_cny": 600, "hotel_id": "111",
            "currency": "CNY"}
-    bk = json.dumps({"hotels": [row], "is_live": True, "currency": "CNY",
-                     "fetched_at": "2026-12-20T10:00", "source_url": "https://example.org",
-                     "fallback": True})
-    monkeypatch.setattr(hm.live_price, "_stayapi_fallback_json", lambda *a_, **kw: (bk, None))
-
-    def forbid_trip(*_a, **_k):
-        raise AssertionError("餐食路径应直接走 Booking 以拿到 hotel_id")
-    monkeypatch.setattr(hm.live_price, "_hotel_search", forbid_trip)
-    calls = []
-    def fake_meal(hid, checkin, checkout, adults=2, rooms=1):
-        calls.append(hid)
-        return "yes" if hid == "111" else "no"
-    monkeypatch.setattr(hm._stayapi, "hotel_meal_status", fake_meal)
+    monkeypatch.setattr(hm.live_price, "_hotel_search",
+                        lambda *a_, **kw: json.dumps(prices(row)))
+    monkeypatch.setattr(hm.live_price, "keyword_hotel_candidates", lambda *a, **kw: [])
 
     args = ("深圳", "22.544638,114.091156", "2026-12-29", "2026-12-31")
     data = json.loads(hm.search_nearby_prices(*args, meal="info"))
     assert data["meal_mode"] == "info" and data["table_stage"] == "quoted"
     first, second = data["results"]
-    assert first["meal"] == "yes" and first["quote"]["source"] == "Booking.com"
+    assert first["meal"] == "unknown" and first["quote"]["source"] == "Trip.com"
     assert first["quote"]["hotel_id"] == "111"
     assert second["meal"] == "unknown" and "quote" not in second
-    assert calls == ["111"]
+    assert "Trip.com 公开页不提供餐食信息" in data["note"]
 
     data2 = json.loads(hm.search_nearby_prices(*args, meal="require"))
-    assert data2["meal_filtered"] is True and data2["filtered_out"] == 1
-    assert [r["name"] for r in data2["results"]] == ["海景酒店"]
+    assert data2["meal_filtered"] is True and data2["filtered_out"] == 2
+    assert data2["results"] == []
     assert "只保留 meal=yes" in data2["note"]
 
     assert "error" in json.loads(hm.search_nearby_prices(*args, meal="bogus"))
+
+
+def test_same_brand_alias_within_40m_and_branch_compatibility():
+    """OTA 常把「维也纳国际酒店」写成「维也纳酒店」并带省名分店标签。"""
+    poi = {"name": "维也纳国际酒店(茂名高铁火车站店)", "city": "茂名市",
+           "location": {"lat": 21.66000, "lng": 110.94000},
+           "address": "广东省茂名市茂南区站前路1号"}
+    near = {"lat": 21.660216, "lng": 110.94000}  # 约 24m
+    row = {"name": "维也纳酒店(广东茂名火车站店)", "location": near,
+           "price_per_night_cny": 200, "total_price_cny": 400}
+    hm._bind([poi], prices(row), "茂名")
+    assert poi["quote"]["source"] == "Trip.com"
+    assert "40米" in poi["quote"]["reason"]
+
+    # 同品牌但分店标签不兼容（火车站 vs 万达广场）不能认
+    wrong_branch = {"name": poi["name"], "city": poi["city"],
+                    "location": dict(poi["location"]), "address": poi["address"]}
+    row2 = dict(row, name="维也纳酒店(茂名万达广场店)")
+    hm._bind([wrong_branch], prices(row2), "茂名")
+    assert "quote" not in wrong_branch
+
+    # 超过 40 米即使品牌主体相同也不能认
+    far = {"name": poi["name"], "city": poi["city"],
+           "location": dict(poi["location"]), "address": poi["address"]}
+    row3 = dict(row, location={"lat": 21.6615, "lng": 110.94000})  # 167m
+    hm._bind([far], prices(row3), "茂名")
+    assert "quote" not in far
+
+    # 无括号直接缀分店名（维也纳酒店广东茂名火车站店）也能拆出主体与分店
+    plain = {"name": poi["name"], "city": poi["city"],
+             "location": dict(poi["location"]), "address": poi["address"]}
+    row4 = dict(row, name="维也纳酒店广东茂名火车站店")
+    hm._bind([plain], prices(row4), "茂名")
+    assert plain["quote"]["total_price_cny"] == 400
