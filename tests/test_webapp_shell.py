@@ -647,7 +647,8 @@ def test_summary_follows_the_selected_option():
     block = TABS.split("function sumText(", 1)[1].split("function segCardHtml", 1)[0]
     assert "segView(s, i).km" in block
     sync = TABS.split("function syncOption(", 1)[1].split("function selectSeg(", 1)[0]
-    assert "sumText(lastSegs)" in sync
+    assert "sumText(group)" in sync
+    assert ".route-sum[data-gseg]" in sync
 
 
 # ----------------------------------------------------------------------
@@ -878,3 +879,17 @@ def test_offline_states_use_cartoon_illustrations_not_error_popups():
     assert "offline.hidden = false" in block
     assert "el.hidden = true" in block
     assert ".map-offline-img" in css
+
+
+def test_brand_returns_home_and_home_hides_the_chat_list():
+    """左上角「旅小游」回到首页；首页已带「最近的对话」，不再留左侧聊天列表。"""
+    brand = HTML.split('<div class="brand">', 1)[1].split("</div>", 1)[0]
+    assert '<a class="brand-home" href="/"' in brand
+    assert 'title="回到首页"' in brand and "旅小游" in brand
+    # 站内链接统一由 app.js 的路由接住（点 logo 不整页刷新、不丢状态）
+    assert 'closest("a[href^=\'/\']")' in APP and "go(href)" in APP
+    # 路由切到首页时在 body 打标记；首页样式把左侧列表和分隔条都收起来
+    assert 'classList.toggle("home-view", name === "home")' in APP
+    assert "body.home-view #app { --sb-w: 0px; --gut-l: 0px; }" in CSS
+    assert "body.home-view #sidebar, body.home-view #gutter-left { display: none; }" in CSS
+    assert ".brand-home" in CSS and ".brand-home:hover .brand-name" in CSS

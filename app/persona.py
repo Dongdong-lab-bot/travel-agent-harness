@@ -21,7 +21,8 @@ MAX_MEMORIES = 15
 
 _FIELD_LABEL = {
     "home_city": "常住城市",
-    "home_place": "常住区域",
+    "home_place": "常住地址",
+    "home_kind": "常住地址性质",
     "wake_habit": "作息",
     "transport_pref": "交通偏好",
     "budget_level": "预算档位",
@@ -29,6 +30,10 @@ _FIELD_LABEL = {
 }
 
 _VALUE_LABEL = {
+    "home": "家（用户说「回家」就是回这里）",
+    "school": "学校（用户说「回学校」就是回这里）",
+    "work": "公司 / 单位",
+    "other": "其他",
     "early": "早起型（上午安排更容易成行）",
     "normal": "正常作息",
     "late": "夜猫子（别把行程排太早）",
@@ -73,6 +78,16 @@ def build_block(
         if key in ("home_city", "home_place") and len(raw) > 20:
             continue  # 门牌级别的东西不往提示词里放
         lines.append(f"- {label}：{_VALUE_LABEL.get(raw, raw)}")
+
+    # 最近一次「更新当前位置」自动存下的定位（/me 的「当前位置」也是它）。
+    # 加“上次定位”是提醒模型：这是用户上一次发消息时定的，未必是现在；
+    # 用户这一轮说了别处、或消息自带新的附带位置时，以当轮为准。
+    current = _clean(profile.get("current_place"))
+    if current:
+        lines.append(
+            f"- 上次定位的当前位置：{current[:60]}"
+            "（用户说自己在别处或位置已变化时，以当轮说的为准）"
+        )
 
     companions = profile.get("companions")
     if isinstance(companions, dict):

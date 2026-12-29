@@ -709,3 +709,255 @@ def test_search_train_returns_booking_url_even_without_trains(monkeypatch):
     assert result["count"] == 0
     assert "leftTicket/init" in result["booking_url"]
     assert "booking_note" in result
+
+
+# ----------------------------------------------------------------------
+# 10) 12306 官方中转（search_transfer / parse_transfer_plans）
+# ----------------------------------------------------------------------
+
+#: 真实中转响应里一条腿的字段结构（只列用到的，其余留空）。
+#: 注意 seat 字段是 ``*_num``，缺席别时是 ``--`` 而不是空串。
+def transfer_leg(
+    code: str,
+    *,
+    train_no: str = "5l000G601100",
+    from_name: str = "北京南",
+    to_name: str = "上海虹桥",
+    from_code: str = "VNP",
+    to_code: str = "AOH",
+    start: str = "08:10",
+    arrive: str = "12:40",
+    duration: str = "04:30",
+    day: str = "20261020",
+    seats: dict[str, str] | None = None,
+) -> dict:
+    row = {
+        "station_train_code": code,
+        "train_no": train_no,
+        "from_station_name": from_name,
+        "to_station_name": to_name,
+        "from_station_telecode": from_code,
+        "to_station_telecode": to_code,
+        "start_time": start,
+        "arrive_time": arrive,
+        "lishi": duration,
+        "start_train_date": day,
+        "swz_num": "--",
+        "tz_num": "--",
+        "zy_num": "--",
+        "ze_num": "--",
+        "wz_num": "--",
+        "gr_num": "--",
+        "rw_num": "--",
+        "yw_num": "--",
+        "rz_num": "--",
+        "yz_num": "--",
+    }
+    row.update(seats or {})
+    return row
+
+
+def transfer_payload(
+    middle_list: list[dict],
+    *,
+    hubs: list[str] | None = None,
+    next_index: int = 0,
+    can_query: str = "Y",
+) -> str:
+    return json.dumps(
+        {
+            "status": True,
+            "httpstatus": 200,
+            "data": {
+                "middleList": middle_list,
+                "middleStationList": hubs if hubs is not None else ["AOH#上海", "SHH#上海"],
+                "result_index": next_index,
+                "can_query": can_query,
+            },
+        },
+        ensure_ascii=False,
+    )
+
+
+def transfer_plan(
+    legs: list[dict],
+    *,
+    hub: str = "上海虹桥",
+    same_station: str = "0",
+    same_train: str = "N",
+    wait: int = 25,
+    total: int = 325,
+    start: str = "08:10",
+    arrive: str = "13:35",
+) -> dict:
+    return {
+        "middle_station_name": hub,
+        "same_station": same_station,
+        "same_train": same_train,
+        "wait_time_minutes": wait,
+        "all_lishi_minutes": total,
+        "start_time": start,
+        "arrive_time": arrive,
+        "fullList": legs,
+    }
+
+
+def test_parse_transfer_plans_reads_both_legs_and_seats():
+    plan = transfer_plan(
+        [
+            transfer_leg("G6011", seats={"ze_num": "有", "zy_num": "12"}),
+            transfer_leg("G6023", start="09:05", arrive="13:35", seats={"ze_num": "3"}),
+        ]
+    )
+    plans = train.parse_transfer_plans([plan])
+    assert len(plans) == 1
+    item = plans[0]
+    assert item["hub"] == "上海虹桥"
+    assert item["same_station"] is True
+    assert item["same_train"] is False
+    assert item["wait_minutes"] == 25
+    assert item["total_minutes"] == 325
+    assert item["depart"] == "08:10" and item["arrive"] == "13:35"
+    assert [leg["code"] for leg in item["legs"]] == ["G6011", "G6023"]
+    first = item["legs"][0]
+    assert first["date"] == "2026-10-20"
+    assert first["from_station"] == "北京南" and first["to_station"] == "上海虹桥"
+    assert first["seats"] == {"二等座": "有", "一等座": "12"}
+    # 没票的席别（--）不能进 seats，否则会被误判成"有票"
+    assert "商务座" not in first["seats"]
+
+
+def test_parse_transfer_plans_marks_cross_city_transfer():
+    plan = transfer_plan(
+        [transfer_leg("G6011", to_name="广州"), transfer_leg("G6083", from_name="广州南")],
+        hub="广州",
+        same_station="1",
+        wait=63,
+    )
+    item = train.parse_transfer_plans([plan])[0]
+    assert item["same_station"] is False
+    assert item["legs"][0]["to_station"] == "广州"
+    assert item["legs"][1]["from_station"] == "广州南"
+
+
+def test_parse_transfer_plans_skips_incomplete_entries():
+    assert train.parse_transfer_plans(None) == []
+    assert train.parse_transfer_plans("garbage") == []
+    # 只有一段腿的条目不是换乘方案
+    assert train.parse_transfer_plans([transfer_plan([transfer_leg("G1")])]) == []
+    assert train.parse_transfer_plans(["x", {"fullList": "bad"}]) == []
+
+
+def test_parse_transfer_plans_tolerates_missing_summary_fields():
+    leg = transfer_leg("G6011")
+    plan = {"fullList": [leg, transfer_leg("G6023")]}
+    item = train.parse_transfer_plans([plan])[0]
+    assert item["hub"] == ""
+    assert item["same_station"] is True
+    assert item["same_train"] is False
+    assert item["wait_minutes"] is None
+    assert item["depart"] == "08:10"
+    assert item["arrive"] == "12:40"  # 没有汇总时回退到最后一段腿
+
+
+def test_search_transfer_uses_official_parameter_names(monkeypatch):
+    """中转接口的参数名与余票接口不同；传错 12306 只会回"系统忙"。"""
+    session = _patch(
+        monkeypatch,
+        [
+            ("station_name.js", FakeResponse(STATION_JS)),
+            ("lcquery/queryG", FakeResponse(transfer_payload([transfer_plan(
+                [
+                    transfer_leg("G6011", seats={"ze_num": "有"}),
+                    transfer_leg("G6023", start="09:05", arrive="13:35"),
+                ]
+            )]))),
+        ],
+    )
+    result = train.search_transfer("北京", "上海", TRAVEL_DATE)
+    assert result["ok"] is True
+    assert result["from"] == "北京"
+    assert result["to"] == "上海"
+    assert result["source"] == "12306.cn"
+    assert len(result["plans"]) == 1
+    assert result["plans"][0]["legs"][0]["seats"] == {"二等座": "有"}
+
+    call = session.calls[-1]
+    params = call["params"]
+    assert params["from_station_telecode"] == "BJP"
+    assert params["to_station_telecode"] == "SHH"
+    assert params["train_date"] == TRAVEL_DATE
+    assert params["middle_station"] == ""
+    assert params["result_index"] == "0"
+    assert params["can_query"] == "Y"
+    # 这两个是余票接口的参数名，中转接口传了会报错
+    assert "from_station" not in params and "to_station" not in params
+    assert "leftTicketDTO.from_station" not in params
+
+
+def test_search_transfer_resolves_hub_and_returns_paging(monkeypatch):
+    session = _patch(
+        monkeypatch,
+        [
+            ("station_name.js", FakeResponse(STATION_JS)),
+            (
+                "lcquery/queryG",
+                FakeResponse(
+                    transfer_payload([], hubs=["HGH#杭州东", "bad"], next_index=10, can_query="N")
+                ),
+            ),
+        ],
+    )
+    result = train.search_transfer("北京", "上海", TRAVEL_DATE, hub="杭州东", result_index=10)
+    assert result["ok"] is True
+    assert result["plans"] == []
+    assert result["hubs"] == ["杭州东"]
+    assert result["next_index"] == 10
+    assert result["can_query"] is False
+    assert session.calls[-1]["params"]["middle_station"] == "HGH"
+    assert session.calls[-1]["params"]["result_index"] == "10"
+
+
+def test_search_transfer_reports_12306_busy_message(monkeypatch):
+    _patch(
+        monkeypatch,
+        [
+            ("station_name.js", FakeResponse(STATION_JS)),
+            (
+                "lcquery/queryG",
+                FakeResponse(
+                    json.dumps(
+                        {"status": False, "errorMsg": "系统忙，请稍后再试！"},
+                        ensure_ascii=False,
+                    )
+                ),
+            ),
+        ],
+    )
+    result = train.search_transfer("北京", "上海", TRAVEL_DATE)
+    assert result["ok"] is False
+    assert "系统忙" in result["error"]
+
+
+def test_search_transfer_handles_empty_data(monkeypatch):
+    _patch(
+        monkeypatch,
+        [
+            ("station_name.js", FakeResponse(STATION_JS)),
+            ("lcquery/queryG", FakeResponse(json.dumps({"status": True, "data": None}))),
+        ],
+    )
+    result = train.search_transfer("北京", "上海", TRAVEL_DATE)
+    assert result["ok"] is True
+    assert result["plans"] == []
+    assert result["hubs"] == []
+    assert result["can_query"] is False
+    assert result["next_index"] is None
+
+
+def test_search_transfer_rejects_bad_input_without_network(monkeypatch):
+    _patch(monkeypatch, [("station_name.js", FakeResponse(STATION_JS))])
+    assert train.search_transfer("", "上海", TRAVEL_DATE)["ok"] is False
+    assert train.search_transfer("北京", "上海", "not-a-date")["ok"] is False
+    assert train.search_transfer("北京", "北京", TRAVEL_DATE)["ok"] is False
+    assert train.search_transfer("北京", "上海", "2020-01-01")["ok"] is False

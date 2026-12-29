@@ -962,6 +962,14 @@ def list_citations(message_id: str) -> list[dict[str, Any]]:
 _PROFILE_FIELDS = (
     "home_city",
     "home_place",
+    "home_kind",
+    "home_lat",
+    "home_lng",
+    "current_place",
+    "current_lat",
+    "current_lng",
+    "current_updated_at",
+    "me_tip_dismissed",
     "wake_habit",
     "transport_pref",
     "budget_level",
@@ -975,7 +983,9 @@ def get_profile(user_id: str) -> dict[str, Any]:
         "SELECT * FROM profiles WHERE user_id = ?", (user_id,)
     ).fetchone()
     if not row:
-        return {field: None for field in _PROFILE_FIELDS}
+        out = {field: None for field in _PROFILE_FIELDS}
+        out["me_tip_dismissed"] = False
+        return out
     out: dict[str, Any] = {}
     for field in _PROFILE_FIELDS:
         value = row[field]
@@ -985,6 +995,9 @@ def get_profile(user_id: str) -> dict[str, Any]:
                 continue
             except (json.JSONDecodeError, ValueError):
                 pass
+        if field == "me_tip_dismissed":
+            out[field] = bool(value)
+            continue
         out[field] = value
     return out
 

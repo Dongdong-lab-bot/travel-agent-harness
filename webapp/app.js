@@ -10,6 +10,7 @@
   var S = {
     user: null,
     state: null,
+    profile: null,      // /api/me/profile 的最近一次结果（气泡、选点都用它）
     convs: [],
     currentId: null,
     convCity: "",       // 当前会话的城市：地图定位全挂时的最后一级兜底
@@ -191,9 +192,12 @@
 
   function showView(name) {
     document.body.classList.toggle("auth-view", name === "auth");
+    // 首页自带「最近的对话」，左边聊天列表收起来（见 style.css 的 body.home-view）。
+    document.body.classList.toggle("home-view", name === "home");
     $$(".view").forEach(function (v) { v.classList.remove("on"); });
     var el = $("#view-" + name);
     if (el) el.classList.add("on");
+    syncMeTip();
   }
 
   function route() {
@@ -537,13 +541,21 @@
 
   // ---------------------------------------------------------------- 个人页
 
+  var meProfile = null;
+
   var PROFILE_FIELDS = [
-    ["home_city", "常住城市", "text", "例如 深圳"],
-    ["home_place", "常住区域", "text", "例如 南山区（不用写门牌）"],
     ["wake_habit", "作息", "select", ["", "early", "normal", "late"]],
     ["transport_pref", "交通偏好", "select", ["", "transit", "walk", "drive", "mixed"]],
     ["budget_level", "预算档位", "select", ["", "economy", "comfort", "luxury"]],
     ["diet", "饮食", "text", "例如 不吃辣"],
+  ];
+
+  var HOME_KINDS = [
+    ["", "未设置"],
+    ["home", "家"],
+    ["school", "学校"],
+    ["work", "公司 / 单位"],
+    ["other", "其他"],
   ];
 
   var SELECT_LABEL = {
@@ -552,9 +564,20 @@
     economy: "经济", comfort: "舒适", luxury: "品质",
   };
 
+  function homeKindOptions(current) {
+    return HOME_KINDS.map(function (pair) {
+      var value = pair[0], label = pair[1];
+      return '<option value="' + esc(value) + '"' + (value === (current || "") ? " selected" : "") +
+        ">" + label + "</option>";
+    }).join("");
+  }
+
   async function renderMe() {
     var profile = {};
     try { profile = await api("/me/profile"); } catch (e) { /* 忽略 */ }
+    meProfile = profile || {};
+    S.profile = meProfile;
+    syncMeTip();
 
     var rows = PROFILE_FIELDS.map(function (f) {
       var key = f[0], label = f[1], type = f[2];
@@ -571,9 +594,25 @@
         '<input data-k="' + key + '" value="' + esc(val) + '" placeholder="' + esc(f[3] || "") + '"></div>';
     }).join("");
 
-    $("#me-fields").innerHTML = rows;
-    var acc = $("#me-account");
-    if (acc) acc.textContent = (S.user && S.user.email) ? "账号：" + S.user.email : "";
+    var homeHtml =
+      '<div class="field"><label for="me-home-city">常住城市</label>' +
+      '<input id="me-home-city" data-k="home_city" value="' + esc(profile.home_city || "") + '" placeholder="例如 深圳"></div>' +
+      '<div class="field addr-field"><label for="me-home-place">常住地址</label>' +
+      '<input id="me-home-place" data-k="home_place" value="' + esc(profile.home_place || "") + '" placeholder="点「地图标记」选择常住地址" readonly>' +
+      '<button type="button" class="btn-ghost me-pick-btn" id="me-pick-addr">地图标记</button></div>' +
+      '<div class="field"><label for="me-home-kind">地址性质</label>' +
+      '<select id="me-home-kind" data-k="home_kind">' + homeKindOptions(profile.home_kind) + "</select></div>" +
+      '<div class="me-subhint">选「家」或「学校」后，以后说“回家 / 回学校”，小游就知道是哪里。</div>' +
+      '<div class="field"><label for="me-current-place">当前位置</label>' +
+      '<input id="me-current-place" value="' + esc(profile.current_place || "") + '" placeholder="还没有定位记录" readonly>' +
+      '<button type="button" class="btn-ghost me-locate-btn" id="me-locate-now">定位</button></div>' +
+      '<div class="me-subhint">和聊天里的「更新当前位置」联动：带位置发消息后，这里会自动更新。</div>';
+
+    $("#me-fields").innerHTML = homeHtml + rows;
+    $("#me-home-place") && $("#me-home-place").addEventListener("click", openAddrPicker);
+    $("#me-pick-addr") && $("#me-pick-addr").addEventListener("click", openAddrPicker);
+    $("#me-locate-now") && $("#me-locate-now").addEventListener("click", locateCurrentForProfile);
+
     var acc = $("#me-account");
     if (acc) acc.textContent = (S.user && S.user.email) ? "账号：" + S.user.email : "";
 
@@ -608,9 +647,387 @@
       if (v !== "") patch[el.dataset.k] = v;
     });
     try {
-      await api("/me/profile", { method: "PATCH", body: patch });
+      var saved = await api("/me/profile", { method: "PATCH", body: patch });
+      meProfile = saved || meProfile || {};
+      S.profile = meProfile;
       toast("已保存");
     } catch (e) { toast(e.message || "保存失败"); }
+  }
+
+  // ---------------------------------------------------------------- 「我的」提醒气泡
+
+  function meTipAllowed() {
+    if (!S.profile || S.profile.me_tip_dismissed) return false;
+    if (document.body.classList.contains("home-view")) return false;
+    if (document.body.classList.contains("auth-view")) return false;
+    if (location.pathname.indexOf("/me") === 0) return false;
+    // 首页左侧列表已隐藏，气泡在 sidebar 里自然看不见；这里再兜一层
+    var sidebar = $("#sidebar");
+    if (sidebar && getComputedStyle(sidebar).display === "none") return false;
+    return true;
+  }
+
+  /** 新用户（没点过「我已知道，不再显示」）只要侧栏可见就一直显示；
+   *  点了之后按账号写入画像，永久不再出现。 */
+  function syncMeTip() {
+    var tip = $("#me-tip");
+    if (!tip) return;
+    tip.hidden = !meTipAllowed();
+  }
+
+  async function dismissMeTip(e) {
+    if (e) { e.preventDefault(); e.stopPropagation(); }
+    try {
+      var saved = await api("/me/profile", { method: "PATCH", body: { me_tip_dismissed: true } });
+      meProfile = Object.assign({}, meProfile || {}, saved || {}, { me_tip_dismissed: true });
+      S.profile = meProfile;
+      syncMeTip();
+      toast("已关闭这个提醒");
+    } catch (err) { toast(err.message || "操作失败"); }
+  }
+
+  async function loadProfileForUi() {
+    try {
+      var p = await api("/me/profile");
+      meProfile = p || {};
+      S.profile = meProfile;
+    } catch (e) {
+      S.profile = S.profile || {};
+    }
+    syncMeTip();
+  }
+
+  function initMeTip() {
+    var btn = $("#me-tip-never");
+    if (btn) btn.addEventListener("click", dismissMeTip);
+  }
+
+  // ---------------------------------------------------------------- 「我的」页定位
+
+  /** 与路线页「定位」同一套：浏览器定位（WGS-84→GCJ-02），逆地理取地址文本，
+   *  写进画像的「当前位置」，并立刻更新框里的文字。 */
+  async function locateCurrentForProfile() {
+    var btn = $("#me-locate-now");
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "定位中…";
+    try {
+      var pos = window.RouteMap && window.RouteMap.locateFresh
+        ? await window.RouteMap.locateFresh()
+        : null;
+      if (!pos) {
+        toast("拿不到定位：请在浏览器里允许位置权限（需要 HTTPS 或本机 localhost）");
+        return;
+      }
+      var lat = Number(pos.lat), lng = Number(pos.lng);
+      var label = "";
+      try {
+        var rev = await api("/reverse_geocode?lat=" + lat.toFixed(6) + "&lng=" + lng.toFixed(6), { timeout: 9000 });
+        if (rev && rev.ok) label = String(rev.label || rev.address || "").trim();
+      } catch (e) { /* 逆地理失败就先用坐标文本 */ }
+      var place = (label || (lat.toFixed(5) + ", " + lng.toFixed(5))).slice(0, 120);
+      var saved = await api("/me/profile", {
+        method: "PATCH",
+        body: {
+          current_place: place,
+          current_lat: lat,
+          current_lng: lng,
+          current_updated_at: Date.now() / 1000,
+        },
+      });
+      meProfile = saved || Object.assign({}, meProfile || {}, { current_place: place, current_lat: lat, current_lng: lng });
+      S.profile = meProfile;
+      var input = $("#me-current-place");
+      if (input) input.value = place;
+      toast("当前位置已更新");
+    } catch (e) {
+      toast(e.message || "定位失败");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "定位";
+    }
+  }
+
+  // ---------------------------------------------------------------- 常住地址地图选点
+
+  var addrMap = null;
+  var addrOpen = false;
+  var addrSeq = 0;
+  var addrTimer = 0;
+  var addrPoint = null;
+  var addrInfo = null;
+  var addrKind = "home";
+  var addrLocating = false;
+
+  function setAddrTip(text, busy) {
+    var tip = $("#addr-tip");
+    if (!tip) return;
+    tip.textContent = text;
+    tip.classList.toggle("busy", !!busy);
+  }
+
+  function setAddrSave(enabled) {
+    var btn = $("#addr-save");
+    if (btn) btn.disabled = !enabled;
+  }
+
+  function renderAddrKind() {
+    $$(".addr-kind-pills button").forEach(function (btn) {
+      var on = btn.dataset.kind === addrKind;
+      btn.classList.toggle("on", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function initAddrMap() {
+    if (addrMap) return Promise.resolve(addrMap);
+    var el = $("#addr-map");
+    if (!el || !el.offsetWidth) return Promise.resolve(null);
+    var mask = $("#addr-map-mask");
+    if (!window.RouteMap || !window.RouteMap.loadSdk) {
+      if (mask) mask.hidden = true;
+      return Promise.resolve(null);
+    }
+    if (mask) { mask.hidden = false; mask.textContent = "地图加载中…"; }
+    try { window.RouteMap.setKey(S.state && S.state.map_key); } catch (e) { /* ignore */ }
+    return window.RouteMap.loadSdk().then(function () {
+      if (!window.TMap) throw new Error("no TMap");
+      if (!addrMap) {
+        addrMap = new TMap.Map(el, {
+          center: new TMap.LatLng(34.27, 108.95),
+          zoom: 5,
+          minZoom: 5,
+          maxZoom: 19,
+          pitch: 0,
+          rotation: 0,
+          viewMode: "2D",
+          showControl: true,
+          baseMap: { type: "vector", features: ["base", "building3d", "point", "label"] },
+        });
+        try { addrMap.setDraggable(true); } catch (e) { /* ignore */ }
+        try { addrMap.setScrollable(true); } catch (e) { /* ignore */ }
+        try {
+          addrMap.on("idle", function () { if (addrOpen) scheduleAddrRead(); });
+        } catch (e) { /* ignore */ }
+      }
+      if (mask) mask.hidden = true;
+      return addrMap;
+    }).catch(function () {
+      if (mask) mask.hidden = true;
+      setAddrTip("地图加载失败，可以直接点「定位」填写地址", false);
+      return null;
+    });
+  }
+
+  function scheduleAddrRead(delay) {
+    if (!addrOpen) return;
+    if (addrTimer) clearTimeout(addrTimer);
+    addrTimer = setTimeout(function () {
+      addrTimer = 0;
+      if (!addrOpen || !addrMap) return;
+      var c = null;
+      try { c = addrMap.getCenter(); } catch (e) { return; }
+      if (!c) return;
+      addrPoint = { lat: Number(c.lat), lng: Number(c.lng) };
+      reverseAddr(addrPoint);
+    }, delay == null ? 420 : delay);
+  }
+
+  function reverseAddr(pt) {
+    if (!addrOpen) return;
+    var seq = ++addrSeq;
+    setAddrTip("正在识别这里的地址…", true);
+    setAddrSave(false);
+    api("/reverse_geocode?lat=" + Number(pt.lat).toFixed(6) + "&lng=" + Number(pt.lng).toFixed(6), { timeout: 9000 })
+      .then(function (data) {
+        if (!addrOpen || seq !== addrSeq) return;
+        var ok = data && data.ok;
+        var label = ok ? String(data.label || data.address || "").trim() : "";
+        var full = ok ? String(data.address || label || "").trim() : "";
+        addrInfo = {
+          lat: Number(pt.lat), lng: Number(pt.lng),
+          label: label, address: full,
+          city: ok ? String(data.city || "").trim() : "",
+          district: ok ? String(data.district || "").trim() : "",
+        };
+        var input = $("#addr-text");
+        if (input && (label || !input.value.trim())) {
+          input.value = label || (Number(pt.lat).toFixed(5) + ", " + Number(pt.lng).toFixed(5));
+        }
+        if (!label && input && input.value.trim()) addrInfo.label = input.value.trim();
+        setAddrTip(label || "没查到门牌，保存后只记这个地图位置", false);
+        setAddrSave(true);
+      })
+      .catch(function () {
+        if (!addrOpen || seq !== addrSeq) return;
+        var input = $("#addr-text");
+        var existing = input ? input.value.trim() : "";
+        addrInfo = {
+          lat: Number(pt.lat), lng: Number(pt.lng),
+          label: existing, address: existing, city: "", district: "",
+        };
+        if (input && !existing) {
+          input.value = Number(pt.lat).toFixed(5) + ", " + Number(pt.lng).toFixed(5);
+        }
+        setAddrTip("地址没查出来，保存后只记这个地图位置", false);
+        setAddrSave(true);
+      });
+  }
+
+  async function addrLocate() {
+    if (addrLocating || !addrOpen) return;
+    addrLocating = true;
+    var btn = $("#addr-locate");
+    if (btn) { btn.disabled = true; btn.classList.add("busy"); }
+    setAddrTip("正在定位…", true);
+    try {
+      if (!window.RouteMap || !window.RouteMap.locateFresh) {
+        setAddrTip("定位服务不可用，请拖动地图选择", false);
+        return;
+      }
+      var pos = await window.RouteMap.locateFresh();
+      if (!addrOpen) return;
+      if (!pos) {
+        setAddrTip("没拿到定位：请允许浏览器位置权限，或直接拖动地图", false);
+        toast("拿不到定位：请在浏览器里允许位置权限（需要 HTTPS 或本机 localhost）");
+        return;
+      }
+      addrPoint = { lat: Number(pos.lat), lng: Number(pos.lng) };
+      if (addrMap) {
+        try {
+          addrMap.setCenter(new TMap.LatLng(addrPoint.lat, addrPoint.lng));
+          addrMap.setZoom(17);
+        } catch (e) { /* ignore */ }
+        scheduleAddrRead(480);
+      } else {
+        reverseAddr(addrPoint);
+      }
+    } finally {
+      addrLocating = false;
+      if (btn) { btn.disabled = false; btn.classList.remove("busy"); }
+    }
+  }
+
+  async function openAddrPicker() {
+    var box = $("#addr-picker");
+    if (!box) return;
+    var profile = meProfile || S.profile || {};
+    addrOpen = true;
+    addrSeq++;
+    if (addrTimer) { clearTimeout(addrTimer); addrTimer = 0; }
+    addrPoint = null;
+    addrInfo = null;
+    var kindEl = $("#me-home-kind");
+    addrKind = (kindEl && kindEl.value) || profile.home_kind || "home";
+    renderAddrKind();
+    var savedLat = profile.home_lat == null ? NaN : Number(profile.home_lat);
+    var savedLng = profile.home_lng == null ? NaN : Number(profile.home_lng);
+    var hasSaved = isFinite(savedLat) && isFinite(savedLng);
+    var input = $("#addr-text");
+    if (input) input.value = profile.home_place || "";
+    setAddrSave(!!(hasSaved && profile.home_place));
+    setAddrTip("拖动地图，把图钉对准你的常住地址", false);
+    box.classList.add("on");
+    box.setAttribute("aria-hidden", "false");
+
+    var map = await initAddrMap();
+    if (!addrOpen) return;
+    if (hasSaved) {
+      addrPoint = { lat: savedLat, lng: savedLng };
+      addrInfo = {
+        lat: savedLat, lng: savedLng,
+        label: profile.home_place || "", address: profile.home_place || "",
+        city: profile.home_city || "", district: "",
+      };
+      if (map) {
+        try {
+          map.setCenter(new TMap.LatLng(savedLat, savedLng));
+          map.setZoom(16);
+        } catch (e) { /* ignore */ }
+        scheduleAddrRead(650);
+      }
+    } else {
+      if (map && profile.home_city) {
+        api("/city_center?name=" + encodeURIComponent(profile.home_city)).then(function (pt) {
+          if (!addrOpen || addrPoint || !addrMap) return;
+          if (pt && pt.ok && pt.lat != null && pt.lng != null) {
+            try {
+              addrMap.setCenter(new TMap.LatLng(Number(pt.lat), Number(pt.lng)));
+              addrMap.setZoom(12);
+            } catch (e) { /* ignore */ }
+          }
+        }).catch(function () { /* ignore */ });
+      }
+      // 还没有标记过：与路线页一样自动定位一次；没有地图也能靠定位+逆地理填地址
+      addrLocate();
+    }
+  }
+
+  function closeAddrPicker() {
+    addrOpen = false;
+    addrSeq++;
+    if (addrTimer) { clearTimeout(addrTimer); addrTimer = 0; }
+    var box = $("#addr-picker");
+    if (box) {
+      box.classList.remove("on");
+      box.setAttribute("aria-hidden", "true");
+    }
+  }
+
+  async function saveAddrPicker() {
+    if (!addrOpen || !addrPoint) return;
+    var input = $("#addr-text");
+    var text = input ? input.value.trim() : "";
+    var info = addrInfo || {};
+    var pt = addrPoint;
+    var patch = {
+      home_place: (text || info.label || (Number(pt.lat).toFixed(5) + ", " + Number(pt.lng).toFixed(5))).slice(0, 120),
+      home_lat: Number(pt.lat),
+      home_lng: Number(pt.lng),
+      home_kind: addrKind || "",
+    };
+    if (info.city) patch.home_city = String(info.city).replace(/市$/, "").slice(0, 40);
+    var btn = $("#addr-save");
+    if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
+    try {
+      var saved = await api("/me/profile", { method: "PATCH", body: patch });
+      meProfile = saved || Object.assign({}, meProfile || {}, patch);
+      S.profile = meProfile;
+      var placeEl = $("#me-home-place");
+      if (placeEl) placeEl.value = patch.home_place;
+      var kindEl = $("#me-home-kind");
+      if (kindEl) kindEl.value = patch.home_kind;
+      var cityEl = $("#me-home-city");
+      if (cityEl && patch.home_city) cityEl.value = patch.home_city;
+      if (S.state && patch.home_city) S.state.home_city = patch.home_city;
+      closeAddrPicker();
+      toast("常住地址已保存");
+    } catch (e) {
+      toast(e.message || "保存失败");
+    } finally {
+      if (btn) { btn.textContent = "保存常住地址"; }
+    }
+  }
+
+  function initAddrPicker() {
+    var box = $("#addr-picker");
+    if (!box) return;
+    $("#addr-close") && $("#addr-close").addEventListener("click", closeAddrPicker);
+    $("#addr-cancel") && $("#addr-cancel").addEventListener("click", closeAddrPicker);
+    $("#addr-save") && $("#addr-save").addEventListener("click", saveAddrPicker);
+    $("#addr-locate") && $("#addr-locate").addEventListener("click", addrLocate);
+    box.addEventListener("click", function (e) {
+      if (e.target === box) closeAddrPicker();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && addrOpen) closeAddrPicker();
+    });
+    $$(".addr-kind-pills button").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        addrKind = btn.dataset.kind || "home";
+        renderAddrKind();
+      });
+    });
   }
 
   async function addMemory() {
@@ -1011,6 +1428,9 @@
     // 三栏：两条分隔条可拖拽，左右两侧各有一个收起/展开按钮
     initGutters();
     bindComposerResize();
+    initMeTip();
+    initAddrPicker();
+    loadProfileForUi();
     $("#toggle-sidebar").addEventListener("click", function () { toggleSide("left"); });
     $("#toggle-panel").addEventListener("click", function () { toggleSide("right"); });
     var collapse = $("#collapse-sidebar");

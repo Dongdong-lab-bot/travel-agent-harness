@@ -58,6 +58,8 @@ from agent_harness.tools._http import TIMEOUT, build_session, clamp_int, err
 
 __all__ = [
     "search_train",
+    "search_transfer",
+    "parse_transfer_plans",
     "resolve_station",
     "parse_tickets",
     "parse_station_cities",
@@ -831,6 +833,212 @@ def search_train(
         )
 
     return json.dumps(payload_out, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- #
+# 中转换乘（官方 lcquery/queryG）
+# --------------------------------------------------------------------------- #
+
+#: 12306「中转换乘」查询。**免登录、不需要 cookie**（与余票接口不同），
+#: 参数名是 ``from_station_telecode`` / ``to_station_telecode``（不是余票接口的
+#: ``leftTicketDTO.*``）—— 传错会得到 ``{"status": false, "errorMsg": "系统忙…”}``。
+#: 2026-12-29 实测：深圳北→茂名 一次返回 10 条方案，含同站换乘（``same_station=0``）
+#: 与同城异站（``same_station=1``，如 广州南-广州）。
+_TRANSFER_URL = "https://kyfw.12306.cn/lcquery/queryG"
+
+#: 中转方案里每一段腿的余票字段 -> 席别名（与 ``SEAT_FIELDS`` 同一套中文名）。
+_TRANSFER_SEAT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("swz_num", "商务座"),
+    ("tz_num", "特等座"),
+    ("zy_num", "一等座"),
+    ("ze_num", "二等座"),
+    ("wz_num", "无座"),
+    ("gr_num", "高级软卧"),
+    ("rw_num", "软卧"),
+    ("yw_num", "硬卧"),
+    ("rz_num", "软座"),
+    ("yz_num", "硬座"),
+)
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _transfer_seats(row: dict[str, Any]) -> dict[str, str]:
+    """把一行中转腿的 ``*_num`` 字段收成 ``{席别: 余票}``；``--`` 表示无此席别。"""
+    seats: dict[str, str] = {}
+    for key, label in _TRANSFER_SEAT_FIELDS:
+        value = str(row.get(key) or "").strip()
+        if value and value != "--":
+            seats[label] = value
+    return seats
+
+
+def parse_transfer_plans(middle_list: Any) -> list[dict[str, Any]]:
+    """把 12306 中转响应的 ``middleList`` 解析成结构化方案列表（纯函数、可离线测）。
+
+    每条方案：``{hub, same_station, same_train, wait_minutes, total_minutes,
+    depart, arrive, legs:[{code, train_no, from_station, to_station, from_code,
+    to_code, depart, arrive, duration, date, seats}]}``。
+    ``same_station`` 在 12306 里是字符串 ``"0"``（同站）/``"1"``（同城异站）。
+    """
+    plans: list[dict[str, Any]] = []
+    if not isinstance(middle_list, list):
+        return plans
+    for item in middle_list:
+        if not isinstance(item, dict):
+            continue
+        rows = [row for row in (item.get("fullList") or []) if isinstance(row, dict)]
+        if len(rows) < 2:
+            continue
+        legs: list[dict[str, Any]] = []
+        for row in rows[:2]:
+            legs.append(
+                {
+                    "code": str(row.get("station_train_code") or ""),
+                    "train_no": str(row.get("train_no") or ""),
+                    "from_station": str(row.get("from_station_name") or ""),
+                    "to_station": str(row.get("to_station_name") or ""),
+                    "from_code": str(row.get("from_station_telecode") or ""),
+                    "to_code": str(row.get("to_station_telecode") or ""),
+                    "depart": str(row.get("start_time") or ""),
+                    "arrive": str(row.get("arrive_time") or ""),
+                    "duration": str(row.get("lishi") or ""),
+                    "date": _format_compact_date(str(row.get("start_train_date") or "")),
+                    "seats": _transfer_seats(row),
+                }
+            )
+        plans.append(
+            {
+                "hub": str(item.get("middle_station_name") or ""),
+                "same_station": str(item.get("same_station") or "0") == "0",
+                "same_train": str(item.get("same_train") or "N").upper() == "Y",
+                "wait_minutes": _int_or_none(item.get("wait_time_minutes")),
+                "total_minutes": _int_or_none(item.get("all_lishi_minutes")),
+                "depart": str(item.get("start_time") or legs[0]["depart"]),
+                "arrive": str(item.get("arrive_time") or legs[-1]["arrive"]),
+                "legs": legs,
+            }
+        )
+    return plans
+
+
+def search_transfer(
+    from_station: str,
+    to_station: str,
+    date: str,
+    hub: str = "",
+    result_index: str | int = "0",
+) -> dict[str, Any]:
+    """查 12306 官方中转换乘方案（换乘一次），返回结构化字典（不抛异常）。
+
+    ``hub`` 为空 = 官方默认候选；传站名/电码 = 强制枚举该枢纽。
+    返回 ``{ok, from, to, date, plans, hubs, can_query, next_index}``；
+    失败返回 ``{ok: False, error, hint?}``。
+    """
+    if not isinstance(from_station, str) or not from_station.strip():
+        return {"ok": False, "error": "TrainError: empty from_station"}
+    if not isinstance(to_station, str) or not to_station.strip():
+        return {"ok": False, "error": "TrainError: empty to_station"}
+
+    try:
+        date_text = normalize_date(date)
+    except ValueError as exc:
+        return {"ok": False, "error": f"TrainError: {exc}", "hint": "Use YYYY-MM-DD, e.g. 2026-10-20."}
+
+    today = datetime.now().date()
+    travel = datetime.strptime(date_text, "%Y-%m-%d").date()
+    delta = (travel - today).days
+    if delta < 0:
+        return {"ok": False, "error": "TrainError: date is in the past", "date": date_text}
+    if delta > MAX_ADVANCE_DAYS:
+        return {
+            "ok": False,
+            "error": "TrainError: outside the booking window",
+            "date": date_text,
+            "hint": f"12306 sells tickets at most today + {MAX_ADVANCE_DAYS} days.",
+        }
+
+    session = build_session()
+    session.headers.update(_HEADERS)
+
+    by_name, by_code, station_error = _load_stations(session)
+    if station_error:
+        return {"ok": False, "error": f"TrainError: {station_error}"}
+    try:
+        from_code, from_name = resolve_station(from_station, by_name, by_code)
+        to_code, to_name = resolve_station(to_station, by_name, by_code)
+    except ValueError as exc:
+        return {"ok": False, "error": f"TrainError: {exc}"}
+    if from_code == to_code:
+        return {"ok": False, "error": "TrainError: departure and arrival are the same station"}
+
+    hub_code = ""
+    if str(hub or "").strip():
+        try:
+            hub_code, _hub_name = resolve_station(str(hub), by_name, by_code)
+        except ValueError as exc:
+            return {"ok": False, "error": f"TrainError: {exc}"}
+
+    index_text = str(result_index if result_index not in (None, "") else "0")
+    if not index_text.isdigit():
+        index_text = "0"
+
+    text, request_error = _get_text(
+        session,
+        _TRANSFER_URL,
+        {
+            "train_date": date_text,
+            "from_station_telecode": from_code,
+            "to_station_telecode": to_code,
+            "middle_station": hub_code,
+            "result_index": index_text,
+            "can_query": "Y",
+            "isShowWZ": "N",
+            "purpose_codes": "00",
+            "channel": "E",
+        },
+    )
+    if request_error:
+        return {"ok": False, "error": f"TrainError: transfer query failed ({request_error})"}
+    if _looks_like_error_page(text or ""):
+        return {
+            "ok": False,
+            "error": "TrainError: 12306 refused the transfer query",
+            "hint": "12306 answered with an error page; retry later.",
+        }
+    try:
+        payload = json.loads(text or "")
+    except (ValueError, TypeError):
+        return {"ok": False, "error": "TrainError: 12306 returned a non-JSON transfer body"}
+    if payload.get("status") is not True and payload.get("errorMsg"):
+        return {"ok": False, "error": f"TrainError: {payload.get('errorMsg')}"}
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        data = {}
+    plans = parse_transfer_plans(data.get("middleList") or [])
+    hubs: list[str] = []
+    for entry in data.get("middleStationList") or []:
+        raw = str(entry or "")
+        if "#" in raw:
+            hubs.append(raw.split("#", 1)[1])
+    next_index = _int_or_none(data.get("result_index"))
+    return {
+        "ok": True,
+        "from": from_name,
+        "to": to_name,
+        "date": date_text,
+        "plans": plans,
+        "hubs": hubs,
+        "can_query": str(data.get("can_query") or "").upper() == "Y",
+        "next_index": next_index,
+        "source": "12306.cn",
+    }
 
 
 def _normalize_hhmm(text: Any) -> str:

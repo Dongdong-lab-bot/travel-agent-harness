@@ -44,7 +44,8 @@ _cache: OrderedDict[tuple[str, ...], dict[str, Any]] = OrderedDict()
 
 def intercity_path(
     origin: str, destination: str, mode: str = "rail", date_text: str = "",
-    train: str = "", depart_after: str = "",
+    train: str = "", depart_after: str = "", seat_type: str = "",
+    allow_city_transfer: bool = False,
 ) -> dict[str, Any]:
     """一段跨城的**全程几何**（含两端市内接驳），供路线页绘制。
 
@@ -59,7 +60,10 @@ def intercity_path(
     mode = "flight" if str(mode or "").lower() == "flight" else "rail"
     train = str(train or "").strip().upper()
     depart_after = str(depart_after or "").strip()
-    key = (mode, str(origin), str(destination), str(date_text or ""), train, depart_after)
+    key = (
+        mode, str(origin), str(destination), str(date_text or ""), train, depart_after,
+        str(seat_type or ""), "city" if allow_city_transfer else "",
+    )
 
     with _lock:
         hit = _cache.get(key)
@@ -68,7 +72,10 @@ def intercity_path(
             result["cached"] = True
             return result
 
-    result = _fetch(origin, destination, mode, date_text, train=train, depart_after=depart_after)
+    result = _fetch(
+        origin, destination, mode, date_text, train=train, depart_after=depart_after,
+        seat_type=seat_type, allow_city_transfer=allow_city_transfer,
+    )
 
     with _lock:
         _cache[key] = {"ts": time.time(), "result": result}
@@ -96,7 +103,8 @@ def _copy(result: dict[str, Any]) -> dict[str, Any]:
 
 def _fetch(
     origin: str, destination: str, mode: str, date_text: str,
-    *, train: str = "", depart_after: str = "",
+    *, train: str = "", depart_after: str = "", seat_type: str = "",
+    allow_city_transfer: bool = False,
 ) -> dict[str, Any]:
     """真正算一次（唯一联网的地方，测试直接换掉它）。"""
     start = mapview.parse_latlng(origin)
@@ -112,6 +120,8 @@ def _fetch(
             date_text=date_text,
             depart_after=intercity.parse_hhmm(depart_after),
             prefer_code=train,
+            seat_type=seat_type,
+            allow_city_transfer=allow_city_transfer,
             with_legs=True,
         )
     except intercity.RailError as exc:

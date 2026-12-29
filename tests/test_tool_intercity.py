@@ -52,6 +52,35 @@ def _train(
     }
 
 
+def _transfer_leg(
+    code="G6011", frm="深圳北", to="广州南", depart="08:10", arrive="08:45",
+    duration="00:35", seats=None,
+):
+    return {
+        "code": code,
+        "from_station": frm,
+        "to_station": to,
+        "depart": depart,
+        "arrive": arrive,
+        "duration": duration,
+        "date": "2026-11-22",
+        "seats": {"二等座": "有"} if seats is None else seats,
+    }
+
+
+def _transfer_plan(leg1, leg2, *, same_station=True, same_train=False, wait=20, total=200):
+    return {
+        "hub": leg1["to_station"] if same_station else f"{leg1['to_station']}-{leg2['from_station']}",
+        "same_station": same_station,
+        "same_train": same_train,
+        "wait_minutes": wait,
+        "total_minutes": total,
+        "depart": leg1["depart"],
+        "arrive": leg2["arrive"],
+        "legs": [leg1, leg2],
+    }
+
+
 # ------------------------------------------------------------------ 纯函数
 
 
@@ -91,6 +120,65 @@ def test_resolve_mode_accepts_what_models_actually_write():
 
 
 # ------------------------------------------------------------------ 选车
+
+
+@pytest.mark.parametrize(
+    ("seats", "expected"),
+    [
+        ({"二等座": "有", "一等座": "无"}, True),
+        ({"二等座": "12"}, True),
+        ({"二等座": "无", "一等座": "无"}, False),
+        ({"二等座": "0", "一等座": "无"}, False),
+        ({"二等座": "候补"}, False),
+        ({}, True),  # 缺席别信息不误杀
+        (None, True),
+    ],
+)
+def test_has_available_seat(seats, expected):
+    assert intercity.has_available_seat({"seats": seats}) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("二等座", "二等座"), ("二等", "二等座"), ("2等座", "二等座"),
+        ("二等座票", "二等座"), ("second_class", "二等座"), ("", ""),
+        ("不存在的席别", ""),
+    ],
+)
+def test_normalize_seat_type(text, expected):
+    assert intercity.normalize_seat_type(text) == expected
+
+
+def test_has_available_seat_respects_requested_class():
+    """用户指定二等座时，一等座有票不能顶替二等座售罄。"""
+    train = {"seats": {"二等座": "无", "一等座": "有", "商务座": "有"}}
+    assert intercity.has_available_seat(train, "二等座") is False
+    assert intercity.has_available_seat(train, "一等座") is True
+    assert intercity.has_available_seat(train) is True
+
+
+def test_pick_train_skips_sold_out_trains():
+    """节假日早班车全「无」票时，要选下午还有票的那趟，不能报早班无票车。"""
+    sold_out = dict(_train(no="G79", depart="08:00", arrive="16:08"), seats={"二等座": "无"})
+    open_train = dict(_train(no="G65", depart="13:00", arrive="21:00"), seats={"二等座": "3"})
+    chosen = intercity.pick_train([sold_out, open_train], ["深圳北"], ["北京西"])
+    assert chosen["train_no"] == "G65"
+
+
+def test_pick_train_returns_none_when_every_train_is_sold_out():
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "无"})]
+    assert intercity.pick_train(pool, ["深圳北"], ["北京西"]) is None
+
+
+def test_pick_train_skips_trains_without_requested_seat_class():
+    pool = [
+        dict(_train(no="G79", depart="08:00", arrive="16:08"), seats={"二等座": "无", "一等座": "有"}),
+        dict(_train(no="G65", depart="13:00", arrive="21:00"), seats={"二等座": "3", "一等座": "无"}),
+    ]
+    assert intercity.pick_train(pool, ["深圳北"], ["北京西"], seat_type="二等座")["train_no"] == "G65"
+    assert intercity.pick_train(pool, ["深圳北"], ["北京西"], seat_type="一等座")["train_no"] == "G79"
+    assert intercity.pick_train(pool, ["深圳北"], ["北京西"], seat_type="商务座") is None
 
 
 def test_pick_train_ignores_slow_trains():
@@ -300,6 +388,11 @@ def _stub_sources(monkeypatch, *, trains=None, board=None, alight=None):
         "by_city": {"深圳": ["深圳北"], "北京": ["北京西"]},
     }
     monkeypatch.setattr(intercity.train, "load_station_index", lambda session: (index, None))
+    # 直达无票时会自动查官方中转：默认没有中转方案，除非用例自己给
+    monkeypatch.setattr(
+        intercity.train, "search_transfer",
+        lambda *a, **k: {"ok": True, "plans": [], "hubs": []},
+    )
     monkeypatch.setattr(
         intercity, "_train_query",
         lambda *a, **k: trains if trains is not None else [_train()],
@@ -309,10 +402,21 @@ def _stub_sources(monkeypatch, *, trains=None, board=None, alight=None):
         intercity, "_city_of",
         lambda point: "深圳" if point["lat"] < 30 else "北京",
     )
-    monkeypatch.setattr(
-        intercity, "_place_point",
-        lambda name, city="": board if "深圳" in name else alight,
-    )
+    hub_points = {
+        "广州南站": {"name": "广州南站", "lat": 22.989, "lng": 113.269},
+        "广州站": {"name": "广州站", "lat": 23.149, "lng": 113.257},
+    }
+
+    def fake_place(name, city=""):
+        if name == "深圳北站":
+            return board
+        if name == "北京西站":
+            return alight
+        if name in hub_points:
+            return hub_points[name]
+        return board if "深圳" in name else alight
+
+    monkeypatch.setattr(intercity, "_place_point", fake_place)
     # 两端接驳各有两段：步行 + 地铁
     monkeypatch.setattr(
         intercity, "_transit_legs",
@@ -405,6 +509,19 @@ def test_build_trip_raises_no_service_when_no_train_runs(monkeypatch):
     assert "没有" in excinfo.value.message
 
 
+def test_build_trip_raises_sold_out_when_every_direct_train_is_sold_out(monkeypatch):
+    """余票全「无」不能当成可行方案；报 sold_out，让模型转入中转拆段。"""
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "无"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    with pytest.raises(intercity.RailError) as excinfo:
+        intercity.build_trip(
+            SHENZHEN, BEIJING, mode="rail", date_text="2026-11-22",
+            origin_city="深圳", destination_city="北京",
+        )
+    assert excinfo.value.reason == "sold_out"
+    assert "售罄" in excinfo.value.message
+
+
 def test_build_trip_flight_never_invents_a_schedule(monkeypatch):
     """航班没有班次来源：时刻一律留空、时长标 estimated。"""
     monkeypatch.setattr(
@@ -468,8 +585,201 @@ def test_tool_surfaces_the_rail_error_reason(monkeypatch):
     out = json.loads(intercity.plan_intercity("世界之窗", "故宫博物院", mode="rail", date="2026-11-22"))
     assert out["reason"] == "no_service"
     assert "IntercityError" in out["error"]
-    # 无直达时得提醒模型拆中转段，否则它会改用 search_train，地图缺整段高铁
-    assert "transfer station" in out["hint"]
+    # 无直达时得提醒模型先走站内中转、再询问是否考虑市内中转
+    assert "站内中转" in out["hint"] and "市内中转" in out["hint"]
+
+
+def test_tool_hints_transfer_when_direct_trains_are_sold_out(monkeypatch):
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "无"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    monkeypatch.setattr(
+        intercity, "_resolve_end",
+        lambda text: SHENZHEN if "世界" in text else BEIJING,
+    )
+    out = json.loads(intercity.plan_intercity("世界之窗", "故宫博物院", mode="rail", date="2026-11-22"))
+    assert out["reason"] == "sold_out"
+    assert "售罄" in out["error"]
+    assert "站内中转" in out["hint"] and "市内中转" in out["hint"]
+
+
+def test_build_trip_sold_out_message_names_the_requested_seat_class(monkeypatch):
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "有"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    with pytest.raises(intercity.RailError) as excinfo:
+        intercity.build_trip(
+            SHENZHEN, BEIJING, mode="rail", date_text="2026-11-22",
+            origin_city="深圳", destination_city="北京", seat_type="二等座",
+        )
+    assert excinfo.value.reason == "sold_out"
+    assert "二等座" in excinfo.value.message
+
+
+def _city_transfer_plan():
+    """只有跨站（市内中转）方案：深圳北→广州南、广州→北京西。"""
+    return _transfer_plan(
+        _transfer_leg("G1", "深圳北", "广州南", "08:10", "08:45"),
+        _transfer_leg("G2", "广州", "北京西", "09:45", "17:30", "07:45"),
+        same_station=False, wait=60, total=560,
+    )
+
+
+def _station_transfer_plan():
+    """站内中转方案：深圳北→广州南、广州南→北京西，同站换乘没地铁段。"""
+    return _transfer_plan(
+        _transfer_leg("G1", "深圳北", "广州南", "08:10", "08:45"),
+        _transfer_leg("G2", "广州南", "北京西", "09:05", "17:00", "07:55"),
+        same_station=True, wait=20, total=530,
+    )
+
+
+def test_station_transfer_sold_out_asks_user_before_city_transfer(monkeypatch):
+    """直达与站内中转都没票、只有市内中转有票时：给 ask_user 询问，不许擅自查。"""
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "有"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    monkeypatch.setattr(
+        intercity.train, "search_transfer",
+        lambda *a, **k: {"ok": True, "plans": [_city_transfer_plan()], "hubs": []},
+    )
+    monkeypatch.setattr(
+        intercity, "_resolve_end",
+        lambda text: SHENZHEN if "世界" in text else BEIJING,
+    )
+    out = json.loads(intercity.plan_intercity(
+        "世界之窗", "故宫博物院", mode="rail", date="2026-11-22",
+        seat_type="二等座",
+    ))
+    assert out["reason"] == "station_transfer_sold_out"
+    assert out["city_transfer_available"] is True
+    assert "二等座" in out["error"]
+    assert "广州南" in out["ask_user"]
+    assert "是否考虑市内中转" in out["ask_user"]
+    assert "可以帮您查询市内中转" in out["ask_user"]
+    assert "before they agree" in out["hint"]
+    assert "allow_city_transfer=true" in out["hint"]
+
+
+def test_auto_station_transfer_when_direct_is_sold_out(monkeypatch):
+    """直达售罄 → 工具自动用站内中转方案（两段高铁，无地铁段）。"""
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "有"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    monkeypatch.setattr(
+        intercity.train, "search_transfer",
+        lambda *a, **k: {"ok": True, "plans": [_station_transfer_plan()], "hubs": []},
+    )
+    trip = intercity.build_trip(
+        SHENZHEN, BEIJING, mode="rail", date_text="2026-11-22",
+        origin_city="深圳", destination_city="北京", seat_type="二等座",
+    )
+    assert trip["ok"] is True
+    option = trip["option"]
+    assert option["transfer_kind"] == "station"
+    assert option["code"] == "G1/G2"
+    assert option["via"] == ["广州南"]
+    assert [leg["code"] for leg in option["legs"]] == ["G1", "G2"]
+    # 两条城际腿：深圳北站→广州南站、广州南站→北京西站；中间没有换站段
+    rails = [leg for leg in trip["legs"] if leg.get("vehicle") == "rail"]
+    assert len(rails) == 2
+    assert rails[0]["from_stop"]["name"] == "深圳北站"
+    assert rails[0]["to_stop"]["name"] == "广州南站"
+    assert rails[1]["from_stop"]["name"] == "广州南站"
+    assert rails[1]["to_stop"]["name"] == "北京西站"
+
+
+def test_allow_city_transfer_returns_two_trains_with_metro_between(monkeypatch):
+    """用户同意市内中转后：两段高铁之间插入真实的市内换站段。"""
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "有"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    monkeypatch.setattr(
+        intercity.train, "search_transfer",
+        lambda *a, **k: {"ok": True, "plans": [_city_transfer_plan()], "hubs": []},
+    )
+    trip = intercity.build_trip(
+        SHENZHEN, BEIJING, mode="rail", date_text="2026-11-22",
+        origin_city="深圳", destination_city="北京", seat_type="二等座",
+        allow_city_transfer=True,
+    )
+    option = trip["option"]
+    assert option["transfer_kind"] == "city"
+    assert option["code"] == "G1/G2"
+    assert option["via"] == ["广州南", "广州"]
+    assert option["transfer_minutes"] == 45
+    kinds = [leg.get("vehicle") or leg.get("kind") for leg in trip["legs"]]
+    # 接驳(2) + 高铁 + 换站公交(2) + 高铁 + 接驳(2)
+    assert kinds == ["walk", "subway", "rail", "walk", "subway", "rail", "walk", "subway"]
+    rails = [leg for leg in trip["legs"] if leg.get("vehicle") == "rail"]
+    assert rails[0]["to_stop"]["name"] == "广州南站"
+    assert rails[1]["from_stop"]["name"] == "广州站"
+
+
+def test_city_transfer_is_skipped_when_metro_cannot_make_the_connection(monkeypatch):
+    """换站地铁 45 分钟、两段车间隔只有 20 分钟 → 这方案赶不上，不能返回。"""
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "有"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    tight = _transfer_plan(
+        _transfer_leg("G1", "深圳北", "广州南", "08:10", "08:45"),
+        _transfer_leg("G2", "广州", "北京西", "09:05", "17:00", "07:55"),
+        same_station=False, wait=20, total=520,
+    )
+    monkeypatch.setattr(
+        intercity.train, "search_transfer",
+        lambda *a, **k: {"ok": True, "plans": [tight], "hubs": []},
+    )
+    with pytest.raises(intercity.RailError) as excinfo:
+        intercity.build_trip(
+            SHENZHEN, BEIJING, mode="rail", date_text="2026-11-22",
+            origin_city="深圳", destination_city="北京", seat_type="二等座",
+            allow_city_transfer=True,
+        )
+    # 市内中转全赶不上 → 退回直达错误（售罄），不返回一个换不上的方案
+    assert excinfo.value.reason == "sold_out"
+
+
+def test_candidate_transfers_split_station_and_city_sorted(monkeypatch):
+    station = _station_transfer_plan()
+    city = _city_transfer_plan()
+    broken = _transfer_plan(
+        _transfer_leg("G9", "深圳北", "广州南", "08:10", "08:45",
+                      seats={"二等座": "无", "一等座": "有"}),
+        _transfer_leg("G10", "广州南", "北京西", "09:05", "17:00", "07:55"),
+        same_station=True, wait=20, total=500,
+    )
+    st, ct = intercity.candidate_transfers(
+        [station, city, broken], ["深圳北"], ["北京西"], seat_type="二等座",
+    )
+    assert [p["legs"][0]["code"] for p in st] == ["G1"]
+    assert [p["legs"][0]["code"] for p in ct] == ["G1"]
+    assert st and ct and st[0] is not ct[0]
+
+
+def test_plan_intercity_ok_for_station_transfer(monkeypatch):
+    """工具层：直达售罄但站内中转有票 → 直接返回 ok（transfer_kind=station）。"""
+    pool = [dict(_train(no="G79"), seats={"二等座": "无", "一等座": "有"})]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    monkeypatch.setattr(
+        intercity.train, "search_transfer",
+        lambda *a, **k: {
+            "ok": True,
+            "plans": [
+                _transfer_plan(
+                    _transfer_leg("G1", "深圳北", "广州南", "08:10", "08:45"),
+                    _transfer_leg("G2", "广州南", "北京西", "09:05", "17:00", "07:55"),
+                    same_station=True, wait=20, total=530,
+                )
+            ],
+            "hubs": [],
+        },
+    )
+    monkeypatch.setattr(
+        intercity, "_resolve_end",
+        lambda text: SHENZHEN if "世界" in text else BEIJING,
+    )
+    out = json.loads(intercity.plan_intercity(
+        "世界之窗", "故宫博物院", mode="rail", date="2026-11-22",
+        seat_type="二等座",
+    ))
+    assert out["ok"] is True
+    assert out["option"]["transfer_kind"] == "station"
+    assert [leg["code"] for leg in out["option"]["legs"]] == ["G1", "G2"]
 
 
 def test_tool_passes_depart_after_into_the_12306_query(monkeypatch):

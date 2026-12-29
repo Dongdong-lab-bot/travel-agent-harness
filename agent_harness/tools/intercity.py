@@ -104,12 +104,17 @@ _place_cache: dict[str, dict[str, Any] | None] = {}
 
 
 class RailError(Exception):
-    """12306 这一层给不出结果。``reason`` 是机器可读的分类。"""
+    """12306 这一层给不出结果。``reason`` 是机器可读的分类。
 
-    def __init__(self, reason: str, message: str) -> None:
+    ``extra`` 装附加给模型的字段（如 ``city_transfer_available`` / ``ask_user``）：
+    售罄不是单纯的错误，还要告诉模型下一步该问用户什么。
+    """
+
+    def __init__(self, reason: str, message: str, **extra: Any) -> None:
         super().__init__(message)
         self.reason = reason
         self.message = message
+        self.extra = extra
 
 
 # --------------------------------------------------------------------------- #
@@ -385,30 +390,108 @@ _FAST_PREFIX = ("G", "D", "C")
 _PREFERRED_DEPART = (7 * 60, 11 * 60)
 
 
+#: 用户口中的席别写法 -> 12306 ``seats`` 字典里的键名。
+#: "查二等座的票" 时只认二等座有票，一等座有票不能顶替。
+_SEAT_ALIASES: dict[str, str] = {
+    "二等": "二等座", "二等座": "二等座", "2等": "二等座", "2等座": "二等座",
+    "second": "二等座", "secondclass": "二等座", "second_class": "二等座", "2nd": "二等座",
+    "一等": "一等座", "一等座": "一等座", "1等": "一等座", "1等座": "一等座",
+    "first": "一等座", "firstclass": "一等座", "first_class": "一等座", "1st": "一等座",
+    "商务": "商务座", "商务座": "商务座", "business": "商务座",
+    "特等座": "特等座", "优选一等座": "优选一等座",
+    "无座": "无座", "站票": "无座",
+    "硬座": "硬座", "软座": "软座",
+    "硬卧": "硬卧", "软卧": "软卧", "高级软卧": "高级软卧",
+    "动卧": "动卧", "一等卧": "一等卧", "二等卧": "二等卧",
+}
+
+
+def normalize_seat_type(text: Any) -> str:
+    """把用户说的席别归一成 12306 席别名；空/不认识返回空串（不限席别）。"""
+    raw = str(text or "").strip().lower().replace(" ", "").replace("票", "")
+    return _SEAT_ALIASES.get(raw, "")
+
+
+def _seat_value_available(value: Any) -> bool:
+    """单个席别余票字段是否有票：「有」或正整数算有票，「无」/0/候补算没票。"""
+    text = str(value or "").strip()
+    if not text or text == "无":
+        return False
+    if text == "有":
+        return True
+    try:
+        return int(text) > 0
+    except ValueError:
+        # 「候补」等非数字标记不算有票
+        return False
+
+
+def has_available_seat(item: dict[str, Any], seat_type: str = "") -> bool:
+    """这趟车是否还有票；指定 ``seat_type`` 时只看那一个席别。
+
+    12306 的 ``seats`` 里「无」= 售罄，「有」或正整数 = 有票；空串表示该席别不存在。
+    节假日直达车常整列售罄（``{"二等座": "无", "一等座": "无"}``），
+    以前 ``pick_train`` 只看车次前缀和站名，会把买不到票的车当可行方案返回。
+    缺 ``seats`` 字段时按有票处理（兼容内部桩与异常返回），不误杀。
+    """
+    seats = item.get("seats")
+    if not isinstance(seats, dict) or not seats:
+        return True
+    want = normalize_seat_type(seat_type)
+    if want:
+        return _seat_value_available(seats.get(want))
+    return any(_seat_value_available(value) for value in seats.values())
+
+
+def _sold_out_only(
+    trains: list[dict[str, Any]],
+    from_names: list[str],
+    to_names: list[str],
+    depart_after: int | None,
+    seat_type: str = "",
+) -> bool:
+    """查到的可坐车次是否全都因为余票售罄被剔除（而不是压根没有车）。"""
+    from_set, to_set = set(from_names), set(to_names)
+    fast = [
+        item
+        for item in trains
+        if str(item.get("train_no") or "")[:1].upper() in _FAST_PREFIX
+        and (not from_set or item.get("from_station") in from_set)
+        and (not to_set or item.get("to_station") in to_set)
+        and (
+            depart_after is None
+            or (parse_hhmm(item.get("depart_time")) or 0) >= depart_after
+        )
+    ]
+    return bool(fast) and all(not has_available_seat(item, seat_type) for item in fast)
+
+
 def pick_train(
     trains: list[dict[str, Any]],
     from_names: list[str],
     to_names: list[str],
     depart_after: int | None = None,
     prefer_code: str = "",
+    seat_type: str = "",
 ) -> dict[str, Any] | None:
     """从车次列表里挑一趟"能坐的"。
 
     筛选顺序（每一步都写下来，因为任何一步反过来都会选出怪结果）：
 
-    1. 只要 G/D/C；
+    1. 只要 G/D/C，且按 ``seat_type``（有指定就只看该席别，否则任一席别）有票；
     2. 上车站/下车站必须落在两端的**候选集合**里（同城扩展会带回邻站的车）；
     3. 若给了 ``prefer_code``（模型已经选定的那趟），命中就原样返回；
     4. 若给了 ``depart_after``，丢掉更早的；
     5. 优先 07:00–11:00 的最早一趟，否则全天最早。
 
-    返回 ``None`` 表示"这条线路没有可坐的车" —— 调用方必须如实报"没有直达"，
-    **不许拿一条普速车或邻站的车充数**。
+    返回 ``None`` 表示"这条线路没有可坐的车" —— 调用方必须如实报
+    ``no_service`` 或 ``sold_out``，**不许拿一条普速车/邻站车/售罄车充数**。
     """
     fast = [
         item
         for item in trains
         if str(item.get("train_no") or "")[:1].upper() in _FAST_PREFIX
+        and has_available_seat(item, seat_type)
     ]
     if not fast:
         return None
@@ -545,6 +628,7 @@ def _rail_plan(
     date_text: str,
     depart_after: int | None,
     prefer_code: str = "",
+    seat_type: str = "",
 ) -> dict[str, Any]:
     """高铁方案：选站、查车次、定位车站、算两端接驳与赶车时间。"""
     # 城市名拿不到就不能往下走：``_station_candidates("")`` 会退回"所有站名"，
@@ -595,18 +679,26 @@ def _rail_plan(
                     fn = [want_from]
                 if want_to:
                     tn = [want_to]
-        return pick_train(use, fn, tn, depart_after, prefer_code=prefer_code)
+        return pick_train(use, fn, tn, depart_after, prefer_code=prefer_code, seat_type=seat_type)
 
     trains = _train_query(from_station, to_station, date_text, earliest_depart=earliest)
     chosen = choose(trains)
-    if chosen is None:
+    if chosen is None and not trains:
         # 12306 偶尔会对明明有车的线路返回空表（限流/波动）。实测 2026-12-24
         # 贵阳北→毕节 第一遍空表、第二遍 10 趟；一次回落就判"无直达"会把中转
         # 方案打断成只用 search_train，地图上缺整段高铁。隔一下重查一次再下结论。
+        # 已经查到车次但全售罄时不必重查，余票不会因为等 0.8 秒变出来。
         time.sleep(EMPTY_RETRY_DELAY)
         trains = _train_query(from_station, to_station, date_text, earliest_depart=earliest)
         chosen = choose(trains)
     if chosen is None:
+        want = normalize_seat_type(seat_type)
+        if _sold_out_only(trains, from_names, to_names, depart_after, seat_type):
+            raise RailError(
+                "sold_out",
+                f"{date_text} 从{origin_city}到{destination_city}的高铁/动车直达车次"
+                f"{want + ' ' if want else ''}余票均已售罄",
+            )
         raise RailError(
             "no_service",
             f"{date_text} 没有从{origin_city}到{destination_city}的高铁/动车直达车次",
@@ -642,6 +734,323 @@ def _rail_plan(
         "alight": alight,
         "source": "12306.cn",
     }
+
+
+#: 中转方案里两段车次之间的最少换乘等待（分钟）。同车换座（``same_train``）
+#: 不需要下车，3 分钟也合理；不同车次低于这个数就是"跑不到站台"。
+_MIN_STATION_WAIT = 10
+
+#: 同城异站（市内中转）在地铁/公交耗时之外还要留的余量（分钟）：找入口、安检、
+#: 进站提前量。12306 给的换乘等待必须 >= 公交耗时 + 这个余量才算赶得上。
+_CITY_TRANSFER_BUFFER = 10
+
+#: 市内中转最多尝试几种候选方案（每种都要查一次换站公交，不能无限试）。
+_MAX_CITY_TRIES = 4
+
+#: 直达与中转都无票时给模型的提示：别再重复查了。
+_NO_TRANSFER_HINT = (
+    "No direct or transfer (站内中转/市内中转) train with available seats. "
+    "Suggest another date, another seat class, or a flight; do not invent a train."
+)
+
+
+def _leg_minutes(leg: dict[str, Any]) -> int | None:
+    """一段腿的乘车分钟：优先 ``duration``（HH:MM），否则用发到时刻差。"""
+    value = _duration_minutes(leg.get("duration"))
+    if value is not None:
+        return value
+    depart = parse_hhmm(leg.get("depart"))
+    arrive = parse_hhmm(leg.get("arrive"))
+    if depart is not None and arrive is not None:
+        return (arrive - depart) % (24 * 60)
+    return None
+
+
+def _leg_available(leg: dict[str, Any], seat_type: str = "") -> bool:
+    seats = leg.get("seats")
+    if not isinstance(seats, dict) or not seats:
+        return True
+    want = normalize_seat_type(seat_type)
+    if want:
+        return _seat_value_available(seats.get(want))
+    return any(_seat_value_available(value) for value in seats.values())
+
+
+def _transfer_wait(plan: dict[str, Any]) -> int | None:
+    """中转等待分钟：优先 12306 的 ``wait_minutes``，缺了用两段发到时刻算。"""
+    wait = plan.get("wait_minutes")
+    if isinstance(wait, int):
+        return wait
+    legs = plan.get("legs") or []
+    if len(legs) != 2:
+        return None
+    arrive = parse_hhmm(legs[0].get("arrive"))
+    depart = parse_hhmm(legs[1].get("depart"))
+    if arrive is None or depart is None:
+        return None
+    return (depart - arrive) % (24 * 60)
+
+
+def _transfer_kind(plan: dict[str, Any]) -> str:
+    """``station``（站内同站换乘）或 ``city``（同城异站/市内中转）。"""
+    legs = plan.get("legs") or []
+    if len(legs) != 2:
+        return "city"
+    same_name = legs[0].get("to_station") == legs[1].get("from_station")
+    return "station" if plan.get("same_station") and same_name else "city"
+
+
+def candidate_transfers(
+    plans: list[dict[str, Any]],
+    from_names: list[str],
+    to_names: list[str],
+    *,
+    depart_after: int | None = None,
+    seat_type: str = "",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把 12306 中转方案分成「可坐的站内中转」「可坐的市内中转」两组，已排序。
+
+    - 两段都得有票（给了 ``seat_type`` 就只看该席别）；
+    - 第一段从出发城市的候选站开出，第二段到到达城市的候选站；
+    - 第一段发车不早于 ``depart_after``；
+    - 不同车次的换乘等待不能低于 ``_MIN_STATION_WAIT``（同车换座除外）。
+    排序：总历时短的在前，同历时早发车的在前。
+    """
+    from_set, to_set = set(from_names or []), set(to_names or [])
+    station: list[dict[str, Any]] = []
+    city: list[dict[str, Any]] = []
+    for plan in plans or []:
+        legs = plan.get("legs") or []
+        if len(legs) != 2:
+            continue
+        leg1, leg2 = legs[0], legs[1]
+        if from_set and leg1.get("from_station") not in from_set:
+            continue
+        if to_set and leg2.get("to_station") not in to_set:
+            continue
+        if not _leg_available(leg1, seat_type) or not _leg_available(leg2, seat_type):
+            continue
+        depart = parse_hhmm(leg1.get("depart"))
+        if depart is None:
+            continue
+        if depart_after is not None and depart < depart_after:
+            continue
+        wait = _transfer_wait(plan)
+        same_train = bool(plan.get("same_train"))
+        if not same_train and wait is not None and wait < _MIN_STATION_WAIT:
+            continue
+        kind = _transfer_kind(plan)
+        item = dict(plan)
+        item["_depart_min"] = depart
+        item["_wait"] = wait
+        (station if kind == "station" else city).append(item)
+
+    def sort_key(item: dict[str, Any]) -> tuple[int, int]:
+        total = item.get("total_minutes")
+        total = total if isinstance(total, int) else 10 ** 6
+        return total, item.get("_depart_min") or 0
+
+    station.sort(key=sort_key)
+    city.sort(key=sort_key)
+    return station, city
+
+
+def _rail_leg_specs(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """中转方案的两段车次，统一成 option.legs 的形状（前端按段出一张卡）。"""
+    out: list[dict[str, Any]] = []
+    for leg in (plan.get("legs") or [])[:2]:
+        out.append(
+            {
+                "code": str(leg.get("code") or ""),
+                "from_station": str(leg.get("from_station") or ""),
+                "to_station": str(leg.get("to_station") or ""),
+                "depart": str(leg.get("depart") or ""),
+                "arrive": str(leg.get("arrive") or ""),
+                "ride_minutes": _leg_minutes(leg),
+                "date": str(leg.get("date") or ""),
+                "seats": dict(leg.get("seats") or {}),
+            }
+        )
+    return out
+
+
+def _transfer_rail_plan(
+    origin: dict[str, Any],
+    destination: dict[str, Any],
+    origin_city: str,
+    destination_city: str,
+    date_text: str,
+    depart_after: int | None,
+    *,
+    prefer_code: str = "",
+    seat_type: str = "",
+    allow_city_transfer: bool = False,
+    direct_error: RailError | None = None,
+) -> dict[str, Any] | None:
+    """直达无票时的自动中转：先站内（同站换乘），市内（跨站）需用户同意。
+
+    数据来自 12306 官方中转查询（``train.search_transfer``，一次请求）。
+    返回与 ``_rail_plan`` 同形的 plan（option 多 ``transfer_kind`` / ``via`` /
+    ``legs``）。没有可坐方案时：若是因为「只有市内中转有票但用户还没同意」，
+    抛 ``station_transfer_sold_out``（带 ``ask_user`` / ``city_transfer_available``）；
+    其余情况抛回 ``direct_error`` 并标 ``transfer_checked``。
+    """
+    index, station_error = train.load_station_index(build_session())
+    if station_error or index is None:
+        return None
+    from_names = _core_stations(origin_city, _station_candidates(index, origin_city))
+    to_names = _core_stations(destination_city, _station_candidates(index, destination_city))
+    if not from_names or not to_names:
+        return None
+
+    payload = train.search_transfer(from_names[0], to_names[0], date_text)
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        if direct_error is not None:
+            raise direct_error
+        return None
+
+    plans = payload.get("plans") or []
+    station_plans, city_plans = candidate_transfers(
+        plans, from_names, to_names, depart_after=depart_after, seat_type=seat_type,
+    )
+
+    def _preferred(pool: list[dict[str, Any]]) -> dict[str, Any] | None:
+        code = str(prefer_code or "").strip().upper()
+        if "/" in code:
+            first, second = [part.strip() for part in code.split("/", 1)]
+            for item in pool:
+                legs = item.get("legs") or []
+                if len(legs) == 2 and legs[0].get("code", "").upper() == first \
+                        and legs[1].get("code", "").upper() == second:
+                    return item
+        return None
+
+    def _same_point_plan(plan: dict[str, Any]) -> dict[str, Any] | None:
+        """把一条中转方案落成坐标与接驳，失败（车站定位不到等）返回 None。"""
+        legs = plan.get("legs") or []
+        if len(legs) != 2:
+            return None
+        first, second = legs[0], legs[1]
+        kind = _transfer_kind(plan)
+        board = _place_point(_station_place_name(first.get("from_station", "")), origin_city)
+        alight1 = _place_point(_station_place_name(first.get("to_station", "")), "")
+        board2 = (
+            alight1
+            if kind == "station"
+            else _place_point(_station_place_name(second.get("from_station", "")), "")
+        )
+        alight = _place_point(_station_place_name(second.get("to_station", "")), destination_city)
+        if board is None or alight1 is None or board2 is None or alight is None:
+            return None
+
+        transit_legs: list[dict[str, Any]] = []
+        transit_minutes: int | None = 0
+        if kind == "city":
+            transit_legs, transit_minutes = _transit_legs(alight1, board2)
+            if transit_minutes is None:
+                # 换站公交算不出来：用直线兜底（标 approx），但耗时按 20km/h 粗估
+                transit_minutes = max(
+                    10, int(haversine_km(alight1, board2) / 20.0 * 60)
+                )
+                transit_legs = [_straight_leg(alight1, board2, minutes=transit_minutes)]
+            wait = plan.get("_wait")
+            if wait is not None and wait < transit_minutes + _CITY_TRANSFER_BUFFER:
+                return None  # 赶不上换站，换下一种
+
+        specs = _rail_leg_specs(plan)
+        wait = plan.get("_wait")
+        if wait is None:
+            wait = _transfer_wait(plan)
+        total = plan.get("total_minutes")
+        if not isinstance(total, int):
+            depart = parse_hhmm(specs[0].get("depart"))
+            arrive = parse_hhmm(specs[1].get("arrive"))
+            total = ((arrive - depart) % (24 * 60)) if depart is not None and arrive is not None else 0
+        via = (
+            [first.get("to_station", "")]
+            if kind == "station"
+            else [first.get("to_station", ""), second.get("from_station", "")]
+        )
+        option = {
+            "code": f"{specs[0]['code']}/{specs[1]['code']}",
+            "depart": specs[0]["depart"],
+            "arrive": specs[1]["arrive"],
+            "ride_minutes": total,
+            "from_station": first.get("from_station", ""),
+            "to_station": second.get("to_station", ""),
+            "seats": dict(first.get("seats") or {}),
+            "estimated": False,
+            "transfer_kind": kind,
+            "via": [name for name in via if name],
+            "transfer_wait_minutes": wait,
+            "transfer_minutes": transit_minutes if kind == "city" else 0,
+            "legs": specs,
+        }
+        return {
+            "mode": "rail",
+            "option": option,
+            "board": board,
+            "alight": alight,
+            "transfer": {
+                "kind": kind,
+                "from": alight1,
+                "to": board2,
+                "legs": transit_legs,
+                "minutes": transit_minutes if kind == "city" else 0,
+            },
+            "source": "12306.cn",
+        }
+
+    # 第一级：站内中转（同站换乘）
+    ordered = []
+    preferred = _preferred(station_plans)
+    if preferred is not None:
+        ordered.append(preferred)
+    ordered.extend(p for p in station_plans if p is not preferred)
+    for plan in ordered:
+        built = _same_point_plan(plan)
+        if built is not None:
+            return built
+
+    # 第二级：市内中转（跨站换乘）—— 必须已得到用户同意
+    if allow_city_transfer:
+        ordered = []
+        preferred = _preferred(city_plans)
+        if preferred is not None:
+            ordered.append(preferred)
+        ordered.extend(p for p in city_plans if p is not preferred)
+        for plan in ordered[:_MAX_CITY_TRIES]:
+            built = _same_point_plan(plan)
+            if built is not None:
+                return built
+
+    # 站内没有、市内跨站有票但还没同意：要模型先问用户
+    if city_plans and not allow_city_transfer:
+        example = city_plans[0]
+        legs = example.get("legs") or []
+        seat_note = f"{normalize_seat_type(seat_type)} " if normalize_seat_type(seat_type) else ""
+        example_text = ""
+        if len(legs) == 2:
+            example_text = (
+                f"（例如 {legs[0].get('from_station')}→{legs[0].get('to_station')}，"
+                f"再 {legs[1].get('from_station')}→{legs[1].get('to_station')}，中间需市内换站）"
+            )
+        ask = (
+            f"直达和站内中转（同站换乘）都没有{seat_note}余票。"
+            f"是否考虑市内中转（跨站换乘，需要坐地铁/公交换站）{example_text}？"
+            "我可以帮您查询市内中转方案。"
+        )
+        raise RailError(
+            "station_transfer_sold_out",
+            f"{date_text} 从{origin_city}到{destination_city}的直达与站内中转"
+            f"{seat_note}余票均已售罄",
+            city_transfer_available=True,
+            ask_user=ask,
+        )
+
+    if direct_error is not None:
+        raise RailError(direct_error.reason, direct_error.message, transfer_checked=True)
+    return None
 
 
 def _flight_plan(
@@ -754,6 +1163,29 @@ def _timing(
     return out
 
 
+def _rail_ride_leg(
+    spec: dict[str, Any], start: dict[str, Any], end: dict[str, Any], fallback_minutes: Any = None
+) -> dict[str, Any]:
+    """一段城际铁路腿（direct 的 option 或中转 option.legs[i] 都用它拼）。"""
+    return {
+        "kind": "ride",
+        "vehicle": "rail",
+        "line": spec.get("code") or spec.get("from_station") or "",
+        "points": [
+            {"lat": start["lat"], "lng": start["lng"]},
+            {"lat": end["lat"], "lng": end["lng"]},
+        ],
+        "from_stop": {"name": start["name"], "lat": start["lat"], "lng": start["lng"]},
+        "to_stop": {"name": end["name"], "lat": end["lat"], "lng": end["lng"]},
+        "distance_meters": int(haversine_km(start, end) * 1000),
+        "duration_minutes": spec.get("ride_minutes", fallback_minutes),
+        "depart": spec.get("depart") or "",
+        "arrive": spec.get("arrive") or "",
+        "station_count": 2,
+        "estimated": bool(spec.get("estimated")),
+    }
+
+
 def build_trip(
     origin: dict[str, Any],
     destination: dict[str, Any],
@@ -765,6 +1197,8 @@ def build_trip(
     origin_city: str = "",
     destination_city: str = "",
     with_legs: bool = True,
+    seat_type: str = "",
+    allow_city_transfer: bool = False,
 ) -> dict[str, Any]:
     """规划一段跨城行程，返回可直接上图/进上下文的字典。
 
@@ -793,14 +1227,26 @@ def build_trip(
                 "error": "两端相距不到 20 公里，这是市内出行，请用 plan_route。",
             }
 
-    plan = (
-        _rail_plan(
-            origin, destination, origin_city, destination_city,
-            date_text, depart_after, prefer_code=prefer_code,
-        )
-        if wanted == "rail"
-        else _flight_plan(origin, destination, origin_city, destination_city, date_text)
-    )
+    if wanted == "rail":
+        try:
+            plan = _rail_plan(
+                origin, destination, origin_city, destination_city,
+                date_text, depart_after, prefer_code=prefer_code, seat_type=seat_type,
+            )
+        except RailError as direct_error:
+            if direct_error.reason not in ("no_service", "sold_out"):
+                raise
+            # 直达无票 → 自动查中转：先站内（同站换乘），用户同意后才查市内（跨站）
+            plan = _transfer_rail_plan(
+                origin, destination, origin_city, destination_city,
+                date_text, depart_after,
+                prefer_code=prefer_code, seat_type=seat_type,
+                allow_city_transfer=allow_city_transfer, direct_error=direct_error,
+            )
+            if plan is None:
+                raise
+    else:
+        plan = _flight_plan(origin, destination, origin_city, destination_city, date_text)
 
     option = plan["option"]
     board = plan["board"]
@@ -846,31 +1292,48 @@ def build_trip(
     duration = access_minutes + int(ride or 0) + egress_minutes
 
     legs: list[dict[str, Any]] = []
+    transfer = plan.get("transfer") if wanted == "rail" else None
+    leg_specs = option.get("legs") if isinstance(option.get("legs"), list) else None
     if with_legs:
         if access_legs:
             legs.extend(access_legs)
         else:
             legs.append(_straight_leg(origin, board, minutes=access_minutes))
 
-        legs.append(
-            {
-                "kind": "ride",
-                "vehicle": wanted,
-                "line": option.get("code") or option.get("from_station") or "",
-                "points": [
-                    {"lat": board["lat"], "lng": board["lng"]},
-                    {"lat": alight["lat"], "lng": alight["lng"]},
-                ],
-                "from_stop": {"name": board["name"], "lat": board["lat"], "lng": board["lng"]},
-                "to_stop": {"name": alight["name"], "lat": alight["lat"], "lng": alight["lng"]},
-                "distance_meters": int(haversine_km(board, alight) * 1000),
-                "duration_minutes": ride,
-                "depart": option.get("depart") or "",
-                "arrive": option.get("arrive") or "",
-                "station_count": 2,
-                "estimated": bool(option.get("estimated")),
-            }
-        )
+        if transfer and leg_specs and len(leg_specs) == 2:
+            # 中转：第一段高铁（上车站 → 中转到达站）+（跨站时）市内换站段 + 第二段高铁
+            legs.append(_rail_ride_leg(leg_specs[0], board, transfer["from"]))
+            if transfer.get("kind") == "city":
+                city_legs = transfer.get("legs") or []
+                if city_legs:
+                    legs.extend(city_legs)
+                else:
+                    legs.append(
+                        _straight_leg(transfer["from"], transfer["to"], minutes=transfer.get("minutes"))
+                    )
+            legs.append(_rail_ride_leg(leg_specs[1], transfer["to"], alight))
+        elif wanted == "rail":
+            legs.append(_rail_ride_leg(option, board, alight, fallback_minutes=ride))
+        else:
+            legs.append(
+                {
+                    "kind": "ride",
+                    "vehicle": wanted,
+                    "line": option.get("code") or option.get("from_station") or "",
+                    "points": [
+                        {"lat": board["lat"], "lng": board["lng"]},
+                        {"lat": alight["lat"], "lng": alight["lng"]},
+                    ],
+                    "from_stop": {"name": board["name"], "lat": board["lat"], "lng": board["lng"]},
+                    "to_stop": {"name": alight["name"], "lat": alight["lat"], "lng": alight["lng"]},
+                    "distance_meters": int(haversine_km(board, alight) * 1000),
+                    "duration_minutes": ride,
+                    "depart": option.get("depart") or "",
+                    "arrive": option.get("arrive") or "",
+                    "station_count": 2,
+                    "estimated": bool(option.get("estimated")),
+                }
+            )
 
         if egress_legs:
             legs.extend(egress_legs)
@@ -908,6 +1371,7 @@ def build_trip(
         },
         "timing": timing,
         "date": date_text,
+        "seat_type": normalize_seat_type(seat_type) or None,
         "source": plan.get("source") or "",
         "note": (
             "跨城段在地图上是一条直线：铁路/航路的走向没有可靠数据源。"
@@ -965,6 +1429,14 @@ def reset_cache() -> None:
         "`access`/`egress` (local transfer minutes) and `timing` with `must_leave_by` "
         "and `feasible`. If `timing.feasible` is false the user cannot catch that train "
         "on the same day -- say so plainly instead of pretending it works. "
+        "`seat_type` (e.g. '二等座') restricts availability to that seat class; sold-out "
+        "trains are skipped. The tool follows the ladder itself: direct train, then "
+        "automatic same-station transfer (站内中转). If only a city transfer (市内中转, "
+        "cross-station metro/bus) has seats it returns "
+        "`reason='station_transfer_sold_out'` with an `ask_user` text -- ask the user "
+        "first; only after they agree call again with `allow_city_transfer=true`. "
+        "Transfers are returned as one trip with option.legs (two trains) and "
+        "option.transfer_kind = 'station' | 'city'. "
         "Flights have NO real timetable here: flight times are estimated and marked "
         "`estimated: true`; never quote them as a real departure time."
     ),
@@ -995,6 +1467,16 @@ def reset_cache() -> None:
                 "description": "optional HH:MM; ignore trains leaving before this",
                 "default": "",
             },
+            "seat_type": {
+                "type": "string",
+                "description": "optional seat class the user asked for, e.g. '二等座' / '一等座'; only trains with that class available are considered",
+                "default": "",
+            },
+            "allow_city_transfer": {
+                "type": "boolean",
+                "description": "set true ONLY after the user agrees to a city transfer (市内中转, cross-station transfer with metro/bus) when the tool returned station_transfer_sold_out",
+                "default": False,
+            },
         },
         "required": ["from_place", "to_place"],
     },
@@ -1005,6 +1487,8 @@ def plan_intercity(
     mode: str = "auto",
     date: str = "",
     depart_after: str = "",
+    seat_type: str = "",
+    allow_city_transfer: bool = False,
 ) -> str:
     """跨城门到门规划（JSON 文本）。"""
     if not str(from_place or "").strip():
@@ -1035,29 +1519,51 @@ def plan_intercity(
             hint="Pass 'lat,lng' (latitude first) or a fuller place name.",
         )
 
+    if isinstance(allow_city_transfer, bool):
+        allow_city = allow_city_transfer
+    else:
+        allow_city = str(allow_city_transfer or "").strip().lower() in ("1", "true", "yes", "y", "是")
+
     try:
         result = _cached(
-            ("trip", from_place, to_place, wanted, date, depart_after),
+            (
+                "trip", from_place, to_place, wanted, date, depart_after,
+                normalize_seat_type(seat_type), "city" if allow_city else "",
+            ),
             lambda: build_trip(
                 origin,
                 destination,
                 mode=wanted,
                 date_text=date,
                 depart_after=parse_hhmm(depart_after),
+                seat_type=seat_type,
+                allow_city_transfer=allow_city,
             ),
         )
     except RailError as exc:
         extra: dict[str, Any] = {"reason": exc.reason}
-        if exc.reason == "no_service" and "没有从" in exc.message:
-            # 无直达 ≠ 去不了。模型实测会直接改用 search_train 把车次写进正文，
-            # 路线页就只剩市内段、整段高铁与换乘都从地图上消失（2026-12-24 深圳→毕节）。
-            # 明确让它把行程拆到中转城市、每段各调一次本工具。
+        extra.update(getattr(exc, "extra", {}) or {})
+        want = normalize_seat_type(seat_type)
+        if exc.reason == "station_transfer_sold_out":
+            # 直达与站内中转都没票、但市内中转（跨站换乘）有票：先问用户要不要考虑，
+            # 并明确说可以帮用户查；用户同意后才能带 allow_city_transfer=true 再查。
+            extra["reason"] = "station_transfer_sold_out"
+            extra["city_transfer_available"] = True
             extra["hint"] = (
-                "No direct train. Pick a transfer city/station and call plan_intercity "
-                "again for each leg separately (origin -> transfer station, transfer "
-                "station -> destination; return trip the same way). Do not rely on "
-                "search_train alone: without intercity legs the route map has no rail "
-                "line or ticket card."
+                "Direct and same-station transfer (站内中转) sold out, but a city transfer "
+                "(市内中转, cross-station metro/bus) has seats. Ask the user whether they "
+                "want it and offer to look it up using the `ask_user` text. Do NOT search "
+                "city transfers before they agree; after they agree, call plan_intercity "
+                "again with allow_city_transfer=true and the same place/date/seat_type."
+            )
+        elif exc.reason in ("no_service", "sold_out"):
+            # 直达没有/售罄，自动中转也没查到能坐的方案（或市内中转也没票）。
+            # 不要改用 search_train 手写无票车次，否则地图上缺整段高铁与卡片。
+            extra["hint"] = (
+                "No direct or transfer (站内中转/市内中转) train with available "
+                f"{want + ' ' if want else ''}seats. Tell the user plainly and suggest "
+                "another date, another seat class, or a flight. Do not rely on search_train "
+                "alone: without intercity legs the route map has no rail line or ticket card."
             )
         return err(f"IntercityError: {exc.message}", **extra)
     except Exception as exc:  # noqa: BLE001 —— 网络/解析异常统一归一给模型

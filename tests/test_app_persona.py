@@ -63,6 +63,21 @@ def test_door_number_level_place_is_dropped():
     assert block == ""
 
 
+def test_home_kind_and_saved_current_location_are_described():
+    """常住地址性质（家/学校）与上次定位的当前位置都要进画像。"""
+    block = persona.build_block(
+        {
+            "home_place": "南山区科技中一路",
+            "home_kind": "school",
+            "current_place": "福田区市民中心",
+        }
+    )
+    assert "常住地址：南山区科技中一路" in block
+    assert "常住地址性质：学校（用户说「回学校」就是回这里）" in block
+    assert "上次定位的当前位置：福田区市民中心" in block
+    assert "以当轮说的为准" in block
+
+
 def test_user_memories_are_included():
     block = persona.build_block({}, [{"key": "忌口", "value": "不吃辣", "source": "user"}])
     assert "忌口：不吃辣" in block

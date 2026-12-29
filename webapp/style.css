@@ -184,12 +184,50 @@ body.resizing .gutter::after { background: var(--brand); width: 2px; }
 .conv-item .s { font-size: 11.5px; color: var(--muted); }
 
 .sidebar-foot {
+  position: relative;
   border-top: 1px solid var(--line); padding-top: 10px;
   display: flex; align-items: center; justify-content: space-between;
   font-size: 13px; color: var(--ink-2);
 }
 .sidebar-foot a { color: var(--ink-2); text-decoration: none; }
 .sidebar-foot a:hover { color: var(--brand); }
+/* 「我的」做成浅蓝胶囊，比原来一行灰字好认 */
+.me-link {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 11px; border-radius: 999px;
+  background: var(--brand-soft); border: 1px solid #cfe1ff;
+  color: var(--brand) !important; font-weight: 600;
+}
+.me-link:hover { background: #dbeaff; }
+.me-link svg { flex: none; }
+
+/* 「我的」提醒气泡：与「＋ 新对话」按钮完全同色（--brand 蓝底、白字、同色边框），
+   不要黑框和黄色底，融进蓝白页面。
+   新用户（没点过「我已知道，不再显示」）在侧栏可见时一直显示；
+   鼠标移进去才露出浅灰白小字「我已知道，不再显示」；点了按账号永久关闭。 */
+.me-tip {
+  position: absolute; left: 4px; bottom: calc(100% + 12px);
+  width: 204px; padding: 10px 12px 8px;
+  background: var(--brand); color: #fff;
+  border: 1px solid var(--brand); border-radius: 10px;
+  box-shadow: var(--shadow);
+  font-size: 12.5px; line-height: 1.55; font-weight: 600;
+  z-index: 20; cursor: default;
+}
+.me-tip[hidden] { display: none; }
+.me-tip::after {
+  content: ""; position: absolute; left: 18px; bottom: -8px;
+  border: 8px solid transparent; border-bottom: 0; border-top: 8px solid var(--brand);
+}
+.me-tip-never {
+  display: none; margin-top: 5px; padding: 0; border: 0;
+  background: transparent; color: rgba(255, 255, 255, .72);
+  font-size: 11px; line-height: 1.4; cursor: pointer;
+  text-decoration: underline dotted; text-underline-offset: 2px;
+}
+.me-tip:hover .me-tip-never, .me-tip:focus-within .me-tip-never { display: inline-block; }
+.me-tip-never:hover { color: #fff; }
+@media (hover: none) { .me-tip-never { display: inline-block; } }
 
 /* ---------------- 主区 ---------------- */
 
@@ -931,14 +969,31 @@ body.lb-open { overflow: hidden; }
   border-color: var(--brand); color: var(--brand);
 }
 #route-sheet .ver-bar button:disabled { opacity: .32; cursor: default; }
-/* 摘要那一行也能拖 —— 20px 的把手太窄，实测很难一次抓住 */
+/* 摘要那一行也能拖 —— 20px 的把手太窄，实测很难一次抓住。
+   第一行是「起点 → 终点」全程标题（独占一行，放不下省略号截断），
+   第二行才是「N 段 · 查看全程 · 摘要」—— 与地图上多个方案分组时的每组标题一致。 */
 #route-sheet .route-sum {
   flex: 0 0 auto; padding: 0 14px 8px;
-  display: flex; align-items: center; justify-content: flex-start; gap: 8px;
+  display: flex; align-items: center; justify-content: flex-start; flex-wrap: wrap;
+  gap: 3px 8px;
   cursor: grab; touch-action: none; user-select: none;
 }
 #route-sheet.dragging .route-sum { cursor: grabbing; }
 #route-sheet .route-sum b { font-size: 14px; }
+/* 全程标题：起点 → 终点。一整行的主标题，比「N 段」醒目但不抢按钮 */
+#route-sheet .route-sum b.route-title {
+  flex: 1 1 100%; min-width: 0;
+  font-size: 13px; font-weight: 650; color: var(--ink); line-height: 1.45;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 多方案（高铁 / 航班）时，第二组起放在 .seg-list 里当分组标题：
+   不再是拖拽把手，虚线隔开上一组的末段 */
+#route-sheet .route-sum.route-group-head {
+  padding: 12px 4px 4px; margin-top: 6px;
+  border-top: 1px dashed var(--line);
+  cursor: default;
+}
+#route-sheet.dragging .route-sum.route-group-head { cursor: grabbing; }
 /* 右侧摘要自己吃掉剩余宽度：多了「查看全程」按钮后，窄屏上先省略号截断它 */
 #route-sheet .route-sum span {
   font-size: 11.5px; color: var(--muted);
@@ -1228,6 +1283,12 @@ body.lb-open { overflow: hidden; }
   background: var(--bg); outline: none;
 }
 .field input:focus, .field select:focus { border-color: var(--brand); background: #fff; }
+.field input[readonly] { color: var(--ink-2); cursor: default; }
+.addr-field input[readonly] { color: var(--ink); }
+.me-pick-btn, .me-locate-btn { flex: none; white-space: nowrap; padding: 7px 11px; }
+.me-pick-btn:hover, .me-locate-btn:hover { border-color: var(--brand); color: var(--brand); }
+.me-pick-btn:disabled, .me-locate-btn:disabled { opacity: .6; cursor: default; }
+.me-subhint { margin: -3px 0 10px 94px; font-size: 12px; color: var(--muted); line-height: 1.5; }
 .mem-item {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13.5px;
@@ -1304,6 +1365,21 @@ body.lb-open { overflow: hidden; }
 #app.no-panel { --panel-w: 0px; --gut-r: 0px; }
 #app.no-panel #panel, #app.no-panel #gutter-right { display: none; }
 
+/* 左上角品牌区整块可点，回到首页（站内链接走前端路由，不整页刷新）。 */
+.brand-home {
+  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0;
+  color: inherit; text-decoration: none; border-radius: 8px; cursor: pointer;
+}
+.brand-home:hover .brand-name { color: var(--brand); }
+.brand-home:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+/* 首页自带「最近的对话」，不再保留左侧聊天列表；放在媒体查询之后，
+   同优先级或更高优先级都能盖住窄屏的抽屉样式。列宽只把左栏变量置零，
+   不重写 grid-template-columns —— #main 固定在第 3 列，重写列数会把它
+   挤到隐式列里，反而只占半屏。 */
+body.home-view #app { --sb-w: 0px; --gut-l: 0px; }
+body.home-view #sidebar, body.home-view #gutter-left { display: none; }
+
 /* ------------------------------------------------------- 会话右键菜单
    坐标由 JS 按鼠标位置写进内联 left/top（app.js 的 openConvMenu），这里只管长相。
    z-index 必须高于 toast(60) 与抽屉(40)：菜单弹在会话列表上，可能压到抽屉边缘。
@@ -1355,6 +1431,75 @@ body.lb-open { overflow: hidden; }
   background: var(--danger); border-color: var(--danger); color: #fff;
 }
 .modal-actions .danger-solid:hover { background: #b91c1c; }
+
+/* ---------------- 常住地址地图选点 ---------------- */
+
+.addr-modal { z-index: 2200; }
+.addr-card {
+  width: min(520px, 100%); max-height: 94vh; overflow-y: auto;
+  padding: 16px 18px 16px; background: #fff; border-radius: 18px;
+  box-shadow: 0 18px 48px rgba(23, 32, 46, .28);
+}
+.addr-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.addr-head h3 { margin: 0; font-size: 17px; }
+.addr-close {
+  width: 30px; height: 30px; border: 0; border-radius: 50%;
+  background: var(--bg); color: var(--ink-2); font-size: 20px; line-height: 1;
+  cursor: pointer;
+}
+.addr-close:hover { background: var(--line); color: var(--ink); }
+.addr-kind { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px 0 12px; font-size: 13px; }
+.addr-kind-label { color: var(--ink-2); }
+.addr-kind-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.addr-kind-pills button {
+  border: 1px solid var(--line); background: #fff; border-radius: 999px;
+  padding: 5px 12px; font-size: 12.5px; color: var(--ink-2); cursor: pointer;
+}
+.addr-kind-pills button:hover { border-color: var(--brand); color: var(--brand); }
+.addr-kind-pills button.on {
+  border-color: var(--brand); background: var(--brand-soft);
+  color: var(--brand); font-weight: 600;
+}
+.addr-map-box {
+  position: relative; height: 256px; border-radius: 12px; overflow: hidden;
+  border: 1px solid var(--line); background: var(--bg);
+}
+/* 地图 SDK 会在容器里塞自己的画布/控件：给 #addr-map 建独立层叠上下文，
+   图钉和「定位」按钮的 z-index 才能稳稳压在地图之上（否则点不到定位）。 */
+#addr-map { width: 100%; height: 100%; position: relative; z-index: 1; }
+.addr-pin {
+  position: absolute; left: 50%; top: 50%; z-index: 5;
+  transform: translate(-50%, -100%); pointer-events: none;
+  filter: drop-shadow(0 2px 3px rgba(23, 32, 46, .25));
+}
+.addr-pin svg { display: block; }
+.addr-locate {
+  position: absolute; right: 10px; bottom: 10px; z-index: 6;
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 6px 11px; border-radius: 999px; border: 1px solid var(--line);
+  background: #fff; color: var(--ink-2); font-size: 12.5px; font-weight: 600;
+  cursor: pointer; box-shadow: 0 2px 8px rgba(23, 32, 46, .16);
+}
+.addr-locate:hover { border-color: var(--brand); color: var(--brand); }
+.addr-locate.busy, .addr-locate:disabled { opacity: .6; cursor: default; }
+.addr-map-mask {
+  position: absolute; inset: 0; z-index: 7; display: flex;
+  align-items: center; justify-content: center;
+  background: rgba(246, 248, 251, .82); color: var(--muted); font-size: 12.5px;
+}
+.addr-map-mask[hidden] { display: none; }
+.addr-tip { min-height: 19px; margin: 8px 2px 2px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.addr-tip.busy { color: var(--brand); }
+.addr-text-row { margin: 6px 0 2px; }
+.addr-text-row label { width: 68px; }
+.addr-text-row input { color: var(--ink) !important; }
+.addr-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 10px; }
+.addr-actions .btn-ghost { padding: 8px 14px; }
+.addr-actions .btn-send:disabled { background: #b9c6d8; cursor: not-allowed; }
+@media (max-width: 520px) {
+  .addr-map-box { height: 210px; }
+  .addr-card { padding: 14px 14px; }
+}
 
 /* ---------------- 弱网 / 地图不可用插画（无背景 PNG） ---------------- */
 

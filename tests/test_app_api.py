@@ -208,6 +208,42 @@ def test_profile_patch_returns_the_merged_view(client):
     assert body["transport_pref"] == "transit"
 
 
+def test_profile_stores_home_map_point_kind_current_location_and_tip_flag(client):
+    """我的页：常住地址的地图点/性质、当前位置、提醒气泡关闭标记都能落库。"""
+    body = client.patch(
+        "/api/me/profile",
+        json={
+            "home_place": "南山区科技中一路",
+            "home_kind": "school",
+            "home_lat": 22.5345,
+            "home_lng": 113.9381,
+            "current_place": "福田区市民中心",
+            "current_lat": 22.5412,
+            "current_lng": 114.057,
+            "current_updated_at": 1767000000.0,
+            "me_tip_dismissed": True,
+        },
+    ).json()
+    assert body["home_place"] == "南山区科技中一路"
+    assert body["home_kind"] == "school"
+    assert abs(body["home_lat"] - 22.5345) < 1e-6
+    assert abs(body["home_lng"] - 113.9381) < 1e-6
+    assert body["current_place"] == "福田区市民中心"
+    assert abs(body["current_lat"] - 22.5412) < 1e-6
+    assert abs(body["current_lng"] - 114.057) < 1e-6
+    assert body["current_updated_at"] == 1767000000.0
+    assert body["me_tip_dismissed"] is True
+
+    # 只改一个字段不会把坐标和「不再显示」冲掉
+    body2 = client.patch("/api/me/profile", json={"home_kind": "home"}).json()
+    assert body2["home_kind"] == "home"
+    assert abs(body2["home_lat"] - 22.5345) < 1e-6
+    assert body2["me_tip_dismissed"] is True
+
+    # 非法性质被模型层拦住
+    assert client.patch("/api/me/profile", json={"home_kind": "castle"}).status_code == 422
+
+
 # --------------------------------------------------------------------------- #
 # 静态文件
 # --------------------------------------------------------------------------- #
@@ -929,6 +965,12 @@ def test_ask_forwards_location_with_reverse_geocoded_label(client, monkeypatch):
         "accuracy": 35.0,
         "label": "南山区科技中一路",
     }
+    # 带位置发消息时，画像里的「当前位置」自动更新（我的页无需再单独点定位）
+    profile = client.get("/api/me/profile").json()
+    assert profile["current_place"] == "南山区科技中一路"
+    assert abs(profile["current_lat"] - 22.5345) < 1e-6
+    assert abs(profile["current_lng"] - 113.9381) < 1e-6
+    assert profile["current_updated_at"] is not None
 
 
 def test_ask_without_location_passes_none(client, monkeypatch):
@@ -945,6 +987,8 @@ def test_ask_without_location_passes_none(client, monkeypatch):
     res = client.post(f"/api/conversations/{conv['id']}/messages", json={"text": "你好"})
     assert res.status_code == 202
     assert seen["location"] is None
+    # 没带位置时不能凭空建「当前位置」
+    assert client.get("/api/me/profile").json()["current_place"] is None
 
 
 def test_ask_returns_friendly_503_when_thread_cannot_start(client, monkeypatch):

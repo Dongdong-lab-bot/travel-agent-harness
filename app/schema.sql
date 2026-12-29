@@ -179,15 +179,23 @@ CREATE INDEX IF NOT EXISTS idx_shown_user ON shown_photos(user_id, shown_at DESC
 CREATE INDEX IF NOT EXISTS idx_shown_file ON shown_photos(user_id, file);
 
 CREATE TABLE IF NOT EXISTS profiles (
-  user_id        TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-  home_city      TEXT,
-  home_place     TEXT,
-  wake_habit     TEXT,
-  transport_pref TEXT,
-  budget_level   TEXT,
-  companions     TEXT,
-  diet           TEXT,
-  updated_at     REAL NOT NULL
+  user_id            TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  home_city          TEXT,
+  home_place         TEXT,
+  home_kind          TEXT,              -- 常住地址性质：home/school/work/other
+  home_lat           REAL,              -- 常住地址在地图上的纬度（GCJ-02）
+  home_lng           REAL,
+  current_place      TEXT,              -- 最近一次「更新当前位置」的地址文本
+  current_lat        REAL,
+  current_lng        REAL,
+  current_updated_at REAL,
+  me_tip_dismissed   INTEGER NOT NULL DEFAULT 0,  -- 「我的」提醒气泡：本账号已不再显示
+  wake_habit         TEXT,
+  transport_pref     TEXT,
+  budget_level       TEXT,
+  companions         TEXT,
+  diet               TEXT,
+  updated_at         REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS memories (

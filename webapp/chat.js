@@ -736,10 +736,11 @@
 
   // ------------------------------------------------------------ 附带位置
 
-  /* 「用当前位置」：用户点了才随下一条消息发出去，发完即清。
+  /* 「更新当前位置」：用户点了才随下一条消息发出去，发完即清（画像里的
+     「当前位置」由服务端在收到消息时自动更新）。
      - 定位失败（没授权 / 非 HTTPS）→ toast 说明，**不退回 IP 城市**（那是"在哪座城"）；
      - 逆地址解析把坐标翻成「南山区科技中一路」这种能读的地名，让用户核对再发；
-     - 服务端只把它拼进发给模型的那句话，不落库、不改气泡显示（见 app/runs.py）。 */
+     - 服务端只把它拼进发给模型的那句话，不落库消息显示（见 app/runs.py）。 */
   var locAttach = null;
   var locBusy = false;
   var LOC_BTNS = [["#loc-btn", "#loc-chip"], ["#hero-loc-btn", "#hero-loc-chip"]];
@@ -758,7 +759,7 @@
       var chip = $(pair[1]);
       if (btn) {
         btn.classList.toggle("on", !!locAttach);
-        btn.textContent = locBusy ? "定位中…" : (locAttach ? "已用当前位置" : "用当前位置");
+        btn.textContent = locBusy ? "定位中…" : (locAttach ? "已用当前位置" : "更新当前位置");
         btn.disabled = locBusy;
       }
       if (!chip) return;
@@ -1037,7 +1038,7 @@
     });
     $("#chat-stop").addEventListener("click", stop);
 
-    // 首页与对话输入区各有一个「用当前位置」，共用同一份 locAttach
+    // 首页与对话输入区各有一个「更新当前位置」，共用同一份 locAttach
     LOC_BTNS.forEach(function (pair) {
       var b = $(pair[0]);
       if (b) b.addEventListener("click", attachLoc);

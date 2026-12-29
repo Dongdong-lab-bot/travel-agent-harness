@@ -47,6 +47,20 @@ def test_geo_only_never_falls_back_to_city():
     assert "resolve(null)" in block
 
 
+def test_button_copy_is_update_current_location():
+    """"用当前位置" 改为 "更新当前位置"，让用户知道点它是刷新位置。"""
+    assert HTML.count("更新当前位置") >= 2
+    assert "用当前位置" not in HTML
+    assert 'locAttach ? "已用当前位置" : "更新当前位置"' in CHAT
+
+
+def test_route_map_exposes_sdk_loader_and_fresh_locate_for_me_page():
+    """我的页的地图选点/定位复用路线地图的 SDK 加载与浏览器定位。"""
+    assert "loadSdk: function () { return loadSdk(); }" in RM
+    assert "locateFresh: geoOnly" in RM
+    assert "if (!key) key = readKey();" in RM
+
+
 def test_current_pos_rejects_city_level_point():
     block = RM.split("function currentPos()", 1)[1].split("function ensurePos()", 1)[0]
     assert "me.precise" in block and "me.manual" in block

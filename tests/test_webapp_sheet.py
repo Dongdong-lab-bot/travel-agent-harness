@@ -234,13 +234,15 @@ def test_summary_has_show_all_button_for_multi_segment():
 
     点任一卡片后只聚焦这一段（另一段压淡），想回头同时看两段的时候，
     聊天区的「查看路线」不在眼前 —— 就地给一个。只有多段才画。
+    段数前面是「起点 → 终点」全程标题；多方案时每组各有一份（见
+    test_webapp_route_groups）。
     """
     assert "data-show-all" in TABS
     assert "查看全程" in TABS
-    assert "segs.length > 1" in TABS.split("var allBtn", 1)[1][:120]
+    assert "group.length > 1" in TABS.split("var allBtn", 1)[1][:120]
     # 必须画在非空态的摘要行里、紧跟段数 <b> 之后
-    ret = TABS.split("var allBtn", 1)[1].split("function sumText", 1)[0]
-    row = ret.split('route-sum"><b>', 1)[1]
+    ret = TABS.split("function groupHeadHtml", 1)[1].split("function segGroupTitle", 1)[0]
+    row = ret.split('route-count"', 1)[1]
     assert "allBtn" in row.split("</b>", 1)[1].split("span", 1)[0]
 
 

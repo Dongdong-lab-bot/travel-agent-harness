@@ -923,6 +923,11 @@
         // 只有一个选项的"选择"是噪音。
         opts: mode === "transit" ? optList(p) : null,
         scope: isCross ? "cross" : "city",
+        // 同一轮里同时给出高铁与航班两个方案时，按方案分组展示（见 segGroups）：
+        // planKey 标识"这一趟跨城计划"（拆出来的接驳段继承它），planMode 决定
+        // 它归到「高铁」还是「航班」组。市内段没有这两个字段。
+        planKey: isCross ? key : "",
+        planMode: isCross ? mode : "",
         // 名字在这里就归一，下游（卡片 / 地图 pin）直接拿去显示，
         // 不用每个渲染点各判一次"这是不是一串坐标"
         from: { name: placeName(p.from, "起点"), lat: Number(f.lat), lng: Number(f.lng) },
@@ -936,7 +941,11 @@
         // 必须按它锁定车次，否则 /api/intercity 会重新挑一趟更早的车 ——
         // 中转行程就会变成"11:23 才到贵阳、卡片却是 08:10 发的车"（换不上）。
         trainCode: (p.option && p.option.code) || "",
-        departAfter: (p.option && p.option.depart) || ""
+        departAfter: (p.option && p.option.depart) || "",
+        // 用户指定的席别（如二等座）与「市内中转」是否已获同意：地图侧
+        // /api/intercity 要与工具用同一口径重算，否则会挑回一趟直达/别的车次
+        seatType: p.seat_type || "",
+        allowCity: (p.option && p.option.transfer_kind === "city") ? 1 : ""
       });
     });
 
@@ -1088,6 +1097,8 @@
       artId: "train:" + (tr.train_no || ""),
       mode: "rail",
       scope: "cross",
+      planKey: "rail|" + q5(a.lat) + "," + q5(a.lng) + "|" + q5(b.lat) + "," + q5(b.lng),
+      planMode: "rail",
       rideOnly: true,
       from: { name: a.name, lat: a.lat, lng: a.lng },
       to: { name: b.name, lat: b.lat, lng: b.lng },
@@ -1198,14 +1209,28 @@
     var k = crossRideIndex(trip);
     if (k < 0) return null;
     var legs = trip.legs;
-    var ride = legs[k] || {};
-    var board = ride.from_stop || null;
-    var alight = ride.to_stop || null;
-    if (!validLoc(board) || !validLoc(alight)) return null;
     var opt = trip.option || {};
     var timing = trip.timing || {};
+    // 中转行程（option.legs 两段车次）：拆成 接驳 + 高铁1 + [市内换站] + 高铁2 + 接驳；
+    // 直达行程 specs 为 null，走原来的单段逻辑。
+    var specs = Array.isArray(opt.legs) && opt.legs.length === 2 ? opt.legs : null;
+    var rideIdx = [k];
+    if (specs) {
+      var k2 = rideIndexAfter(trip, k + 1, specs[1]);
+      if (k2 < 0) return null;
+      rideIdx.push(k2);
+    }
+    var ride = legs[k] || {};
+    var lastRide = legs[rideIdx[rideIdx.length - 1]] || {};
+    var board = ride.from_stop || null;
+    var alight = lastRide.to_stop || null;
+    if (!validLoc(board) || !validLoc(alight)) return null;
+    for (var ri = 0; ri < rideIdx.length; ri += 1) {
+      var rl = legs[rideIdx[ri]] || {};
+      if (!validLoc(rl.from_stop) || !validLoc(rl.to_stop)) return null;
+    }
     var accLegs = legs.slice(0, k);
-    var egrLegs = legs.slice(k + 1);
+    var egrLegs = legs.slice(rideIdx[rideIdx.length - 1] + 1);
     var parts = [];
 
     var boardPt = {
@@ -1228,6 +1253,9 @@
         artId: cx.artId,
         mode: "transit",
         scope: "city",
+        // 这笔计划属于高铁还是航班：分组展示用（见 segGroups）
+        planKey: cx.planKey || cx.key,
+        planMode: cx.planMode || cx.mode,
         derived: true,
         from: cx.from,
         to: boardPt,
@@ -1248,24 +1276,91 @@
       });
     }
 
-    parts.push({
-      key: cx.key + "|ride",
-      artId: cx.artId,
-      mode: String(trip.mode || "").toLowerCase() === "flight" ? "flight" : "rail",
-      scope: "cross",
-      rideOnly: true,
-      from: boardPt,
-      to: alightPt,
-      // 高铁段不报公里（铁路里程不在数据源里），只写班次时间与首尾站
-      km: null,
-      minutes: opt.ride_minutes != null
-        ? Math.round(opt.ride_minutes)
-        : (ride.duration_minutes != null ? Math.round(ride.duration_minutes) : null),
-      transfer: 0,
-      date: cx.date,
-      trip: trip,
-      via: Array.isArray(opt.via) ? opt.via.slice() : [],
-      preloaded: [ride]
+    rideIdx.forEach(function (i, n) {
+      var r = legs[i] || {};
+      var spec = specs ? specs[n] : null;
+      var rFrom = r.from_stop || {};
+      var rTo = r.to_stop || {};
+      var fromPt = {
+        name: rFrom.name || (spec && spec.from_station) || opt.from_station || "车站",
+        lat: Number(rFrom.lat),
+        lng: Number(rFrom.lng)
+      };
+      var toPt = {
+        name: rTo.name || (spec && spec.to_station) || opt.to_station || "车站",
+        lat: Number(rTo.lat),
+        lng: Number(rTo.lng)
+      };
+      // 中转的两段车各自有自己的班次/时刻（spec），直达用整趟的 option
+      var rideOpt = spec ? {
+        code: spec.code || "",
+        depart: spec.depart || "",
+        arrive: spec.arrive || "",
+        from_station: spec.from_station || "",
+        to_station: spec.to_station || "",
+        ride_minutes: spec.ride_minutes != null
+          ? spec.ride_minutes
+          : (r.duration_minutes != null ? Math.round(r.duration_minutes) : null)
+      } : opt;
+      var rideTrip = spec ? { mode: trip.mode, option: rideOpt, timing: {}, legs: [r] } : trip;
+      parts.push({
+        key: cx.key + (spec ? "|ride" + (n + 1) : "|ride"),
+        artId: cx.artId,
+        mode: String(trip.mode || "").toLowerCase() === "flight" ? "flight" : "rail",
+        scope: "cross",
+        // 与其他派生段同一组：高铁组 / 航班组
+        planKey: cx.planKey || cx.key,
+        planMode: cx.planMode || cx.mode,
+        rideOnly: true,
+        from: fromPt,
+        to: toPt,
+        // 高铁段不报公里（铁路里程不在数据源里），只写班次时间与首尾站
+        km: null,
+        minutes: rideOpt.ride_minutes != null
+          ? Math.round(rideOpt.ride_minutes)
+          : (r.duration_minutes != null ? Math.round(r.duration_minutes) : null),
+        transfer: 0,
+        date: cx.date,
+        trip: rideTrip,
+        via: spec ? [] : (Array.isArray(opt.via) ? opt.via.slice() : []),
+        preloaded: [r]
+      });
+      // 两段高铁之间夹着的市内换站段（同站换乘时中间没有 legs，不出卡）
+      if (spec && n === 0 && rideIdx.length === 2) {
+        var xLegs = legs.slice(i + 1, rideIdx[1]);
+        if (xLegs.length) {
+          var xFromStop = r.to_stop || {};
+          var xToStop = (legs[rideIdx[1]] || {}).from_stop || {};
+          parts.push({
+            key: cx.key + "|xfer",
+            artId: cx.artId,
+            mode: "transit",
+            scope: "city",
+            planKey: cx.planKey || cx.key,
+            planMode: cx.planMode || cx.mode,
+            derived: true,
+            from: {
+              name: xFromStop.name || (specs[0] && specs[0].to_station) || "车站",
+              lat: Number(xFromStop.lat),
+              lng: Number(xFromStop.lng)
+            },
+            to: {
+              name: xToStop.name || (specs[1] && specs[1].from_station) || "车站",
+              lat: Number(xToStop.lat),
+              lng: Number(xToStop.lng)
+            },
+            legs: legChain(xLegs),
+            steps: stepList(tripSteps(xLegs)),
+            opts: null,
+            km: legsKm(xLegs),
+            minutes: legsMinutes(xLegs),
+            transfer: rideTransfers(xLegs),
+            approx: false,
+            date: cx.date,
+            preloaded: xLegs
+          });
+        }
+      }
     });
 
     if (egrLegs.length && !samePlace(alightPt, cx.to)) {
@@ -1274,6 +1369,8 @@
         artId: cx.artId,
         mode: "transit",
         scope: "city",
+        planKey: cx.planKey || cx.key,
+        planMode: cx.planMode || cx.mode,
         derived: true,
         from: alightPt,
         to: cx.to,
@@ -1296,6 +1393,25 @@
     return parts;
   }
 
+  /** 在 trip.legs 里找"下一段城际腿"：fromIdx 起第一条 vehicle 相合、首尾站与 spec 相合。
+   *  中转行程的两段车次各认各的站，否则第二段会被误认成第一段。 */
+  function rideIndexAfter(trip, fromIdx, spec) {
+    var legs = (trip && trip.legs) || [];
+    var want = String((trip && trip.mode) || "").toLowerCase() === "flight" ? "flight" : "rail";
+    var from = (spec && spec.from_station) || "";
+    var to = (spec && spec.to_station) || "";
+    for (var i = fromIdx; i < legs.length; i += 1) {
+      var l = legs[i] || {};
+      if (String(l.vehicle || "").toLowerCase() !== want) continue;
+      var lf = (l.from_stop && l.from_stop.name) || "";
+      var lt = (l.to_stop && l.to_stop.name) || "";
+      if (from && lf && !nameLike(lf, from)) continue;
+      if (to && lt && !nameLike(lt, to)) continue;
+      return i;
+    }
+    return -1;
+  }
+
   /** 有 trip 就展开、没有就原样放回（首帧 / 取不到班次时的兜底）。 */
   function expandCross(segs) {
     var out = [];
@@ -1313,6 +1429,10 @@
   function crossRideIndex(trip) {
     var legs = (trip && trip.legs) || [];
     var opt = (trip && trip.option) || {};
+    // 中转行程：option.legs 是两段车次，第一段按第一段的站名认
+    if (Array.isArray(opt.legs) && opt.legs.length === 2) {
+      return rideIndexAfter(trip, 0, opt.legs[0]);
+    }
     var want = String((trip && trip.mode) || "").toLowerCase() === "flight" ? "flight" : "rail";
     var from = opt.from_station || "";
     var to = opt.to_station || "";
@@ -1612,24 +1732,80 @@
         status;
     }
 
-    var detail = sumText(segs);
-
-    var cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
-
-    // 多段时在「N 段」旁给一个「查看全程」：点任一卡片会选中它、只框这一段
-    // （其余压淡），侧栏里那个「查看路线」入口在聊天区，用户不一定知道
-    // 还能点它把全程叫回来。这个按钮就地做同一件事。
-    var allBtn = segs.length > 1
-      ? '<button type="button" class="seg-all" data-show-all ' +
-        'title="同时显示全部路段并取消选中">查看全程</button>'
-      : "";
+    // 同一轮里既有高铁又有航班时，按方案分组：每组各自一个「起点 → 终点 · N 段
+    // · 查看全程」头 + 自己那几段（高铁：接驳 + 高铁 + 接驳；航班：接驳 + 航班 +
+    // 接驳）。以前两套方案的五花八门段全串在一个列表里，根本分不清哪几段是一趟。
+    var groups = segGroups(segs);
+    var topHeads = [];
+    var cards = "";
+    if (groups) {
+      groups.forEach(function (g, gi) {
+        var head = groupHeadHtml(segs, g.items, gi > 0);
+        if (gi === 0) topHeads.push(head);
+        else cards += head;
+        g.items.forEach(function (i) { cards += segCardHtml(segs[i], i); });
+      });
+    } else {
+      topHeads.push(groupHeadHtml(segs, segs.map(function (_, i) { return i; }), false));
+      cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
+    }
 
     return bar +
       '<div id="route-sheet" data-snap="half"><div class="grab"></div>' + verBarHtml() +
-      '<div class="route-sum"><b>' + esc(segs.length + " 段") + "</b>" + allBtn +
-      "<span>" + esc(detail) + "</span></div>" +
+      topHeads.join("") +
       '<div class="seg-list">' + cards + "</div></div>" +
       status;
+  }
+
+  /** 同一轮里的跨城方案不止一种方式（高铁 + 航班）时按方案分组。
+   *
+   *  判据是 `planMode`（rail / flight）：只有一种方式（哪怕中转联程有两段
+   *  高铁）不算多方案，照旧平铺成一条链。返回 `[{mode, items:[segIndex...]}]`，
+   *  `null` = 不用分组。没有归属的散段（`planMode` 为空）单独放最后，不丢。 */
+  function segGroups(segs) {
+    if (!segs || segs.length < 2) return null;
+    var modes = {};
+    segs.forEach(function (s) { if (s && s.planMode) modes[s.planMode] = 1; });
+    if (Object.keys(modes).length < 2) return null;
+    var order = [];
+    var byMode = {};
+    segs.forEach(function (s, i) {
+      var m = (s && s.planMode) || "";
+      if (!byMode[m]) {
+        byMode[m] = { mode: m, items: [] };
+        order.push(m);
+      }
+      byMode[m].items.push(i);
+    });
+    return order.map(function (m) { return byMode[m]; });
+  }
+
+  /** 一组路线的头：起点 → 终点、N 段、「查看全程」、市内/跨城摘要。
+   *
+   *  第一组的头留在 sheet 顶层（同时是抽屉拖拽把手）；`inner` 为真时是后面
+   *  几组的头，放进 `.seg-list` 里跟着列表滚，`data-gseg` 记着这组段的下标
+   *  —— 切方案时摘要要按组重算（见 syncOption）。 */
+  function groupHeadHtml(segs, indices, inner) {
+    var group = indices.map(function (i) { return segs[i]; }).filter(Boolean);
+    if (!group.length) return "";
+    var allBtn = group.length > 1
+      ? '<button type="button" class="seg-all" data-show-all ' +
+        'title="同时显示全部路段并取消选中">查看全程</button>'
+      : "";
+    var title = segGroupTitle(group);
+    return '<div class="route-sum' + (inner ? " route-group-head" : "") + '"' +
+      ' data-gseg="' + indices.join(",") + '">' +
+      (title ? '<b class="route-title">' + esc(title) + "</b>" : "") +
+      '<b class="route-count">' + esc(group.length + " 段") + "</b>" + allBtn +
+      '<span class="route-detail">' + esc(sumText(group)) + "</span></div>";
+  }
+
+  /** 一组路线的全程标题：「起点 → 终点」（组内首段起点、末段终点）。 */
+  function segGroupTitle(group) {
+    var a = placeName(group[0].from);
+    var b = placeName(group[group.length - 1].to);
+    if (a && b) return a + " → " + b;
+    return a || b || "";
   }
 
   /** 抽屉摘要那行「市内约 8.8 km · 点分段放大」。
@@ -2106,8 +2282,10 @@
         if (window.RouteMap) window.RouteMap.focusPoint(i);
       });
     });
-    var allSegsBtn = $("#route-overlay .seg-all");
-    if (allSegsBtn) allSegsBtn.addEventListener("click", showAllSegs);
+    // 每个方案组各有一个「查看全程」按钮：全绑上，任何一组点了都回到"全段同显"
+    $$("#route-overlay .seg-all").forEach(function (btn) {
+      btn.addEventListener("click", showAllSegs);
+    });
     $$("#route-overlay [data-act]").forEach(function (btn) {
       btn.addEventListener("click", function () {
         if (!window.RouteMap) return;
@@ -2203,10 +2381,17 @@
     var meta = card.querySelector(".seg-meta");
     if (meta) meta.innerHTML = segMetaHtml(view, i);
 
-    // 抽屉摘要的公里数是各段之和，换一套方案就得重算（否则卡片 6.4、
-    // 摘要 8.8 两处打架）
-    var sum = document.querySelector("#route-overlay .route-sum span");
-    if (sum && lastSegs.length) sum.textContent = sumText(lastSegs);
+    // 抽屉摘要的公里数是**这一组**各段之和，换一套方案就得重算（否则卡片 6.4、
+    // 摘要 8.8 两处打架）。多方案时每组一个头，data-gseg 记着这组包含哪几段。
+    $$("#route-overlay .route-sum[data-gseg]").forEach(function (head) {
+      var ids = String(head.dataset.gseg || "").split(",")
+        .filter(function (x) { return x !== ""; })
+        .map(Number);
+      var group = ids.map(function (n) { return lastSegs[n]; })
+        .filter(function (s) { return !!s; });
+      var span = head.querySelector(".route-detail");
+      if (span && group.length) span.textContent = sumText(group);
+    });
 
     // 明细栏：只翻可见性。没有任何一栏匹配（老产物没 data-opt）时不动，
     // 免得把所有栏都隐藏掉、卡片变成空白
@@ -2889,6 +3074,11 @@
     loadStayVersions: loadStayVersions,
     showStayVersion: showStayVersion,
     stayVersionOf: stayVersionOf,
+    // 纯函数，供单测（tests/test_webapp_route_groups.py）直接用 node 跑
+    segGroups: segGroups,
+    segGroupTitle: segGroupTitle,
+    splitCrossSeg: splitCrossSeg,
+    crossRideIndex: crossRideIndex,
   };
 
   init();

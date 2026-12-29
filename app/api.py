@@ -16,9 +16,10 @@ import ipaddress
 import json
 import mimetypes
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import (
@@ -114,7 +115,7 @@ class LoginBody(BaseModel):
 
 
 class AskLocation(BaseModel):
-    """用户点「用当前位置」时随消息带上来的浏览器定位（GCJ-02）。
+    """用户点「更新当前位置」时随消息带上来的浏览器定位（GCJ-02）。
 
     是可选的：不点按钮就不带，后端完全按旧行为处理。坐标范围在模型层校验，
     越界直接 422 —— 别让一条脏数据流到逆地理和提示词里。
@@ -128,7 +129,7 @@ class AskLocation(BaseModel):
 
 class AskBody(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
-    #: 可选：本轮附带的当前位置。**只影响发给模型的那句话，不进库、不改消息显示**。
+    #: 可选：本轮附带的当前位置。拼进发给模型的那句话，同时更新画像的「当前位置」。
     location: AskLocation | None = None
 
 
@@ -152,8 +153,16 @@ class ReplanBody(BaseModel):
 
 
 class ProfilePatch(BaseModel):
-    home_city: str | None = None
-    home_place: str | None = None
+    home_city: str | None = Field(default=None, max_length=40)
+    home_place: str | None = Field(default=None, max_length=120)
+    home_kind: Literal["", "home", "school", "work", "other"] | None = None
+    home_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    home_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    current_place: str | None = Field(default=None, max_length=120)
+    current_lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    current_lng: float | None = Field(default=None, ge=-180.0, le=180.0)
+    current_updated_at: float | None = None
+    me_tip_dismissed: bool | None = None
     wake_habit: str | None = None
     transport_pref: str | None = None
     budget_level: str | None = None
@@ -608,8 +617,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         destination: str = Query(..., alias="to", max_length=64),
         mode: str = Query("rail", max_length=16),
         date: str = Query("", max_length=16),
-        train: str = Query("", max_length=16),
+        train: str = Query("", max_length=24),
         depart_after: str = Query("", max_length=8),
+        seat: str = Query("", max_length=16),
+        city: str = Query("", max_length=4),
         _uid: str = Depends(user_id),
     ) -> dict[str, Any]:
         """跨城段展开成**门到门三段**：市内接驳 + 城际直线 + 市内接驳。
@@ -635,6 +646,10 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             extras["train"] = train
         if depart_after:
             extras["depart_after"] = depart_after
+        if seat:
+            extras["seat_type"] = seat
+        if str(city or "").strip().lower() in ("1", "true", "yes", "y", "city"):
+            extras["allow_city_transfer"] = True
         return await asyncio.to_thread(
             app_intercity.intercity_path,
             mapview.fmt(*start),
@@ -912,7 +927,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if conv["title"] in ("新对话", "", None):
             store.rename_conversation(uid, conversation_id, store.title_from_text(text))
 
-        # 「用当前位置」：把坐标翻成能读的地名再交给模型。逆地理走 geocoder 池
+        # 「更新当前位置」：把坐标翻成能读的地名再交给模型。逆地理走 geocoder 池
         # （6000/日，按 4 位小数缓存），失败就不带地名 —— 坐标本身仍然有用。
         location = None
         if body.location is not None:
@@ -923,7 +938,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 rev = {}
             label = ""
             if isinstance(rev, dict) and rev.get("ok"):
-                label = str(rev.get("label") or "").strip()
+                label = str(rev.get("label") or rev.get("address") or "").strip()
                 if not label:
                     label = "".join(
                         str(rev.get(k) or "").strip() for k in ("province", "city", "district")
@@ -934,6 +949,21 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
                 "accuracy": body.location.accuracy,
                 "label": label,
             }
+            # 「更新当前位置」随消息带上来的定位，同时记到用户画像的「当前位置」：
+            # 下次进「我的」能看到；画像每轮会带上它，用户不必每次都点按钮。
+            # 写失败不能挡对话，所以单独吞掉异常。
+            try:
+                store.update_profile(
+                    uid,
+                    {
+                        "current_place": (label or f"{lat:.5f}, {lng:.5f}")[:120],
+                        "current_lat": float(lat),
+                        "current_lng": float(lng),
+                        "current_updated_at": time.time(),
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         result = manager.start(uid, conversation_id, text, location=location)
         return {"ok": True, **result}

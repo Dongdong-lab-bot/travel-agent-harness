@@ -52,6 +52,14 @@ def _configure(conn: sqlite3.Connection) -> None:
 #: 这张清单就是迁移：**先补列，再跑 schema**。
 _COLUMNS = (
     ("route_geometry", "conversation_id", "TEXT NOT NULL DEFAULT ''"),
+    ("profiles", "home_kind", "TEXT"),
+    ("profiles", "home_lat", "REAL"),
+    ("profiles", "home_lng", "REAL"),
+    ("profiles", "current_place", "TEXT"),
+    ("profiles", "current_lat", "REAL"),
+    ("profiles", "current_lng", "REAL"),
+    ("profiles", "current_updated_at", "REAL"),
+    ("profiles", "me_tip_dismissed", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 

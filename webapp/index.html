@@ -17,8 +17,10 @@
     <!-- 左侧：会话列表 -->
     <aside id="sidebar">
       <div class="brand">
-        <img class="brand-logo" id="brand-logo" alt="" width="36" height="36" hidden>
-        <span class="dot"></span><span class="brand-name">旅小游</span>
+        <a class="brand-home" href="/" title="回到首页" aria-label="回到旅小游首页">
+          <img class="brand-logo" id="brand-logo" alt="" width="36" height="36" hidden>
+          <span class="dot"></span><span class="brand-name">旅小游</span>
+        </a>
         <button class="icon-btn brand-collapse" id="collapse-sidebar" title="收起对话列表" aria-label="收起对话列表">
           <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -29,7 +31,14 @@
       </div>
       <div id="conv-list"></div>
       <div class="sidebar-foot">
-        <a href="/me" data-link>我的</a>
+        <div class="me-tip" id="me-tip" role="status" hidden>
+          <div class="me-tip-text">在这里可以设置常住地址和出行偏好，小游推荐更懂你～</div>
+          <button type="button" class="me-tip-never" id="me-tip-never">我已知道，不再显示</button>
+        </div>
+        <a class="me-link" id="me-link" href="/me" data-link>
+          <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="5" r="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M2.5 14c.6-2.7 2.8-4 5.5-4s4.9 1.3 5.5 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <span>我的</span>
+        </a>
         <span id="model-name" style="font-size:11.5px;color:var(--muted)"></span>
       </div>
     </aside>
@@ -45,7 +54,7 @@
           <p class="home-sub" id="home-sub">想去哪儿？说一句就行。</p>
 
           <div class="loc-bar">
-            <button class="loc-btn" id="hero-loc-btn" type="button">用当前位置</button>
+            <button class="loc-btn" id="hero-loc-btn" type="button">更新当前位置</button>
             <span class="loc-chip" id="hero-loc-chip" hidden></span>
           </div>
           <div class="hero-composer">
@@ -88,7 +97,7 @@
         <div id="composer">
           <div class="composer-grab" id="composer-grab" title="拖动调整输入框高度（双击恢复自动高度）" aria-hidden="true"></div>
           <div class="loc-bar">
-            <button class="loc-btn" id="loc-btn" type="button">用当前位置</button>
+            <button class="loc-btn" id="loc-btn" type="button">更新当前位置</button>
             <span class="loc-chip" id="loc-chip" hidden></span>
           </div>
           <div class="composer-inner">
@@ -135,7 +144,7 @@
       <section class="view" id="view-me">
         <div class="me-inner">
           <h1 class="home-hello" style="font-size:24px">我的</h1>
-          <p class="home-sub">这些信息只用来让推荐更合适，不写精确门牌。</p>
+          <p class="home-sub">这些信息只用来让推荐更合适，常住地址和位置都可以随时修改。</p>
 
           <div class="card">
             <h3>出行偏好</h3>
@@ -199,6 +208,44 @@
   <div class="ctx-menu" id="conv-menu" role="menu"></div>
   <!-- 确认框容器：内容每次由 confirmDialog 重建（要带上是哪个会话的名字） -->
   <div class="modal" id="confirm"></div>
+  <!-- 常住地址地图选点：我的页「地图标记」打开；拖动地图或点「定位」，逆地理回填地址文本 -->
+  <div class="modal addr-modal" id="addr-picker" aria-hidden="true">
+    <div class="addr-card" role="dialog" aria-modal="true" aria-labelledby="addr-title">
+      <div class="addr-head">
+        <h3 id="addr-title">标记常住地址</h3>
+        <button type="button" class="addr-close" id="addr-close" title="关闭" aria-label="关闭">×</button>
+      </div>
+      <div class="addr-kind">
+        <span class="addr-kind-label">这里是我的</span>
+        <div class="addr-kind-pills" role="group" aria-label="常住地址性质">
+          <button type="button" data-kind="home">家</button>
+          <button type="button" data-kind="school">学校</button>
+          <button type="button" data-kind="work">公司 / 单位</button>
+          <button type="button" data-kind="other">其他</button>
+        </div>
+      </div>
+      <div class="addr-map-box">
+        <div id="addr-map"></div>
+        <div class="addr-pin" aria-hidden="true">
+          <svg width="34" height="44" viewBox="0 0 24 32"><path d="M12 1C6.5 1 2 5.6 2 11.2 2 18.6 12 31 12 31s10-12.4 10-19.8C22 5.6 17.5 1 12 1z" fill="#e8453c" stroke="#fff" stroke-width="1.6"/><circle cx="12" cy="11" r="4" fill="#fff"/></svg>
+        </div>
+        <button type="button" class="addr-locate" id="addr-locate" title="定位到我当前的位置">
+          <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 1v2.5M8 12.5V15M1 8h2.5M12.5 8H15" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <span>定位</span>
+        </button>
+        <div class="addr-map-mask" id="addr-map-mask" hidden>地图加载中…</div>
+      </div>
+      <div class="addr-tip" id="addr-tip" role="status">拖动地图，把图钉对准你的常住地址</div>
+      <div class="field addr-text-row">
+        <label for="addr-text">常住地址</label>
+        <input id="addr-text" type="text" readonly placeholder="拖动地图或点「定位」自动获取">
+      </div>
+      <div class="addr-actions">
+        <button type="button" class="btn-ghost" id="addr-cancel">取消</button>
+        <button type="button" class="btn-send" id="addr-save" disabled>保存常住地址</button>
+      </div>
+    </div>
+  </div>
   <div class="toast" id="toast"></div>
 
   <script src="/md.js?v=__VER__"></script>

@@ -292,6 +292,9 @@
   function loadSdk() {
     if (window.TMap) return Promise.resolve();
     if (sdkPromise) return sdkPromise;
+    // 「我的」页的地图选点可能比路线页先用到 SDK：那里还没调用过 setKey，
+    // 这里自己从 /api/state 的 map_key 补一次。
+    if (!key) key = readKey();
     if (!key) return Promise.reject(new Error("no-key"));
 
     sdkPromise = new Promise(function (resolve, reject) {
@@ -2200,7 +2203,9 @@
       "&to=" + encodeURIComponent(fix(seg.to.lat) + "," + fix(seg.to.lng)) +
       (seg.date ? "&date=" + encodeURIComponent(seg.date) : "") +
       (seg.trainCode ? "&train=" + encodeURIComponent(seg.trainCode) : "") +
-      (seg.departAfter ? "&depart_after=" + encodeURIComponent(seg.departAfter) : "");
+      (seg.departAfter ? "&depart_after=" + encodeURIComponent(seg.departAfter) : "") +
+      (seg.seatType ? "&seat=" + encodeURIComponent(seg.seatType) : "") +
+      (seg.allowCity ? "&city=1" : "");
 
     return fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
       .then(function (res) {
@@ -2546,8 +2551,15 @@
         : null;
     },
 
-    /** 「用当前位置」按钮：拿到真实位置（浏览器定位或手动选点）才返回，拿不到 null。 */
+    /** 「更新当前位置」按钮：拿到真实位置（浏览器定位或手动选点）才返回，拿不到 null。 */
     ensurePos: ensurePos,
+
+    /** 给「我的」页地址选点用：按需加载腾讯地图 SDK。 */
+    loadSdk: function () { return loadSdk(); },
+
+    /** 只要浏览器这一下定位（WGS-84 转 GCJ-02），不读缓存、不回落城市；
+     *  拿不到返回 null。与路线页「定位」同一套。 */
+    locateFresh: geoOnly,
 
     /** 抽屉高度变化：只改视野留白，不动容器尺寸（resize 会造成抖动） */
     setBottomInset: function (px) {
