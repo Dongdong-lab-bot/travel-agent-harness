@@ -866,6 +866,10 @@ def test_offline_states_use_cartoon_illustrations_not_error_popups():
     assert "连不上小游" in chat
     assert "网络好像不太稳定" in chat
     assert "重新连接" in chat and "chat-offline-retry" in chat
+    # 「重新连接」要真的重发请求：打开失败后必须撤掉 pendingOpen 登记，
+    # 否则 open(id) 会被"同一会话正在打开"的去重逻辑挡回那个已失败的旧 promise。
+    assert "if (pendingOpen === entry) pendingOpen = null;" in chat
+    assert "openInner(id, failed)" in chat
     assert ".chat-offline-img" in css
 
     # 地图不可用统一走 offline 级别，不再在状态条显示深色错误弹窗

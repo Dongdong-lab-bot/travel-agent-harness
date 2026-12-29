@@ -119,12 +119,19 @@
     // 会在 GET 还没发出时就拿到 resolved，接着发的消息会被这次 GET 的返回覆盖掉
     // （用户气泡凭空消失，只剩助手回复）。
     if (pendingOpen && pendingOpen.id === id) return pendingOpen.promise;
-    var promise = openInner(id);
-    pendingOpen = { id: id, promise: promise };
-    return promise;
+    var entry = { id: id, promise: null };
+    // 打开失败（断网/超时）后必须撤掉登记：否则「重新连接」再调 open(id) 会在这里
+    // 直接拿回那个已经失败的 promise，按钮看着能点、实际没有重发请求（2026-12-29 用户反馈）。
+    function failed() {
+      if (pendingOpen === entry) pendingOpen = null;
+    }
+    entry.promise = openInner(id, failed);
+    pendingOpen = entry;
+    entry.promise.catch(failed);
+    return entry.promise;
   }
 
-  async function openInner(id) {
+  async function openInner(id, onFail) {
     var seq = ++turnSeq;
     stopping = false;
     earlyDone = null;
@@ -159,6 +166,7 @@
       pack = await api("/conversations/" + id + "/opening", { timeout: 12000 });
     } catch (e) {
       if (S.currentId !== id || seq !== turnSeq) return;
+      if (onFail) onFail();
       if (!e || !e.status) {
         showChatOffline(id);
         return;

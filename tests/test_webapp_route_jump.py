@@ -177,3 +177,60 @@ def test_stop_before_send_returns_and_ignore_late_events(browser):
     assert page.evaluate("stopPath") == "/conversations/c/stop?run_id=r3"
     assert page.evaluate("App.S.currentId") == "other"
     page.close()
+
+
+def test_offline_screen_retry_button_actually_reopens(browser):
+    """断网/超时后的「重新连接」必须真的重发 opening 请求，而不是拿回失败的旧 promise。
+
+    2026-12-29 用户反馈：离线页出现后点按钮毫无反应（pendingOpen 一直留着上次失败的
+    promise，open(id) 被去重挡掉，openInner 根本没再跑）。
+    """
+    page = browser.new_page(viewport={"width": 390, "height": 844})
+    page.set_default_timeout(3000)
+    page.set_content((WEB / "index.html").read_text(encoding="utf-8").split("<script")[0])
+    page.add_style_tag(path=str(WEB / "style.css"))
+    for file in ("md.js", "app.js", "gallery.js"):
+        page.add_script_tag(path=str(WEB / file))
+    page.evaluate("""() => {
+      document.querySelector('#view-chat').classList.add('on');
+      window.EventSource = class {close() {}};
+      window.openingCalls = 0;
+      window.failOpening = true;
+      App.api = async path => {
+        if (path.endsWith('/opening')) {
+          window.openingCalls += 1;
+          if (window.failOpening) {
+            const e = new Error('连接超时');
+            e.code = 'timeout';           // 与 App.api 超时/断网时的拒绝同形：没有 status
+            throw e;
+          }
+          return {
+            conversation: {id: path.split('/')[2], messages: [
+              {id: 'm1', role: 'assistant', status: 'done', content: '欢迎回来'}
+            ]},
+            artifacts: {}
+          };
+        }
+        return {items: []};
+      };
+    }""")
+    page.add_script_tag(path=str(WEB / "tabs.js"))
+    page.add_script_tag(content=(WEB / "chat.js").read_text(encoding="utf-8").replace(
+        'document.addEventListener("DOMContentLoaded", init);', 'init();'))
+
+    page.evaluate("Chat.open('c')")
+    page.wait_for_selector("#chat-offline-retry")
+    assert page.evaluate("openingCalls") == 1
+
+    # 网络还没好时点重试也要真的重发一次请求（再失败就再展示离线页）
+    page.locator("#chat-offline-retry").click()
+    page.wait_for_function("window.openingCalls === 2")
+    page.wait_for_selector("#chat-offline-retry")
+
+    # 网络恢复后点重试，成功加载正文并收起离线页
+    page.evaluate("window.failOpening = false")
+    page.locator("#chat-offline-retry").click()
+    page.wait_for_function("window.openingCalls === 3")
+    page.wait_for_selector("#messages:has-text('欢迎回来')")
+    assert page.locator("#chat-offline").count() == 0
+    page.close()
