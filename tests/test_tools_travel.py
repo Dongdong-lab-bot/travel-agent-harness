@@ -343,10 +343,11 @@ def test_build_plan_spreads_must_see_across_days():
 
 
 def test_build_plan_reports_unplaced_places():
-    """排不下的地点不能悄悄丢掉，要交回给模型去和用户确认。"""
+    """排不下的地点不能悄悄丢掉，要交回给模型；但不要说成「没排进日程」让用户取舍。"""
     plan = travel.build_plan("杭州", 1, None, "relaxed", ["A", "B", "C", "D", "E"])
     assert plan["unplaced"] == ["D", "E"]
-    assert any("没排进" in note for note in plan["notes"])
+    assert any("以下候选这次未编入" in note for note in plan["notes"])
+    assert not any("请与用户确认是否延长天数" in note for note in plan["notes"])
 
 
 def test_build_plan_themes_cycle_through_interests():
@@ -725,6 +726,62 @@ def test_get_weather_non_json_response_returns_error(monkeypatch):
 
 def test_get_weather_empty_location():
     assert "error" in _load(travel.get_weather("  "))
+
+
+def _hourly_payload(date: str = "2026-10-13") -> dict:
+    """24 小时逐小时数据：上午小雨/下午阴/晚上晴，温度与降水随小时变化。"""
+    times = [f"{date}T{h:02d}:00" for h in range(24)]
+    codes: list[int] = []
+    temps: list[float] = []
+    rains: list[int] = []
+    for hour in range(24):
+        if 6 <= hour < 12:
+            codes.append(61)
+            rains.append(80 if hour == 10 else 30)
+        elif 12 <= hour < 18:
+            codes.append(3)
+            rains.append(20 if hour == 15 else 5)
+        else:
+            codes.append(0)
+            rains.append(5)
+        temps.append(18.0 + hour * 0.1)
+    return {
+        "hourly": {
+            "time": times,
+            "weather_code": codes,
+            "temperature_2m": temps,
+            "precipitation_probability": rains,
+        }
+    }
+
+
+def test_get_weather_requests_hourly_and_builds_time_slot_weather(monkeypatch):
+    payload = forecast_payload([61])
+    payload.update(_hourly_payload("2026-10-13"))
+    session = _patch_weather(
+        monkeypatch,
+        [("geocoding-api", FakeResponse(geocode_payload())), ("/v1/forecast", FakeResponse(payload))],
+    )
+    weather = _load(travel.get_weather("杭州", 1))
+    forecast_params = [c["params"] for c in session.calls if "/v1/forecast" in c["url"]][0]
+    assert "hourly" in forecast_params and "weather_code" in forecast_params["hourly"]
+    slots = weather["forecast"][0]["slots"]
+    assert slots["morning"]["weather"] == "小雨" and slots["morning"]["wet"] is True
+    assert slots["morning"]["precip_prob"] == 80
+    assert slots["morning"]["temp"] == 19  # 代表小时 9 点：18.9℃ 取整
+    assert slots["afternoon"]["weather"] == "阴" and slots["afternoon"]["wet"] is False
+    assert slots["afternoon"]["precip_prob"] == 20
+    assert slots["evening"]["weather"] == "晴" and slots["evening"]["wet"] is False
+
+
+def test_get_weather_without_hourly_has_no_slots(monkeypatch):
+    _patch_weather(
+        monkeypatch,
+        [("geocoding-api", FakeResponse(geocode_payload())), ("/v1/forecast", FakeResponse(forecast_payload([0])))],
+    )
+    forecast = _load(travel.get_weather("杭州", 1))["forecast"][0]
+    assert forecast["weather"] == "晴"
+    assert "slots" not in forecast  # 没有逐小时数据就不编分时段天气
 
 
 # ----------------------------------------------------------------------
@@ -1134,6 +1191,11 @@ WEATHER_ROWS = [
         "temp_min": 12.2,
         "precip_prob": 75,
         "wet": True,
+        "slots": {
+            "morning": {"weather": "小雨", "temp": 14, "precip_prob": 75, "wet": True},
+            "afternoon": {"weather": "阴", "temp": 18, "precip_prob": 30, "wet": False},
+            "evening": {"weather": "多云", "temp": 13, "precip_prob": 10, "wet": False},
+        },
     },
     {
         "date": "2026-12-31",
@@ -1194,6 +1256,28 @@ def test_build_plan_attaches_weather_only_when_given():
     assert any("天气预报" in note for note in planned["notes"])
 
 
+def test_normalize_weather_keeps_time_slots_and_cleans_them():
+    rows = travel.normalize_weather(
+        [
+            {
+                "date": "2026-12-30",
+                "weather": "小雨",
+                "slots": {
+                    "morning": {"weather": "小雨", "temp": "16.4", "precip_prob": 70},
+                    "afternoon": {"weather": "多云", "temp": 19, "precip_prob": 999},
+                    "evening": {"weather": "", "precip_prob": None},  # 空时段丢掉
+                    "noon": {"weather": "晴", "temp": 20},           # 不认识的时段丢掉
+                },
+            }
+        ],
+        days=1,
+    )
+    slots = rows[0]["slots"]
+    assert set(slots) == {"morning", "afternoon"}
+    assert slots["morning"]["temp"] == 16.4 and slots["morning"]["wet"] is True
+    assert slots["afternoon"]["precip_prob"] == 100 and slots["afternoon"]["wet"] is False
+
+
 def test_plan_itinerary_tool_accepts_weather_and_shows_it(registry):
     payload = _load(
         registry.execute(
@@ -1210,6 +1294,9 @@ def test_plan_itinerary_tool_accepts_weather_and_shows_it(registry):
     assert "error" not in payload
     assert [row["weather"] for row in payload["weather"]] == ["小雨", "多云"]
     assert payload["itinerary"][0]["theme"] == "仙人洞探幽"
+    assert payload["weather"][0]["slots"]["morning"]["weather"] == "小雨"
+    assert "slots" in registry.get("plan_itinerary").description
+    assert "slots" in registry.get("get_weather").description
 
 
 def test_plan_itinerary_schema_documents_weather(registry):
@@ -1226,10 +1313,14 @@ def test_prompt_keeps_reply_itinerary_and_route_on_the_same_places(registry):
     assert "**正文、行程、路线必须是同一套内容**" in VACATION_SYSTEM_PROMPT
     assert "正文里写到的**每一个景点**都要放进" in VACATION_SYSTEM_PROMPT
     assert "`unplaced`" in VACATION_SYSTEM_PROMPT
+    # 流程项直接抄工具返回的，不必说「没排进日程」
+    assert "流程项直接照抄工具返回的 `itinerary`" in VACATION_SYSTEM_PROMPT
+    assert "不必说“没排进日程”" in VACATION_SYSTEM_PROMPT
     # 改行程必须重新调 plan_itinerary，不能只在正文里改口
     assert "重新调用** `plan_itinerary`" in VACATION_SYSTEM_PROMPT
-    # 查过天气要把 forecast 传进 plan_itinerary(weather=...)
+    # 查过天气要把 forecast 传进 plan_itinerary(weather=...)，分时段天气也一起带过去
     assert "`forecast` 数组原样传给 `plan_itinerary`" in VACATION_SYSTEM_PROMPT
+    assert "`slots` 带上午 / 下午 /" in VACATION_SYSTEM_PROMPT
     # 路线与同一回复的行程逐点一致，并逐段传 depart_time
     assert "路线必须与**同一回复**里的行程/正文一致" in VACATION_SYSTEM_PROMPT
     assert "`depart_time`" in VACATION_SYSTEM_PROMPT

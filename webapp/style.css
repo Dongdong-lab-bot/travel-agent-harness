@@ -706,13 +706,15 @@ body.lb-open { overflow: hidden; }
 
 .flow-stop-card {
   flex: 1; min-width: 0;
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: flex-start; gap: 8px;
   margin: 4px 0; padding: 8px 11px;
   background: #f8fafc;
   border: 1px solid #eef2f7;
   border-radius: 10px;
   transition: background .15s ease, border-color .15s ease;
 }
+.flow-stop-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.flow-stop-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .flow-stop-card:hover { background: #f2f7ff; border-color: #d9e6f8; }
 
 .flow-stop-slot {
@@ -791,11 +793,13 @@ body.lb-open { overflow: hidden; }
 .flow-stop.is-free .flow-stop-name { color: var(--ink-2); }
 .flow-stop.is-free .flow-stop-idx { color: var(--muted); background: #eef2f7; }
 
-.flow-unplaced {
-  margin-top: 10px; padding: 8px 11px;
-  border-radius: 10px; background: #fff7ea; border: 1px solid #f6e3c2;
-  font-size: 12px; color: #b45309; line-height: 1.55;
+/* 分时段天气：挂在当天该时段的第一个地点下方（只列流程里实际提到的时段） */
+.flow-stop-wx {
+  align-self: flex-start; padding: 0 7px; border-radius: 999px;
+  background: #f1f5f9; color: var(--ink-2); border: 1px solid #e2e8f0;
+  font-size: 11px; line-height: 1.75; white-space: nowrap;
 }
+.flow-stop-wx.wet { background: #eef6ff; color: #1f6fd0; border-color: #d6e8fb; }
 
 /* 流程页顶部的版本条：与路线抽屉同一套观感，多版时才出现 */
 .flow-ver {

@@ -1,7 +1,7 @@
 """流程页天气 / 路线卡片时间行（2026-12-29 用户反馈）。
 
-1. 流程页（垂直时间线）太单调：加逐日天气预报（来自 ``plan_itinerary(weather=...)``）、
-   交通时刻、被撤时段原因、没排进日程的地点。
+1. 流程页（垂直时间线）太单调：加逐日/分时段天气预报（来自 ``plan_itinerary(weather=...)``）、
+   交通时刻、被撤时段原因；流程项直接照抄工具返回的行程，不再显示「没排进日程」。
 2. 每段路线要有「出发时间 → 到达时间」：市内侧由 ``plan_route(depart_time=...)``
    给出出发与预计到达；跨城拆出的接驳段用 ``timing.must_leave_by`` 建议出发 +
    接驳耗时算预计到达；高铁 / 航班直接抄班次发到时刻（不编时刻）。
@@ -63,8 +63,9 @@ def test_time_row_and_weather_styles_exist():
     assert ".seg-time {" in CSS
     assert ".seg-card.miss .seg-time" in CSS
     for rule in (".flow-overview", ".flow-day-weather", ".flow-weather-note",
-                 ".flow-cut", ".flow-unplaced", ".flow-stop-idx"):
+                 ".flow-cut", ".flow-stop-wx", ".flow-stop-idx"):
         assert rule in CSS, rule
+    assert ".flow-unplaced" not in CSS  # 流程页不再说「没排进日程」
 
 
 def test_flow_render_reads_weather_and_richer_fields():
@@ -72,12 +73,15 @@ def test_flow_render_reads_weather_and_richer_fields():
     assert "Array.isArray(p.weather)" in model
     assert "rows[idx]" in model
     assert "day.cuts" in model
-    assert "p.unplaced" in model and "p.transport" in model
+    assert "p.transport" in model
+    assert "p.unplaced" not in model
     flow = _block("function renderFlow(", "function bindFlow(")
     assert "flowWeatherText(w)" in flow
+    assert "flowSlotWeatherText" in flow
+    assert "flow-stop-wx" in flow
     assert "flow-weather-note" in flow
     assert "flow-cut" in flow
-    assert "flow-unplaced" in flow
+    assert "flow-unplaced" not in flow and "没排进" not in flow
     assert "flow-overview" in flow
     assert "planVerBarHtml()" in flow
 
@@ -416,10 +420,22 @@ def _itinerary_artifact(with_weather: bool = True) -> dict:
     }
     if with_weather:
         payload["weather"] = [
+            # 第 1 天流程只排了上午/下午（晚上为空）→ 只显示上午/下午两个时段的天气
             {"date": "2026-12-30", "weekday": "周三", "weather": "小雨",
-             "temp_max": 14, "temp_min": 7, "precip_prob": 80, "wet": True},
+             "temp_max": 14, "temp_min": 7, "precip_prob": 80, "wet": True,
+             "slots": {
+                 "morning": {"weather": "小雨", "temp": 9, "precip_prob": 80, "wet": True},
+                 "afternoon": {"weather": "阴", "temp": 13, "precip_prob": 30, "wet": False},
+                 "evening": {"weather": "雷阵雨", "temp": 10, "precip_prob": 90, "wet": True},
+             }},
+            # 第 2 天晚上被撤掉 → 晚上不算流程提到的时段，不显示晚上天气
             {"date": "2026-12-31", "weekday": "周四", "weather": "多云",
-             "temp_max": 17, "temp_min": 9, "precip_prob": 20, "wet": False},
+             "temp_max": 17, "temp_min": 9, "precip_prob": 20, "wet": False,
+             "slots": {
+                 "morning": {"weather": "多云", "temp": 10, "precip_prob": 20, "wet": False},
+                 "afternoon": {"weather": "多云", "temp": 16, "precip_prob": 10, "wet": False},
+                 "evening": {"weather": "阵雨", "temp": 11, "precip_prob": 60, "wet": True},
+             }},
         ]
     return {"id": "a_plan", "message_id": "m1", "kind": "itinerary", "created_at": 1,
             "payload": payload}
@@ -446,8 +462,18 @@ def test_flow_page_shows_daily_weather_and_richer_summary():
     assert "首日 11:30 抵达" in html and "末日 18:30 返程" in html
     assert "1 天有雨" in html
     assert "兴趣方向：自然风光 · 人文" in html
-    # 没排进日程的地点要提示；内部 notes 不上界面
-    assert "还没排进日程：放鸡岛" in html
+    # 分时段天气：只列流程里实际提到的时段（上午/下午），每个时段只在该时段第一个地点旁出现
+    assert "小雨 9℃ · 降水 80%" in html
+    assert "阴 13℃ · 降水 30%" in html
+    assert "多云 10℃ · 降水 20%" in html
+    assert "多云 16℃ · 降水 10%" in html
+    assert html.count('class="flow-stop-wx') == 4
+    assert "flow-stop-wx wet" in html, "该时段有雨要区分样式"
+    assert "雷阵雨" not in html, "第 1 天晚上没排流程，不显示晚上天气"
+    assert "阵雨" not in html, "第 2 天晚上被撤掉，不算提到的时段"
+    # 流程项直接照抄工具返回的行程，不再说「没排进日程」
+    assert "放鸡岛" not in html
+    assert "没排进" not in html and "flow-unplaced" not in html
     assert "内部备注不该出现在界面上" not in html
     assert out["flowModel"]["days"][0]["weather"]["weather"] == "小雨"
     assert out["flowModel"]["rainy"] == 1
@@ -458,7 +484,20 @@ def test_flow_page_without_weather_does_not_invent_one():
     out = _run(flow_art=_itinerary_artifact(False))
     html = out["flowHtml"]
     assert "flow-day-weather" not in html
+    assert "flow-stop-wx" not in html
     assert "℃" not in html
     assert "天气预报" not in html
     assert "flow-cut" in html  # 其它信息照常显示
     assert "茂名 · 2 天行程" in html
+
+
+@pytestmark_node
+def test_flow_page_with_daily_weather_only_skips_time_slots():
+    """旧产物 / 只传了逐日天气没有 slots：照常显示当天天气，但不去编分时段天气。"""
+    art = _itinerary_artifact(True)
+    for row in art["payload"]["weather"]:
+        row.pop("slots", None)
+    out = _run(flow_art=art)
+    html = out["flowHtml"]
+    assert "小雨 7~14℃ 降水 80%" in html
+    assert "flow-stop-wx" not in html

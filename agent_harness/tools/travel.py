@@ -160,6 +160,13 @@ _WET_CODES = frozenset(
 
 _WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
+#: 分时段天气：key -> (起始小时[含], 结束小时[不含], 代表小时)
+_SLOT_WINDOWS: dict[str, tuple[int, int, int]] = {
+    "morning": (6, 12, 9),
+    "afternoon": (12, 18, 14),
+    "evening": (18, 24, 20),
+}
+
 
 def wmo_to_chinese(code: Any) -> str:
     """WMO 天气代码转中文描述。未知代码返回 ``未知（代码 N）``，不抛异常。"""
@@ -174,6 +181,9 @@ def wmo_to_chinese(code: Any) -> str:
     name="get_weather",
     description=(
         "Get the weather forecast for a city for the next few days. "
+        "Each forecast row also carries `slots` (morning / afternoon / evening): "
+        "the weather, temperature and max precipitation probability for that part of the day, "
+        "so you can say how the morning and afternoon differ. "
         "Use it to advise what to pack and to avoid scheduling outdoor sights on rainy days. "
         "Accepts a city name in Chinese or English, e.g. '杭州' or 'Tokyo'."
     ),
@@ -237,6 +247,8 @@ def get_weather(location: str, days: int = DEFAULT_FORECAST_DAYS) -> str:
                 "weather_code,temperature_2m_max,temperature_2m_min,"
                 "precipitation_probability_max"
             ),
+            # 逐小时数据只用来切上午/下午/晚上三个时段（见 _slot_forecasts）
+            "hourly": "weather_code,temperature_2m,precipitation_probability",
             "timezone": "auto",
             "forecast_days": days,
         },
@@ -255,21 +267,25 @@ def get_weather(location: str, days: int = DEFAULT_FORECAST_DAYS) -> str:
     lows = daily.get("temperature_2m_min") or []
     rains = daily.get("precipitation_probability_max") or []
 
+    slots_by_day = _slot_forecasts(forecast.get("hourly"))
+
     rows: list[dict[str, Any]] = []
     for index, date_text in enumerate(dates):
         code = codes[index] if index < len(codes) else None
-        rows.append(
-            {
-                "date": date_text,
-                "weekday": _weekday_of(date_text),
-                "weather": wmo_to_chinese(code),
-                "weather_code": code,
-                "temp_max": _pick(highs, index),
-                "temp_min": _pick(lows, index),
-                "precip_prob": _pick(rains, index),
-                "wet": _is_wet(code),
-            }
-        )
+        row = {
+            "date": date_text,
+            "weekday": _weekday_of(date_text),
+            "weather": wmo_to_chinese(code),
+            "weather_code": code,
+            "temp_max": _pick(highs, index),
+            "temp_min": _pick(lows, index),
+            "precip_prob": _pick(rains, index),
+            "wet": _is_wet(code),
+        }
+        slots = slots_by_day.get(str(date_text))
+        if slots:
+            row["slots"] = slots
+        rows.append(row)
 
     wet_days = [row["date"] for row in rows if row["wet"]]
     payload: dict[str, Any] = {
@@ -292,6 +308,88 @@ def get_weather(location: str, days: int = DEFAULT_FORECAST_DAYS) -> str:
             "建议提醒带伞并把户外景点排到不下雨的那天。"
         )
     return json.dumps(payload, ensure_ascii=False)
+
+
+def _slot_forecasts(hourly: Any) -> dict[str, dict[str, dict[str, Any]]]:
+    """把 Open-Meteo 逐小时数据切成按天的上午 / 下午 / 晚上三个时段。
+
+    返回 ``{date: {"morning": {...}, ...}}``。缺数据的小时/时段直接跳过，不猜：
+    - 天气取该时段内最"重"的天气代码（代码越大越恶劣）；
+    - 气温取代表小时（9 / 14 / 20 点），缺了用时段内中位数；
+    - 降水概率取时段内最大值。
+    """
+    if not isinstance(hourly, dict):
+        return {}
+    times = hourly.get("time")
+    if not isinstance(times, list):
+        return {}
+    codes = hourly.get("weather_code") if isinstance(hourly.get("weather_code"), list) else []
+    temps = hourly.get("temperature_2m") if isinstance(hourly.get("temperature_2m"), list) else []
+    rains = (
+        hourly.get("precipitation_probability")
+        if isinstance(hourly.get("precipitation_probability"), list)
+        else []
+    )
+
+    by_day: dict[str, dict[int, tuple[Any, Any, Any]]] = {}
+    for index, stamp in enumerate(times):
+        text = str(stamp or "")
+        if "T" not in text:
+            continue
+        date_text, _, clock = text.partition("T")
+        try:
+            hour = int(clock[:2])
+        except (TypeError, ValueError):
+            continue
+        by_day.setdefault(date_text, {})[hour] = (
+            _pick(codes, index),
+            _pick(temps, index),
+            _pick(rains, index),
+        )
+
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for date_text, hours in by_day.items():
+        day_slots: dict[str, dict[str, Any]] = {}
+        for slot, (start, end, rep) in _SLOT_WINDOWS.items():
+            window = [hours[h] for h in range(start, end) if h in hours]
+            if not window:
+                continue
+            entry: dict[str, Any] = {}
+
+            slot_codes: list[int] = []
+            for raw_code, _, _ in window:
+                try:
+                    slot_codes.append(int(raw_code))
+                except (TypeError, ValueError):
+                    continue
+            if slot_codes:
+                worst = max(slot_codes)
+                entry["weather_code"] = worst
+                entry["weather"] = wmo_to_chinese(worst)
+                entry["wet"] = worst in _WET_CODES
+
+            rep_temp = hours.get(rep, (None, None, None))[1]
+            if not isinstance(rep_temp, (int, float)) or isinstance(rep_temp, bool):
+                temps_in = [
+                    t for _, t, _ in window
+                    if isinstance(t, (int, float)) and not isinstance(t, bool)
+                ]
+                rep_temp = temps_in[len(temps_in) // 2] if temps_in else None
+            if isinstance(rep_temp, (int, float)) and not isinstance(rep_temp, bool):
+                entry["temp"] = int(round(rep_temp))
+
+            rain_values = [
+                r for _, _, r in window
+                if isinstance(r, (int, float)) and not isinstance(r, bool)
+            ]
+            if rain_values:
+                entry["precip_prob"] = int(round(max(rain_values)))
+
+            if entry:
+                day_slots[slot] = entry
+        if day_slots:
+            out[date_text] = day_slots
+    return out
 
 
 def _pick(sequence: list[Any], index: int) -> Any:
@@ -2814,8 +2912,38 @@ def normalize_weather(raw: Any, days: int = 3) -> list[dict[str, Any]]:
             row["wet"] = item["wet"]
         elif weather:
             row["wet"] = any(word in weather for word in ("雨", "雪", "雹"))
+        raw_slots = item.get("slots")
+        if isinstance(raw_slots, dict):
+            clean_slots: dict[str, dict[str, Any]] = {}
+            for slot_key in ("morning", "afternoon", "evening"):
+                cleaned = _normalize_weather_slot(raw_slots.get(slot_key))
+                if cleaned:
+                    clean_slots[slot_key] = cleaned
+            if clean_slots:
+                row["slots"] = clean_slots
         out.append(row)
     return out
+
+
+def _normalize_weather_slot(raw: Any) -> dict[str, Any]:
+    """清洗单个时段的天气（来自 get_weather 的 ``forecast[].slots``）。"""
+    if not isinstance(raw, dict):
+        return {}
+    slot: dict[str, Any] = {}
+    weather = str(raw.get("weather") or "").strip()[:24]
+    if weather:
+        slot["weather"] = weather
+    temp = _weather_number(raw.get("temp"), -80, 70)
+    if temp is not None:
+        slot["temp"] = int(temp) if temp.is_integer() else round(temp, 1)
+    rain = _weather_number(raw.get("precip_prob"), 0, 100)
+    if rain is not None:
+        slot["precip_prob"] = int(round(rain))
+    if isinstance(raw.get("wet"), bool):
+        slot["wet"] = raw["wet"]
+    elif weather:
+        slot["wet"] = any(word in weather for word in ("雨", "雪", "雹"))
+    return slot
 
 
 def build_plan(
@@ -2907,7 +3035,9 @@ def build_plan(
     ]
     if left_over:
         notes.append(
-            f"以下地点没排进 {days} 天，请与用户确认是否延长天数或取舍：{'、'.join(left_over)}"
+            f"以下候选这次未编入 {days} 天行程：{'、'.join(left_over)}。"
+            "用户没有主动提这些地点时，回复里不必说“没排进日程”，直接按 itinerary 展示即可；"
+            "用户另有想法或点名要去时，再调整 must_see 重新调用本工具。"
         )
     if not spots:
         notes.append(
@@ -2956,7 +3086,9 @@ def build_plan(
         result["weather"] = weather_rows
         notes.append(
             "已附上逐日天气预报（weather，来自 get_weather）：回答里要如实转述天气、"
-            "气温与降水概率，不要自己编；下雨天优先安排室内或调整户外顺序。"
+            "气温与降水概率，不要自己编；weather 每行的 slots 是上午/下午/晚上分时段天气，"
+            "流程页会在当天提到的时段显示，正文提到某时段时也按对应 slots 说；"
+            "下雨天优先安排室内或调整户外顺序。"
         )
     if transport:
         result["transport"] = transport
@@ -2981,8 +3113,9 @@ def build_plan(
         "or `flight_deals`), pass them as `arrive_time` / `depart_time` -- the tool then drops "
         "the day-1 / last-day segments that no longer fit and explains why in `cuts`. "
         "If you checked the forecast with `get_weather`, pass its `forecast` rows as `weather` "
-        "(one per day, starting with day 1) -- the flow page then shows the forecast weather "
-        "under each day. "
+        "(one per day, starting with day 1) unchanged -- each row also carries per-slot "
+        "`slots` (morning / afternoon / evening), and the flow page then shows the forecast "
+        "weather for each time slot the day actually uses. "
         "Call it without them only when the traveller's transport is genuinely unknown. "
         "After presenting a concrete multi-stop itinerary when the user did not ask for "
         "a route, end your reply by asking once whether they want the daily route drawn "

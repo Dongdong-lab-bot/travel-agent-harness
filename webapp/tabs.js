@@ -3203,8 +3203,19 @@
     return bits.join(" ");
   }
 
-  /** 流程页模型：逐日安排 + 天气（来自工具产物 weather，缺了就不显示，不编天气）
-   *  + 交通约束（transport）+ 装不下的地点（unplaced）。 */
+  /** 单个时段的天气短句：「小雨 16℃ · 降水 70%」。缺哪个字段就略过哪个。 */
+  function flowSlotWeatherText(sw) {
+    if (!sw || typeof sw !== "object") return "";
+    var bits = [];
+    var head = String(sw.weather || "").trim();
+    if (sw.temp != null) head = head ? head + " " + sw.temp + "℃" : sw.temp + "℃";
+    if (head) bits.push(head);
+    if (sw.precip_prob != null) bits.push("降水 " + sw.precip_prob + "%");
+    return bits.join(" · ");
+  }
+
+  /** 流程页模型：逐日安排 + 逐日/分时段天气（来自工具产物 weather，缺了就不显示，不编天气）
+   *  + 交通约束（transport）。 */
   function flowModel() {
     var p = itineraryData();
     if (!p) return null;
@@ -3243,7 +3254,6 @@
       pace: PACE_CN[p.pace] || "",
       interests: Array.isArray(p.interests) ? p.interests : [],
       transport: p.transport && typeof p.transport === "object" ? p.transport : null,
-      unplaced: Array.isArray(p.unplaced) ? p.unplaced : [],
       rainy: rainy
     };
   }
@@ -3341,26 +3351,36 @@
         html.push('<div class="flow-cut">' + esc(c) + "</div>");
       });
       html.push('<ol class="flow-stops">');
+      // 流程里提到了哪些时段（上午/下午/晚上），就在该时段的第一个地点旁列出该时段天气；
+      // 被撤掉的时段不算「提到」，不显示它的天气。
+      var slotShown = {};
       d.nodes.forEach(function (n, k) {
         var free = /^(自由安排|机动)/.test(n.name);
+        var slotW = null;
+        if (!slotShown[n.key] && w && w.slots && typeof w.slots === "object") {
+          slotW = w.slots[n.key] || null;
+        }
+        slotShown[n.key] = true;
+        var slotWText = flowSlotWeatherText(slotW);
         html.push(
           '<li class="flow-stop' + (free ? " is-free" : "") + '" data-slot="' + esc(n.key) + '">',
           '<span class="flow-stop-rail" aria-hidden="true"><i class="flow-stop-dot"></i></span>',
           '<span class="flow-stop-card">',
           '<span class="flow-stop-idx">' + (k + 1) + "</span>",
+          '<span class="flow-stop-main">',
+          '<span class="flow-stop-line">',
           '<span class="flow-stop-slot">' + esc(n.slot) + "</span>",
           '<span class="flow-stop-name">' + esc(n.name) + "</span>",
           "</span>",
-          "</li>"
+          (slotWText ? '<span class="flow-stop-wx' + (slotW && slotW.wet ? " wet" : "") + '">' +
+            esc(slotWText) + "</span>" : ""),
+          "</span>",
+          "</span>",
         );
       });
       html.push("</ol></div></div></section>");
     });
     html.push("</div>");
-    if (plan.unplaced.length) {
-      html.push('<div class="flow-unplaced">还没排进日程：' + esc(plan.unplaced.join("、")) +
-        "。可以延长天数，或换掉部分地点。</div>");
-    }
     html.push('<div class="flow-hint">点击某一天展开当天安排，每天可单独展开或收起。</div>');
     return html.join("");
   }
