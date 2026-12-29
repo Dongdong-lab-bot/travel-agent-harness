@@ -1437,6 +1437,10 @@ def reset_cache() -> None:
         "first; only after they agree call again with `allow_city_transfer=true`. "
         "Transfers are returned as one trip with option.legs (two trains) and "
         "option.transfer_kind = 'station' | 'city'. "
+        "When the user wants to choose among several rail options (different train, "
+        "boarding station or transfer), call plan_intercity again for each option with "
+        "a different `train_code` and a distinct `plan` label -- the route page groups "
+        "each labelled plan separately. "
         "Flights have NO real timetable here: flight times are estimated and marked "
         "`estimated: true`; never quote them as a real departure time."
     ),
@@ -1477,6 +1481,16 @@ def reset_cache() -> None:
                 "description": "set true ONLY after the user agrees to a city transfer (市内中转, cross-station transfer with metro/bus) when the tool returned station_transfer_sold_out",
                 "default": False,
             },
+            "train_code": {
+                "type": "string",
+                "description": "optional: pin a specific train (e.g. 'G2930') or a transfer combo ('G6011/G6083') when the user wants to compare several rail options; use with distinct `plan` labels on repeated calls",
+                "default": "",
+            },
+            "plan": {
+                "type": "string",
+                "description": "optional label for this option when the same trip is planned several times for the user to choose from (e.g. '方案一：G2930 深圳北出发' / '方案二：G2944 深圳坪山出发'); the route page groups segments with the same label together and shows different labels as separate selectable options",
+                "default": "",
+            },
         },
         "required": ["from_place", "to_place"],
     },
@@ -1489,6 +1503,8 @@ def plan_intercity(
     depart_after: str = "",
     seat_type: str = "",
     allow_city_transfer: bool = False,
+    train_code: str = "",
+    plan: str = "",
 ) -> str:
     """跨城门到门规划（JSON 文本）。"""
     if not str(from_place or "").strip():
@@ -1524,11 +1540,14 @@ def plan_intercity(
     else:
         allow_city = str(allow_city_transfer or "").strip().lower() in ("1", "true", "yes", "y", "是")
 
+    prefer_code = str(train_code or "").strip().upper()
+    plan_label = str(plan or "").strip()[:60]
+
     try:
         result = _cached(
             (
                 "trip", from_place, to_place, wanted, date, depart_after,
-                normalize_seat_type(seat_type), "city" if allow_city else "",
+                normalize_seat_type(seat_type), "city" if allow_city else "", prefer_code,
             ),
             lambda: build_trip(
                 origin,
@@ -1536,6 +1555,7 @@ def plan_intercity(
                 mode=wanted,
                 date_text=date,
                 depart_after=parse_hhmm(depart_after),
+                prefer_code=prefer_code,
                 seat_type=seat_type,
                 allow_city_transfer=allow_city,
             ),
@@ -1572,6 +1592,8 @@ def plan_intercity(
     # 工具输出要进模型上下文：几何（几百个点）只留给地图接口，
     # 这里把 `legs` 剥掉，只保留摘要 —— 模型读的是时刻与站名。
     result.pop("legs", None)
+    if plan_label:
+        result["plan"] = plan_label
     if result.get("ok"):
         result["note"] = (
             f"{result.get('note', '')} 地图上的全程路线（含两端市内接驳）由路线页自动补齐；"

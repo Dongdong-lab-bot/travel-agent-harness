@@ -270,8 +270,8 @@ def test_dedup_uses_a_content_signature_not_endpoints_alone():
     """
     segs = _fn(TABS, "routeSegments", "  function interleaveCityCross")
     assert "p.distance_meters" in segs.split("var sig =")[1].split(";")[0]
-    assert 'seen[key + "#" + sig]' in segs
-    assert "seen[key]" not in segs
+    assert 'seen[baseKey + "#" + sig]' in segs
+    assert "seen[baseKey]" not in segs
 
 
 def test_opening_a_conversation_goes_back_to_the_newest_version():

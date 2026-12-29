@@ -822,3 +822,57 @@ def test_core_stations_drop_county_stations():
     assert intercity._core_stations("深圳", ["福田", "深圳北", "深圳"]) == ["深圳北", "深圳"]
     # 一个主城站都没有才退回全表（不猜）
     assert intercity._core_stations("某地", ["甲", "乙"]) == ["甲", "乙"]
+
+
+def test_plan_intercity_pins_the_requested_train_and_echoes_plan_label(monkeypatch):
+    """多趟高铁供选择：train_code 钉住指定车次，plan 标签原样回传给路线页分组。"""
+    pool = [
+        _train(no="G79", depart="08:00", arrive="16:08"),
+        _train(no="G2944", depart="09:10", arrive="17:20"),
+    ]
+    _stub_sources(monkeypatch, trains=pool, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    monkeypatch.setattr(
+        intercity, "_resolve_end",
+        lambda text: SHENZHEN if "世界" in text else BEIJING,
+    )
+
+    first = json.loads(intercity.plan_intercity(
+        "世界之窗", "故宫博物院", mode="rail", date="2026-11-22",
+        plan="方案一：G79 深圳北出发",
+    ))
+    assert first.get("ok") is True, first
+    assert first["option"]["code"] == "G79"
+    assert first["plan"] == "方案一：G79 深圳北出发"
+
+    second = json.loads(intercity.plan_intercity(
+        "世界之窗", "故宫博物院", mode="rail", date="2026-11-22",
+        train_code=" g2944 ", plan="方案二：G2944 深圳北出发",
+    ))
+    assert second.get("ok") is True, second
+    assert second["option"]["code"] == "G2944"
+    assert second["plan"] == "方案二：G2944 深圳北出发"
+
+    # 缓存 key 带上 prefer_code：同参数再次调用仍选中 G2944；不带 train_code 的调用
+    # 仍选最早一班 G79，且不会残留上一次的 plan 标签。
+    again = json.loads(intercity.plan_intercity(
+        "世界之窗", "故宫博物院", mode="rail", date="2026-11-22",
+        train_code="G2944",
+    ))
+    assert again["option"]["code"] == "G2944"
+    plain = json.loads(intercity.plan_intercity(
+        "世界之窗", "故宫博物院", mode="rail", date="2026-11-22",
+    ))
+    assert plain["option"]["code"] == "G79"
+    assert "plan" not in plain
+
+
+def test_intercity_schema_exposes_train_code_and_plan():
+    from agent_harness.tools import build_default_registry
+
+    spec = build_default_registry().get("plan_intercity")
+    assert spec is not None
+    props = spec.parameters["properties"]
+    assert "train_code" in props
+    assert "plan" in props
+    assert props["train_code"].get("default") == ""
+    assert props["plan"].get("default") == ""

@@ -336,8 +336,10 @@ def test_route_start_and_end_pins_mark_first_head_and_last_tail():
     合并不掉就会在起终点旁边再叠一颗重复编号钉。
     """
     draw = RM[RM.index("function drawAll("): RM.index("function segPointsOf")]
-    assert "st.segs[0].from" in draw, "起点只能取第一段的起点"
-    assert "st.segs[st.segs.length - 1].to" in draw, "终点只能取最后一段的终点"
+    # 多方案时起终点只标**当前方案组**的头和尾（planSegs = 非旁落方案的分段）
+    assert "st.segs.forEach(function (seg, i) { if (!isPlanFar(i)) planSegs.push(seg); });" in draw
+    assert "planSegs[0].from" in draw, "起点只能取当前方案组第一段的起点"
+    assert "planSegs[planSegs.length - 1].to" in draw, "终点只能取当前方案组最后一段的终点"
     assert "sameNode(p, head)" in draw and "sameNode(p, foot)" in draw
     assert 'isStart ? "起"' in draw and 'isEnd ? "终"' in draw
     assert 'String(i);' in draw, "途经点编号从 1 开始，不能把起终算进去"
@@ -882,9 +884,11 @@ def test_active_option_is_handed_to_the_layer_last_so_it_sits_on_top():
 
 
 def test_station_rings_only_for_the_selected_option():
-    """三套各标一遍站点，同一个站会套三个圈 —— 地图变成一片麻点。"""
+    """三套各标一遍站点，同一个站会套三个圈 —— 地图变成一片麻点。
+    未选中的方案组也不标站点（两套方案的站名叠一起看不出在看哪套）。"""
     block = RM.split("function drawTransitSeg", 1)[1].split("function drawSegLine", 1)[0]
-    assert "if (isAct) drawStations(leg, style);" in block
+    assert "if (isAct) drawStations(leg, style, farPlan);" in block
+    assert "if (skip) return;" in RM.split("function drawStations", 1)[1][:120]
 
 
 def test_active_segment_dims_other_options_not_hides_them():
@@ -1250,7 +1254,7 @@ def test_degenerate_step_does_not_fit_bounds_to_max_zoom():
 def test_cross_city_composite_splits_into_three_segments():
     """拆的是展示，不是重新算：用的就是 /api/intercity 回来的 trip.legs。"""
     assert "splitCrossSeg" in TABS and "expandCross" in TABS
-    assert "expandCross(interleaveCityCross(city, cross))" in TABS
+    assert "expandCross(assignPlanKeys(interleaveCityCross(city, cross)))" in TABS
     for suffix in ("|acc", "|ride", "|egr"):
         assert suffix in TABS
     assert "rideOnly: true" in TABS
@@ -1376,13 +1380,15 @@ def test_map_locks_the_train_chosen_by_the_planner():
     assert "depart_after=" in fetch and "seg.departAfter" in fetch
 
 
-def test_repeated_cross_plans_of_the_same_leg_keep_only_the_last():
-    """模型为比车次把同一段跨城规划了两遍：路线页只留最后选定的那一趟。
+def test_repeated_identical_cross_plans_keep_only_the_last_but_distinct_ones_stay():
+    """逐字相同的重复跨城计划（重试/重查）只留最后一次；但不同班次 / 上车站 /
+    换乘方式是不同的可选方案（指纹不同），必须都留着并分组给用户选。
 
-    否则地图上会"深圳→贵阳北"连坐两遍；市内段的多版本重排不受影响。
+    以前按「同起终点」一刀切只留最后一条，会把"多趟车供选择"全吃掉。
     """
     seg = TABS[TABS.index("function routeSegments"):TABS.index("function optList")]
-    assert "lastCrossSeg[s.key" in seg
-    assert 's.scope !== "cross" || lastCrossSeg' in seg
+    assert "lastCross[s.planSig]" in seg
+    assert 'return s.scope !== "cross" || lastCross[s.planSig] === s;' in seg
+    assert "planSig:" in seg, "跨城方案必须带内容指纹（班次/上车站/换乘/起终点/日期）"
     # 去重必须发生在串链之前，否则重复段会先被串成两条并排的跨城段
-    assert seg.index("lastCrossSeg[s.key") < seg.index("chainSegments(out.filter")
+    assert seg.index("lastCross[s.planSig]") < seg.index("orderCityPlans(")

@@ -45,6 +45,9 @@
      当前是哪一套，就会把用户选好的方案 3 又写成方案 1 的里程。整层重绘（换版本、
      换会话）时清空 —— 旧下标可能指向不存在的方案。 */
   var optBySeg = {};
+  // 当前选中的方案组（见 segGroups）：多方案时地图与卡片只让这一组处于选中态，
+  // 其余方案压到背景。跨版本/重新渲染时只要能匹配上就保留，否则取第一组。
+  var activePlanKey = "";
 
   /* 版本：一次提问 = 一版。``routeVersions`` 是这条会话的版本表（按发生顺序，
      ``no`` 从 1 起），``viewMid`` 是**正在看**的那一版的消息 id。
@@ -865,8 +868,29 @@
 
   function q5(v) { return Number(v).toFixed(5); }
 
+  /** 跨城方案的角标：车次（+ 中转方式）与上车站，用来区分同一段路的多个可选方案。
+   *  例："G2930 · 深圳北出发"、"G6011/G6083 · 站内中转 · 深圳北出发"、"航班 · 深圳宝安国际机场出发"。 */
+  function planTagOf(mode, p) {
+    var opt = p.option || {};
+    if (mode === "rail") {
+      var code = String(opt.code || "").trim();
+      var kind = opt.transfer_kind === "city" ? "市内中转"
+        : opt.transfer_kind === "station" ? "站内中转" : "";
+      var from = String(opt.from_station || "").trim();
+      var bits = [];
+      if (code) bits.push(code + (kind ? " · " + kind : ""));
+      if (from) bits.push(from + "出发");
+      return bits.join(" · ");
+    }
+    if (mode === "flight") {
+      var airport = String(opt.from_station || "").trim();
+      return airport ? "航班 · " + airport + "出发" : "航班";
+    }
+    return "";
+  }
+
   /**
-   * 把 `plan_route` 的产物归一化成地图能吃的段。
+   * 把 `plan_route` / `plan_intercity` 的产物归一化成地图能吃的段。
    *
    * 口径（已与用户确认）：**只画模型算过的分段**。缺坐标的段直接跳过 ——
    * 编一个坐标会把人指到错误的地方，比少画一段更糟。
@@ -876,7 +900,7 @@
     var out = [];
     var seen = {};
 
-    arts.forEach(function (art) {
+    arts.forEach(function (art, artIdx) {
       var p = art && art.payload;
       if (!p) return;
       var f = p.from && p.from.location;
@@ -884,21 +908,32 @@
       if (!validLoc(f) || !validLoc(t)) return;
 
       var mode = MODE_ALIAS[String(p.mode || "").trim().toLowerCase()] || "driving";
-      var key = mode + "|" + q5(f.lat) + "," + q5(f.lng) + "|" + q5(t.lat) + "," + q5(t.lng);
-      // 「同一段路」≠「同一个结果」。同起终点重新规划（换时间、改偏好）得到的
-      // 里程/耗时不一样，那是**另一块**要画的东西；只按端点去重会把它静默吃掉，
-      // 用户只看到"我说了改成地铁，图上却还是原来那条"。
-      // 真正该合并的只有一种：模型重试，内容逐字相同 —— 用内容指纹判它。
-      var sig = [p.distance_meters, p.duration_minutes, p.transfer_count, p.date].join("/");
-      if (seen[key + "#" + sig]) return;
-      seen[key + "#" + sig] = true;
-
+      var baseKey = mode + "|" + q5(f.lat) + "," + q5(f.lng) + "|" + q5(t.lat) + "," + q5(t.lng);
       // 跨城段与市内段是两套里程口径（直线 vs 路网），必须分开：
       // 混在一起既会把 12 km 和 2100 km 加成一个数，也会让两边的串链互相干扰
       // （实测同名地点在两类段里的坐标差 945~1016 m，接点根本对不上）。
       // 判据优先用产物自带的 distance_kind，早期产物没有就按 mode 兜底。
       var isCross = p.distance_kind === "straight_line" ||
                     mode === "rail" || mode === "flight";
+
+      // 「同一段路」≠「同一个结果」。同起终点重新规划（换时间、改偏好）得到的
+      // 里程/耗时不一样，那是**另一块**要画的东西；只按端点去重会把它静默吃掉，
+      // 用户只看到"我说了改成地铁，图上却还是原来那条"。
+      // 真正该合并的只有一种：模型重试，内容逐字相同 —— 用内容指纹判它。
+      // 跨城段另有方案级去重（见下方 lastCross），这里不抢先去重。
+      var sig = [p.distance_meters, p.duration_minutes, p.transfer_count, p.date].join("/");
+      if (!isCross) {
+        if (seen[baseKey + "#" + sig]) return;
+        seen[baseKey + "#" + sig] = true;
+      }
+
+      // 跨城计划：**每个产物 = 一套可选方案**（不同车次 / 上车站 / 换乘方式）。
+      // key 带上产物 id：两套同起终点方案拆出来的段（|acc / |ride1 / |egr）如果
+      // 共用 key，地图的几何缓存会互相覆盖，后一套的线会把前一套盖掉。
+      var key = isCross ? baseKey + "|" + (art.id || ("a" + artIdx)) : baseKey;
+      var opt = p.option || {};
+      var optLegs = Array.isArray(opt.legs) && opt.legs.length === 2 ? opt.legs : null;
+      var planLabel = String(p.plan || "").trim();
 
       out.push({
         key: key,
@@ -923,11 +958,27 @@
         // 只有一个选项的"选择"是噪音。
         opts: mode === "transit" ? optList(p) : null,
         scope: isCross ? "cross" : "city",
-        // 同一轮里同时给出高铁与航班两个方案时，按方案分组展示（见 segGroups）：
-        // planKey 标识"这一趟跨城计划"（拆出来的接驳段继承它），planMode 决定
-        // 它归到「高铁」还是「航班」组。市内段没有这两个字段。
-        planKey: isCross ? key : "",
+        // 方案分组（见 segGroups / assignPlanKeys）：planKey 由 assignPlanKeys 统一算；
+        // 这里先记显式标签（plan_route / plan_intercity 的 plan）与方案角标。
+        planKey: "",
         planMode: isCross ? mode : "",
+        planLabel: planLabel,
+        planTag: planLabel || (isCross ? planTagOf(mode, p) : ""),
+        // 跨城方案指纹：逐字相同的重复规划只留最后一次；不同班次/上车站/换乘
+        // 指纹不同，是要分组给用户选的备选方案，必须都留着。
+        planSig: isCross ? [
+          mode, p.date || "", opt.code || "", opt.depart || "", opt.arrive || "",
+          opt.transfer_kind || "", opt.from_station || "", opt.to_station || "",
+          optLegs ? (optLegs[0].code || "") + "/" + (optLegs[1].code || "") : "",
+          q5(f.lat) + "," + q5(f.lng), q5(t.lat) + "," + q5(t.lng)
+        ].join("|") : "",
+        // 方案的上下车站名：单独排出来的进站/出站市内段按站名并入所属方案
+        planStationFrom: isCross
+          ? String((optLegs ? optLegs[0].from_station : opt.from_station) || "")
+          : "",
+        planStationTo: isCross
+          ? String((optLegs ? optLegs[1].to_station : opt.to_station) || "")
+          : "",
         // 名字在这里就归一，下游（卡片 / 地图 pin）直接拿去显示，
         // 不用每个渲染点各判一次"这是不是一串坐标"
         from: { name: placeName(p.from, "起点"), lat: Number(f.lat), lng: Number(f.lng) },
@@ -949,32 +1000,154 @@
       });
     });
 
-    // 同一段跨城（同起终点、同方向、同日期）被模型重规划多次（对比不同车次 /
-    // 衔接时间）时只保留**最后一次** —— 正文最终推荐的是它。全画出来会变成
-    // "深圳→贵阳北"连坐两遍、"贵阳北→深圳"也连坐两遍（2026-12-24 中转实测）。
-    // 市内段不在此列：同路不同耗时是重新规划的另一个版本，仍需各自保留。
-    var lastCrossSeg = {};
+    // 同一套跨城方案被重复规划（重试 / 内容逐字相同）只保留**最后一次** ——
+    // 正文最终推荐的是它。但不同班次、不同上车站、不同换乘方式是不同的候选
+    // 方案（指纹不同），要分别保留并分组，不能按"同起终点"吃成一条。
+    var lastCross = {};
     out.forEach(function (s) {
-      if (s.scope === "cross") lastCrossSeg[s.key + "|" + s.date] = s;
+      if (s.scope === "cross") lastCross[s.planSig] = s;
     });
     out = out.filter(function (s) {
-      return s.scope !== "cross" || lastCrossSeg[s.key + "|" + s.date] === s;
+      return s.scope !== "cross" || lastCross[s.planSig] === s;
     });
 
-    // 两类各自串链：跨城段与市内段的接点坐标本来就对不上（见上面 isCross 的注释），
-    // 混在一起按坐标串只会让两边的顺序互相干扰。
-    var city = chainSegments(out.filter(function (s) { return s.scope === "city"; }));
-    var cross = chainSegments(out.filter(function (s) { return s.scope === "cross"; }));
+    // 两类各自排顺序：跨城按调用顺序；市内要拆出独立游览路线（见 orderCityPlans）。
+    var city = orderCityPlans(out.filter(function (s) { return s.scope === "city"; }));
+    var cross = out.filter(function (s) { return s.scope === "cross"; });
 
     // 段数组顺序就是地图与卡片的渲染顺序（data-seg 索引与 tripOf(i) 保持一致），
     // 所以这里要把"进站前 → 跨城 → 出站后"拼对，不能简单市内在前、跨城在后。
-    if (cross.length) return expandCross(interleaveCityCross(city, cross));
+    if (cross.length) return expandCross(assignPlanKeys(interleaveCityCross(city, cross)));
 
     // 没有跨城路线产物，但同一条回复里查过车次：把地图上已有的两个高铁站
     // 连起来，车次取查到的第一班（车次参考原本就已给出，见 trainCrossSeg）
     var trainCross = trainCrossSeg(city, loaded.trains || []);
-    if (trainCross) return interleaveCityCross(city, [trainCross]);
-    return city;
+    if (trainCross) return assignPlanKeys(interleaveCityCross(city, [trainCross]));
+    return assignPlanKeys(city);
+  }
+
+  /** 市内路线按「方案」排好：带 `plan` 标签的各自成方案（同标签内按首尾相接排）；
+   *  没标签的按首尾相接拆链 —— 环线闭合就收尾，同一起点的第二条路线另起一链。
+   *  每条链记一个 `_chain` 下标，交给 assignPlanKeys 生成 planKey。 */
+  function orderCityPlans(segs) {
+    if (!segs.length) return segs;
+    var labeled = {};
+    var labelOrder = [];
+    var plain = [];
+    segs.forEach(function (s) {
+      var lbl = s.planLabel || "";
+      if (!lbl) { plain.push(s); return; }
+      if (!labeled[lbl]) { labeled[lbl] = []; labelOrder.push(lbl); }
+      labeled[lbl].push(s);
+    });
+    var out = [];
+    labelOrder.forEach(function (lbl) {
+      chainSegments(labeled[lbl]).forEach(function (s) {
+        s._chain = null;
+        out.push(s);
+      });
+    });
+    splitChains(plain).forEach(function (chain, idx) {
+      chain.forEach(function (s) { s._chain = idx; out.push(s); });
+    });
+    return out;
+  }
+
+  /** 把一串市内段拆成若干条首尾相接的链（每条链 = 一套游览路线）。
+   *
+   *  与 chainSegments 的区别：闭环（回到本链起点）就收尾，不会顺着同一起点把
+   *  另一条游览路线接进来；分叉时也各自成链，不再串成一条。
+   */
+  function splitChains(segs) {
+    var rest = (segs || []).slice();
+    var chains = [];
+    while (rest.length) {
+      var start = 0;
+      for (var i = 0; i < rest.length; i += 1) {
+        var hasIn = false;
+        for (var j = 0; j < rest.length; j += 1) {
+          if (j !== i && samePlace(rest[j].to, rest[i].from)) { hasIn = true; break; }
+        }
+        if (!hasIn) { start = i; break; }
+      }
+      var chain = [rest.splice(start, 1)[0]];
+      var moved = true;
+      while (moved) {
+        moved = false;
+        var tail = chain[chain.length - 1].to;
+        if (chain.length > 1 && samePlace(tail, chain[0].from)) break;
+        for (var k = 0; k < rest.length; k += 1) {
+          if (!samePlace(rest[k].from, tail)) continue;
+          chain.push(rest.splice(k, 1)[0]);
+          moved = true;
+          break;
+        }
+      }
+      chains.push(chain);
+    }
+    return chains;
+  }
+
+  /** 给每段算统一的 `planKey`（同一套可选方案共用）：
+   *  1. 显式 `plan` 标签优先（模型推荐两套游览路线 / 多个高铁方案时打的标）；
+   *  2. 跨城产物各自成方案，但首尾相接的两段（A→B、B→C 各调一次）并成一个；
+   *  3. 市内链按链成方案；单独排的进站/出站段若唯一对接某个跨城方案的
+   *     出发站/到达站，就并入那个方案。 */
+  function assignPlanKeys(segs) {
+    if (!segs || !segs.length) return segs;
+    segs.forEach(function (s) {
+      var lbl = s.planLabel || "";
+      if (lbl) { s.planKey = "plan:" + (s.mode || "") + ":" + lbl; return; }
+      if (s.scope === "cross") { s.planKey = "x:" + (s.artId || s.key); return; }
+      if (s._chain != null) { s.planKey = "c:" + s._chain; return; }
+      s.planKey = "";
+    });
+
+    // 连续两段跨城（A→B、B→C 各自一次 plan_intercity）：并成同一套方案。
+    // 同起终点（A→B、A→B）是备选方案，不能并。
+    var crossSegs = segs.filter(function (s) { return s.scope === "cross" && !s.planLabel; });
+    crossSegs.forEach(function (cur) {
+      if (cur.planKey !== "x:" + (cur.artId || cur.key)) return;
+      for (var i = 0; i < crossSegs.length; i += 1) {
+        var prev = crossSegs[i];
+        if (prev === cur || prev.mode !== cur.mode) continue;
+        if (!samePlace(prev.to, cur.from)) continue;
+        if (samePlace(prev.from, cur.from)) continue;
+        cur.planKey = prev.planKey;
+        break;
+      }
+    });
+
+    // 进站 / 出站市内段按站名归到唯一的跨城方案下（唯一命中才并）。
+    var crossPlans = {};
+    crossSegs.forEach(function (s) {
+      (crossPlans[s.planKey] = crossPlans[s.planKey] || []).push(s);
+    });
+    var planKeys = Object.keys(crossPlans);
+    if (!planKeys.length) return segs;
+    var chains = {};
+    segs.forEach(function (s) {
+      if (s.scope !== "city" || s._chain == null || s.planLabel) return;
+      (chains[s.planKey] = chains[s.planKey] || []).push(s);
+    });
+    Object.keys(chains).forEach(function (ck) {
+      var items = chains[ck];
+      var head = items[0];
+      var tail = items[items.length - 1];
+      if (!head || !tail) return;
+      var hits = planKeys.filter(function (pk) {
+        return crossPlans[pk].some(function (x) {
+          var stFrom = stationKey(x.planStationFrom || "");
+          var stTo = stationKey(x.planStationTo || "");
+          return (stFrom && stationKey(tail.to && tail.to.name) === stFrom) ||
+                 (stTo && stationKey(head.from && head.from.name) === stTo);
+        });
+      });
+      if (hits.length === 1) {
+        items.forEach(function (s) { s.planKey = hits[0]; });
+      }
+    });
+    return segs;
   }
 
   /** 一段公交的几套走法：第一套取自顶层（主方案），其余来自 `alternatives`。
@@ -1097,8 +1270,13 @@
       artId: "train:" + (tr.train_no || ""),
       mode: "rail",
       scope: "cross",
-      planKey: "rail|" + q5(a.lat) + "," + q5(a.lng) + "|" + q5(b.lat) + "," + q5(b.lng),
+      planKey: "",
       planMode: "rail",
+      planLabel: "",
+      planTag: (tr.train_no ? tr.train_no + " · " : "") + a.name + "出发",
+      planSig: "",
+      planStationFrom: a.name,
+      planStationTo: b.name,
       rideOnly: true,
       from: { name: a.name, lat: a.lat, lng: a.lng },
       to: { name: b.name, lat: b.lat, lng: b.lng },
@@ -1256,6 +1434,8 @@
         // 这笔计划属于高铁还是航班：分组展示用（见 segGroups）
         planKey: cx.planKey || cx.key,
         planMode: cx.planMode || cx.mode,
+        planLabel: cx.planLabel || "",
+        planTag: cx.planTag || "",
         derived: true,
         from: cx.from,
         to: boardPt,
@@ -1311,6 +1491,8 @@
         // 与其他派生段同一组：高铁组 / 航班组
         planKey: cx.planKey || cx.key,
         planMode: cx.planMode || cx.mode,
+        planLabel: cx.planLabel || "",
+        planTag: cx.planTag || "",
         rideOnly: true,
         from: fromPt,
         to: toPt,
@@ -1338,6 +1520,8 @@
             scope: "city",
             planKey: cx.planKey || cx.key,
             planMode: cx.planMode || cx.mode,
+            planLabel: cx.planLabel || "",
+            planTag: cx.planTag || "",
             derived: true,
             from: {
               name: xFromStop.name || (specs[0] && specs[0].to_station) || "车站",
@@ -1371,6 +1555,8 @@
         scope: "city",
         planKey: cx.planKey || cx.key,
         planMode: cx.planMode || cx.mode,
+        planLabel: cx.planLabel || "",
+        planTag: cx.planTag || "",
         derived: true,
         from: alightPt,
         to: cx.to,
@@ -1642,6 +1828,9 @@
       var fresh = $("#route-sheet");
       if (fresh && segs.length) fresh.dataset.snap = prevSnap;
       bindRouteOverlay();
+      // 多方案（高铁/航班、两套游览路线、多个高铁方案）默认只选中第一组；
+      // 班次到货重绘时保留用户已选的那一组。
+      initActivePlan(segs);
     }
 
     markRouteSeen();
@@ -1656,7 +1845,9 @@
         point: points.length === 1 ? points[0] : null,
         dataKey: dataKey,
         city: routeCity(),
-        conv: currentConv || ""
+        conv: currentConv || "",
+        // 多方案时告诉地图哪一组是选中态（其余组压成背景线）
+        activePlan: segs.length ? activePlanKey : ""
       });
       if (stayFocus && shown && typeof shown.then === "function") {
         var wantPoint = stayFocus.index;
@@ -1740,13 +1931,15 @@
     var cards = "";
     if (groups) {
       groups.forEach(function (g, gi) {
-        var head = groupHeadHtml(segs, g.items, gi > 0);
+        var head = groupHeadHtml(segs, g.items, gi > 0, g.key, g.tag);
         if (gi === 0) topHeads.push(head);
         else cards += head;
         g.items.forEach(function (i) { cards += segCardHtml(segs[i], i); });
       });
     } else {
-      topHeads.push(groupHeadHtml(segs, segs.map(function (_, i) { return i; }), false));
+      var onlyKey = segs.length ? (segs[0].planKey || "") : "";
+      var onlyTag = segs.length ? (segs[0].planLabel || "") : "";
+      topHeads.push(groupHeadHtml(segs, segs.map(function (_, i) { return i; }), false, onlyKey, onlyTag));
       cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
     }
 
@@ -1757,45 +1950,113 @@
       status;
   }
 
-  /** 同一轮里的跨城方案不止一种方式（高铁 + 航班）时按方案分组。
+  /** 同一轮里的路线不止一套可选方案时按方案分组。
    *
-   *  判据是 `planMode`（rail / flight）：只有一种方式（哪怕中转联程有两段
-   *  高铁）不算多方案，照旧平铺成一条链。返回 `[{mode, items:[segIndex...]}]`，
-   *  `null` = 不用分组。没有归属的散段（`planMode` 为空）单独放最后，不丢。 */
+   *  分组依据是每段统一的 `planKey`（见 assignPlanKeys）：高铁 vs 航班、
+   *  多个可选高铁方案（上车站 / 班次 / 换乘不同）、推荐两套游览路线都走这一套。
+   *  只有一组（哪怕中转联程有好几段）不算多方案，返回 `null` 照旧平铺。
+   *  返回 `[{key, mode, label, tag, items:[segIndex...]}]`。
+   *
+   *  另外兜底一类老口径/按段生成的 planKey：同一趟行程被拆成前后两段
+   *  （上一段终点 = 下一段起点，且两段起点不同）时并回一组；同起点的备选
+   *  方案（或共享起点的两条环线）不会被误并。 */
   function segGroups(segs) {
     if (!segs || segs.length < 2) return null;
-    var modes = {};
-    segs.forEach(function (s) { if (s && s.planMode) modes[s.planMode] = 1; });
-    if (Object.keys(modes).length < 2) return null;
     var order = [];
-    var byMode = {};
+    var byKey = {};
     segs.forEach(function (s, i) {
-      var m = (s && s.planMode) || "";
-      if (!byMode[m]) {
-        byMode[m] = { mode: m, items: [] };
-        order.push(m);
+      var k = (s && (s.planKey || s.planMode)) || "";
+      if (!byKey[k]) {
+        byKey[k] = {
+          key: k,
+          mode: (s && (s.planMode || s.mode)) || "",
+          label: (s && s.planLabel) || "",
+          tag: (s && s.planTag) || "",
+          items: []
+        };
+        order.push(k);
       }
-      byMode[m].items.push(i);
+      byKey[k].items.push(i);
+      if (!byKey[k].label && s && s.planLabel) byKey[k].label = s.planLabel;
+      if (!byKey[k].tag && s && s.planTag) byKey[k].tag = s.planTag;
     });
-    return order.map(function (m) { return byMode[m]; });
+    var groups = order.map(function (k) { return byKey[k]; });
+
+    function chainable(a, b) {
+      var af = segs[a.items[0]];
+      var al = segs[a.items[a.items.length - 1]];
+      var bf = segs[b.items[0]];
+      if (!af || !al || !bf) return false;
+      if (a.label || b.label) return false;
+      if (!samePlace(al.to, bf.from)) return false;
+      // 同起点 = 备选方案（两条游览路线 / 两趟车），不是前后两段
+      if (samePlace(af.from, bf.from)) return false;
+      return true;
+    }
+
+    var merged = [];
+    groups.forEach(function (g) {
+      var last = merged[merged.length - 1];
+      if (last && chainable(last, g)) {
+        last.items = last.items.concat(g.items);
+        if (!last.tag && g.tag) last.tag = g.tag;
+        return;
+      }
+      merged.push(g);
+    });
+    if (merged.length < 2) return null;
+
+    // 没显式标签、也没法从方案信息里取到角标的组，用交通方式兜底；
+    // 同方式有多组（两套公交游览路线）时补个序号方便区分。
+    var modeCount = {};
+    merged.forEach(function (g) { modeCount[g.mode] = (modeCount[g.mode] || 0) + 1; });
+    var modeSeen = {};
+    merged.forEach(function (g) {
+      if (g.tag) return;
+      var base = MODE_CN[g.mode] || g.mode || "方案";
+      modeSeen[g.mode] = (modeSeen[g.mode] || 0) + 1;
+      g.tag = modeCount[g.mode] > 1 ? base + " " + modeSeen[g.mode] : base;
+    });
+    return merged;
   }
 
-  /** 一组路线的头：起点 → 终点、N 段、「查看全程」、市内/跨城摘要。
+  /** 分组结果 + 每段归属哪一组（合并后的组也按合并后的 key 算）。 */
+  function planGroupInfo(segs) {
+    var groups = segGroups(segs);
+    var ofSeg = {};
+    if (!groups) {
+      var only = (segs && segs.length && segs[0].planKey) || "";
+      (segs || []).forEach(function (_, i) { ofSeg[i] = only; });
+      return { keys: only ? [only] : [], ofSeg: ofSeg, multi: false };
+    }
+    var keys = [];
+    groups.forEach(function (g) {
+      keys.push(g.key);
+      g.items.forEach(function (i) { ofSeg[i] = g.key; });
+    });
+    return { keys: keys, ofSeg: ofSeg, multi: true };
+  }
+
+  /** 一组路线的头：起点 → 终点、方案角标（车次/中转/标签）、N 段、「查看全程」、
+   *  市内/跨城摘要。
    *
    *  第一组的头留在 sheet 顶层（同时是抽屉拖拽把手）；`inner` 为真时是后面
    *  几组的头，放进 `.seg-list` 里跟着列表滚，`data-gseg` 记着这组段的下标
-   *  —— 切方案时摘要要按组重算（见 syncOption）。 */
-  function groupHeadHtml(segs, indices, inner) {
+   *  —— 切方案时摘要要按组重算（见 syncOption）；`data-gkey` 记组 key，
+   *  点「查看全程」/选段时据此同步地图与卡片的选中态。 */
+  function groupHeadHtml(segs, indices, inner, gkey, gtag) {
     var group = indices.map(function (i) { return segs[i]; }).filter(Boolean);
     if (!group.length) return "";
     var allBtn = group.length > 1
       ? '<button type="button" class="seg-all" data-show-all ' +
-        'title="同时显示全部路段并取消选中">查看全程</button>'
+        'title="同时显示这一组方案的全部路段并取消选中">查看全程</button>'
       : "";
     var title = segGroupTitle(group);
     return '<div class="route-sum' + (inner ? " route-group-head" : "") + '"' +
-      ' data-gseg="' + indices.join(",") + '">' +
+      ' data-gseg="' + indices.join(",") + '"' +
+      (gkey ? ' data-gkey="' + esc(gkey) + '"' : "") + '>' +
       (title ? '<b class="route-title">' + esc(title) + "</b>" : "") +
+      (gtag ? '<span class="route-tag">' + esc(gtag) + "</span>" : "") +
       '<b class="route-count">' + esc(group.length + " 段") + "</b>" + allBtn +
       '<span class="route-detail">' + esc(sumText(group)) + "</span></div>";
   }
@@ -2402,11 +2663,14 @@
   }
 
   /** 只改卡片的选中类，不动地图。步骤点击要"先亮卡片、再框那一步"：
-   *  走 ``selectSeg`` 会先框整段、再框一步，视野连着跳两下。 */
+   *  走 ``selectSeg`` 会先框整段、再框一步，视野连着跳两下。
+   *  同时把所属方案组设为当前组（见 applyGroupMarks）：多方案时只有这一组是选中态。 */
   function markCardOn(i) {
     $$("#route-overlay .seg-card").forEach(function (x) {
       x.classList.toggle("on", Number(x.dataset.seg) === i);
     });
+    var key = planGroupInfo(lastSegs).ofSeg[Number(i)];
+    if (key != null) applyGroupMarks(key);
   }
 
   /** 撤掉步骤行的选中条。点段头「回到整段」时，那一步的高亮也该一起收。 */
@@ -2422,18 +2686,51 @@
     if (window.RouteMap) window.RouteMap.focusSegment(i);
   }
 
-  /** 「查看全程」：全部段同时显示，所有卡片退出选中/展开态。
+  /** 新渲染一批分段后确定当前方案组：能沿用就沿用（班次到货重绘时保持用户所选），
+   *  否则默认选第一组。 */
+  function initActivePlan(segs) {
+    var info = planGroupInfo(segs);
+    if (!info.keys.length) {
+      activePlanKey = "";
+      applyGroupMarks("");
+      return;
+    }
+    if (info.keys.indexOf(activePlanKey) < 0) activePlanKey = info.keys[0];
+    applyGroupMarks(activePlanKey);
+  }
+
+  /** 把「当前选中的方案组」同步到抽屉：组头高亮、非当前组的卡片压淡。
+   *  多套方案（高铁/航班、两套游览路线、多个高铁方案）同时只让一套处于选中态。 */
+  function applyGroupMarks(key) {
+    activePlanKey = key || "";
+    var info = planGroupInfo(lastSegs);
+    $$("#route-overlay .route-sum[data-gkey]").forEach(function (h) {
+      h.classList.toggle("is-on", !!key && h.dataset.gkey === key);
+    });
+    $$("#route-overlay .seg-card").forEach(function (card) {
+      var k = info.ofSeg[Number(card.dataset.seg)];
+      var off = !!key && info.multi && k != null && k !== key;
+      card.classList.toggle("off", off);
+    });
+  }
+
+  /** 一组方案的「查看全程」：只让这一组全部段同时显示，其他方案退到背景。
    *
-   *  落地状态和刚点完聊天区「查看路线」一致（那一版本来就没有选中的段）：
-   *  地图 ``st.active=-1``、整条路线重新框进视野、卡片去高亮并收起明细。
-   */
-  function showAllSegs() {
+   *  地图 ``st.active=-1`` + 该组为当前方案组；视野只框这一组（不把别的方案
+   *  一起框进来，否则两套路线缩在一屏里谁也看不清）。 */
+  function showAllSegs(ev) {
+    var btn = ev && ev.currentTarget && ev.currentTarget.closest
+      ? ev.currentTarget
+      : (ev && ev.target && ev.target.closest ? ev.target.closest(".seg-all") : null);
+    var head = btn && btn.closest ? btn.closest(".route-sum") : null;
+    var key = (head && head.dataset && head.dataset.gkey) || activePlanKey || "";
     $$("#route-overlay .seg-card").forEach(function (c) {
       setOpen(c, false);
       c.classList.remove("on");
     });
     clearStepMarks();
-    if (window.RouteMap) window.RouteMap.showAll();
+    applyGroupMarks(key);
+    if (window.RouteMap) window.RouteMap.showAll(key);
   }
 
   /** 点明细里的某一步：卡片进入选中态 + 地图框到那一步。
@@ -3077,6 +3374,9 @@
     // 纯函数，供单测（tests/test_webapp_route_groups.py）直接用 node 跑
     segGroups: segGroups,
     segGroupTitle: segGroupTitle,
+    planGroupInfo: planGroupInfo,
+    splitChains: splitChains,
+    assignPlanKeys: assignPlanKeys,
     splitCrossSeg: splitCrossSeg,
     crossRideIndex: crossRideIndex,
   };

@@ -964,12 +964,23 @@ def _rail_service_line(legs: dict[str, Any]) -> str:
                 ),
                 "default": "",
             },
+            "plan": {
+                "type": "string",
+                "description": (
+                    "optional label when recommending several alternative routes "
+                    "(e.g. '路线一：亲子轻松线' / '路线二：山海风光线'); call once per leg "
+                    "with the same label for one route -- the route page groups legs with "
+                    "the same label and shows different labels as separate selectable plans"
+                ),
+                "default": "",
+            },
         },
         "required": ["from_place", "to_place"],
     },
 )
 def plan_route(
-    from_place: str, to_place: str, mode: str = DEFAULT_MODE, city: str = ""
+    from_place: str, to_place: str, mode: str = DEFAULT_MODE, city: str = "",
+    plan: str = "",
 ) -> str:
     """算两个地点之间的距离与耗时（JSON 文本）。"""
     if not isinstance(from_place, str) or not from_place.strip():
@@ -1124,6 +1135,11 @@ def plan_route(
         # 地图据此取"这一次排的折线"，与上面 segments 同源。
         # 模型看不到它指向的坐标，只看到一个键。
         out["geometry_key"] = geometry_key
+    plan_label = str(plan or "").strip()[:60]
+    if plan_label:
+        # 多套备选路线（推荐两套游览路线）时模型给每套路线一个标签：
+        # 路线页据此把同标签的各段归为一组、不同标签分成可选方案。
+        out["plan"] = plan_label
     return json.dumps(out, ensure_ascii=False)
 
 

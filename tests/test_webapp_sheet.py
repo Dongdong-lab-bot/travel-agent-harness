@@ -247,19 +247,21 @@ def test_summary_has_show_all_button_for_multi_segment():
 
 
 def test_show_all_button_clears_cards_and_map_selection():
-    """点了之后：卡片去 on、收起明细、步骤条清掉，地图回到全段同显。"""
-    block = TABS.split("function showAllSegs", 1)[1][:600]
+    """点了之后：卡片去 on、收起明细、步骤条清掉，地图回到"这一组全段同显"。"""
+    block = TABS.split("function showAllSegs", 1)[1][:900]
     assert "setOpen(c, false)" in block
     assert 'classList.remove("on")' in block
     assert "clearStepMarks()" in block
-    assert "RouteMap.showAll()" in block
+    assert "RouteMap.showAll(key)" in block
+    assert "applyGroupMarks(key)" in block, "这一组要成为选中方案组，别组卡片/线压淡"
     # 绑定挂在重绘后的按钮上
     assert '$("#route-overlay .seg-all")' in TABS
     assert 'addEventListener("click", showAllSegs)' in TABS
-    # 地图侧：清 active、重画样式、框全段
+    # 地图侧：清 active、按组重画样式、框这一组
     assert "showAll: showAll" in RM
-    map_block = RM.split("function showAll()", 1)[1][:400]
+    map_block = RM.split("function showAll(planKey)", 1)[1][:500]
     assert "st.active = -1" in map_block
+    assert "st.activePlan = planKey" in map_block
     assert "drawAll()" in map_block
     assert "fitAll()" in map_block
 

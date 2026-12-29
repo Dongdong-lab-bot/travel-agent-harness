@@ -1168,3 +1168,22 @@ def test_plan_route_rejects_cross_city_train_as_local_transit(monkeypatch):
     # 挡回去就不能再给距离/耗时，否则模型会照常当市内公交讲
     assert "distance_meters" not in result
     assert "duration_minutes" not in result
+
+
+def test_plan_route_echoes_the_plan_label_so_routes_group(monkeypatch):
+    """两套游览路线：每段带同一个 plan 标签，路线页据此把同标签各段归为一组。"""
+    _patch(monkeypatch, ROUTES)
+    labelled = json.loads(map_tools.plan_route(
+        "30.669,104.063", "30.657,104.081", plan="  路线一：亲子轻松线  "
+    ))
+    assert labelled["plan"] == "路线一：亲子轻松线"
+
+    plain = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+    assert "plan" not in plain
+
+
+def test_plan_route_schema_exposes_plan_label():
+    from agent_harness.tools import build_default_registry
+
+    spec = build_default_registry().get("plan_route")
+    assert "plan" in spec.parameters["properties"]

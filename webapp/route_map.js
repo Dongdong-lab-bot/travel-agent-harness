@@ -104,6 +104,9 @@
     lines: [],
     active: -1,
     activePoint: -1,
+    // 当前选中的方案组（seg.planKey）：多套可选方案（高铁/航班、两套游览路线、
+    // 多个高铁方案）同时只让这一组满色显示，其余组压成背景参照线。
+    activePlan: "",
     // 每段选中的方案号（公交一段可能带回 3 套走法）。缺省 = 0，也就是
     // 第一套；`drawTransitSeg` 按它决定哪套上色、哪套压淡。
     activeOpt: [],
@@ -1169,6 +1172,34 @@
    *  压淡的目的是**退到背景**，不是抹掉：0.45 还认得出走向，也不和选中段抢。 */
   var DIM_SEG_OPACITY = 0.45;
 
+  /** 多方案组时，**未选中的其他方案组**的透明度。
+   *  比"同组里没选中的段"再淡一档：它只是让人知道还有别的选择，不能和当前
+   *  方案的线抢注意力（两套大方案同时满色 = 用户说的"两个路线都出现在地图上"）。 */
+  var DIM_PLAN_OPACITY = 0.26;
+
+  /** 这一段属于哪个方案组（tabs.js 的 assignPlanKeys 统一生成）。 */
+  function segPlanKey(seg) {
+    return (seg && seg.planKey) || "";
+  }
+
+  /** 这批分段里出现过哪些方案组 key（按出现顺序去重）。 */
+  function planKeysOf(segs) {
+    var out = [];
+    (segs || []).forEach(function (s) {
+      var k = segPlanKey(s);
+      if (k && out.indexOf(k) < 0) out.push(k);
+    });
+    return out;
+  }
+
+  /** 这一段是否属于**未被选中**的另一个方案组。单方案/无分组时恒为 false。 */
+  function isPlanFar(i) {
+    if (!st.activePlan) return false;
+    if (planKeysOf(st.segs).length < 2) return false;
+    var k = segPlanKey(st.segs[i]);
+    return !!k && k !== st.activePlan;
+  }
+
   /** 聚焦某一步时，"这算不算一个点"的阈值（度，约 60 米）。
    *
    *  站内换乘那种腿是 ``distance=0``：两个坐标**完全一样**。交给 ``fitBounds``
@@ -1205,9 +1236,13 @@
     // 选中某段只是把**别的段**再压一档。
     var selected = st.active === i;
     var isAct = optNo === activeOptOf(i);
+    var far = isPlanFar(i);
     var weight = baseWeight;
     var opacity = baseOpacity;
-    if (st.active >= 0 && !selected) {
+    if (far) {
+      // 未选中的方案组：整组退到背景参照（不按段内方案分档，也不再包白边）
+      opacity = DIM_PLAN_OPACITY;
+    } else if (st.active >= 0 && !selected) {
       opacity = DIM_SEG_OPACITY;
     } else if (!isAct) {
       opacity = DIM_OPT_OPACITY;
@@ -1259,8 +1294,8 @@
         var g = lineGeomById[id];
         var rec = lineRecById[id];
         if (!g || !g.paths || g.paths.length < 2) return;
-        // rank 越小越该显眼：选中段 0 / 其他段 2；段内当前方案 +0、其他方案 +1
-        var rank = (st.active === i ? 0 : 2) + (rec && rec.opt === activeOptOf(i) ? 0 : 1);
+        // rank 越小越该显眼：选中段 0 / 其他段 2 / 未选中的方案组 4；段内当前方案 +0、其他方案 +1
+        var rank = (isPlanFar(i) ? 4 : 0) + (st.active === i ? 0 : 2) + (rec && rec.opt === activeOptOf(i) ? 0 : 1);
         rows.push({ g: g, rank: rank });
       });
     });
@@ -1302,7 +1337,8 @@
   /** 沿线的站点：每站一个小圆点，上车/下车/换乘站加名字。
    *  中间站只打点不写字 —— 一条地铁五站还好，跨省高铁三十几站，
    *  全写出来地图就成电话簿了。 */
-  function drawStations(leg, style) {
+  function drawStations(leg, style, skip) {
+    if (skip) return;
     // 上车点/下车点在 `from_stop` / `to_stop`，**跨城段没有中途站**（12306 只给
     // 上车站与下车站，机场同理）。所以上下车点必须单独画 —— 否则"深圳北站、
     // 北京西站、机场"一个都不会出现在图上，而这正是跨城段最该让人看见的东西。
@@ -1347,7 +1383,8 @@
 
   /** 换乘点：第 N 趟车的下车点 = 第 N+1 趟车的上车点，用**环点**标出来。
    *  实心点是"沿线经过的站"，环点是"在这里换车" —— 两种含义不能长一样。 */
-  function markTransfers(rides) {
+  function markTransfers(rides, skip) {
+    if (skip) return;
     for (var k = 0; k + 1 < rides.length; k += 1) {
       // 跨城段的两端不是"市内换乘"：那里是进站/出站，画空心环点会跟车站圆点
       // 叠在一起，还会让人以为要在站台上换一条地铁线。
@@ -1380,6 +1417,9 @@
     if (!list.length) { drawSegLine(seg, i); return; }
 
     var act = activeOptOf(i);
+    // 未选中的方案组只画淡线；站点环/换乘点不给它标（否则两套路线的站名叠在一起，
+    // 看不出当前在看哪一套）。
+    var farPlan = isPlanFar(i);
 
     // 谁压在上面由 `flushLines()` 统一排（靠前的在上），这里只负责把
     // 选中的那套排到最后推入，读起来顺一点，对最终层级没有影响。
@@ -1421,11 +1461,11 @@
           // 地图上一片麻点，反而看不出自己在看哪条。
           // 拆出来的城际段只画头尾站（+ 中转站），这两站已是编号节点，不再叠圆点
           if (seg.rideOnly) { /* 站点由编号节点标出 */ }
-          else if (isAct) drawStations(leg, style);
+          else if (isAct) drawStations(leg, style, farPlan);
         }
       });
 
-      if (isAct) markTransfers(rides);
+      if (isAct) markTransfers(rides, farPlan);
     });
 
     // 一段都没画出来（legs 全是不足两点的残段）：退回直线示意，
@@ -1522,15 +1562,18 @@
 
     placeMe();          // 位置已知就补上；已存在则只更新坐标
 
-    // 站点标记：路线段按起点绿、终点橙、中间带序号；多点/单点标记按序显示圆点
+    // 站点标记：路线段按起点绿、终点橙、中间带序号；多点/单点标记按序显示圆点。
+    // 多方案时只给**当前方案组**标站点/起终，别组的线退到背景（免得两套站名叠一起）。
     var marked = st.points.length > 0;
-    var nodes = marked ? st.points : collectNodes(st.segs);
-    // 全程的"起 / 终"钉死在**第一段的起点**与**最后一段的终点**（多段时就是
+    var planSegs = [];
+    st.segs.forEach(function (seg, i) { if (!isPlanFar(i)) planSegs.push(seg); });
+    var nodes = marked ? st.points : collectNodes(planSegs);
+    // 全程的"起 / 终"钉死在**当前方案组第一段的起点**与**最后一段的终点**（多段时就是
     // 第一段头、最后一段尾）。不能拿 nodes[0] / nodes[last] 充当：跨城复合段
     // 的端点会被 sameNode 合并、环线回到起点时尾也会被吞掉，最后一个节点
     // 未必是真正的终点。
-    var head = !marked && st.segs.length ? st.segs[0].from : null;
-    var foot = !marked && st.segs.length ? st.segs[st.segs.length - 1].to : null;
+    var head = !marked && planSegs.length ? planSegs[0].from : null;
+    var foot = !marked && planSegs.length ? planSegs[planSegs.length - 1].to : null;
     nodeNames = {};
     nodes.forEach(function (p) {
       var key = nodeName(p);
@@ -1610,6 +1653,8 @@
     }
     var pts = [];
     st.segs.forEach(function (seg, i) {
+      // 多方案时只框当前选中的那一组：把几套方案一起框进来会缩成一小团
+      if (isPlanFar(i)) return;
       segPointsOf(seg, i).forEach(function (p) { pts.push(p); });
     });
     return pts;
@@ -1823,7 +1868,10 @@
     var seg = st.segs[i];
     if (!map || !seg) return false;
     var opt = v == null ? activeOptOf(i) : Number(v);
-    var changed = st.active !== i || activeOptOf(i) !== opt;
+    var pk = segPlanKey(seg);
+    var changed = st.active !== i || activeOptOf(i) !== opt ||
+      (!!pk && planKeysOf(st.segs).indexOf(pk) >= 0 && st.activePlan !== pk);
+    if (pk && planKeysOf(st.segs).indexOf(pk) >= 0) st.activePlan = pk;
     st.active = i;
     if (v != null) st.activeOpt[i] = opt;
     if (changed) drawAll();
@@ -1866,6 +1914,8 @@
     if (activeOptOf(i) === v) return;
 
     st.activeOpt[i] = v;
+    var pk = segPlanKey(seg);
+    if (pk && planKeysOf(st.segs).indexOf(pk) >= 0) st.activePlan = pk;
     // 与 focusSegment 同理：样式在 pushLine 里定，重画才生效
     drawAll();
     // 这一段正被选中时，把视野跟到这套方案上：另一套可能远出屏幕，
@@ -2027,10 +2077,12 @@
     fitVisible(pts);
   }
 
-  /** 退出选中：全部段按常规样式同时显示，并把整条路线框回视野。
-   *  对应抽屉摘要行的「查看全程」——和 show() 刚画完那批数据时的状态一致。 */
-  function showAll() {
+  /** 退出选中：这一组方案的全部段按常规样式同时显示，其他方案组退到背景，
+   *  并把这一组的路线框回视野（「查看全程」按钮，按组触发；不传 planKey 时
+   *  沿用当前组）。 */
+  function showAll(planKey) {
     if (!map) return;
+    if (planKey && planKeysOf(st.segs).indexOf(planKey) >= 0) st.activePlan = planKey;
     st.active = -1;
     st.activePoint = -1;
     drawAll();
@@ -2052,6 +2104,8 @@
   function focusSegment(i) {
     var seg = st.segs[i];
     if (!map || !seg) return;
+    var pk = segPlanKey(seg);
+    if (pk && planKeysOf(st.segs).indexOf(pk) >= 0) st.activePlan = pk;
     st.active = i;
     // 整层重画：pushLine 会按新的选中态直接给出加粗/压淡后的样式。
     // 只改 styleId 再 updateGeometries 实测不生效（rec 是 8px、画面还是 5px），
@@ -2456,6 +2510,10 @@
         st.points = points;
         st.active = -1;
         st.activePoint = -1;
+        // 多方案时默认只选中一组（路由页传入的当前组，否则第一组）；
+        // 其余方案组压到背景，不再"两套大方案同时满色"。
+        st.activePlan = String((payload && payload.activePlan) || "") ||
+          (planKeysOf(segs)[0] || "");
         // 跨城拆段自带几何（/api/intercity 的 legs 子集）：直接进缓存，不再重复请求
         segs.forEach(function (seg) {
           if (seg && seg.preloaded && seg.preloaded.length) {
@@ -2593,6 +2651,7 @@
       st.lines = [];
       st.active = -1;
       st.activePoint = -1;
+      st.activePlan = "";
       st.activeOpt = [];
       clearPins();
       st.seq += 1;

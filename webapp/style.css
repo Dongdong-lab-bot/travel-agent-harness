@@ -1011,6 +1011,20 @@ body.lb-open { overflow: hidden; }
 #route-sheet .route-sum .seg-all:hover {
   border-color: var(--brand); color: var(--brand);
 }
+/* 方案组角标：同一段路的多个可选方案（不同车次/上车站/中转；两套游览路线）
+   靠它区分。与摘要行默认的 span 规则分开，不右对齐、不截断成省略号。 */
+#route-sheet .route-sum span.route-tag {
+  flex: none; margin-left: 0; max-width: 100%;
+  padding: 1px 7px; border-radius: 9px;
+  background: var(--brand-soft); color: var(--brand);
+  font-size: 11px; font-weight: 600; line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 当前选中的方案组：组头标题与「查看全程」按钮跟着高亮，别组卡片压淡 */
+#route-sheet .route-sum.is-on b.route-title { color: var(--brand); }
+#route-sheet .route-sum.is-on .seg-all {
+  border-color: var(--brand); color: var(--brand); background: var(--brand-soft);
+}
 /* 空态：抽屉里的占位也必须是灰的。
    标题在有条目时是加粗的"路线摘要"，没有条目时它只是占位 —— 跟六个 tab 的
    `.empty-tab` 一样用 --muted，否则同一个"什么都没有"在抽屉里像个标题、
@@ -1029,6 +1043,9 @@ body.lb-open { overflow: hidden; }
 }
 .seg-card:hover { background: var(--bg); }
 .seg-card.on { background: var(--brand-soft); }
+/* 非当前方案组的卡片：压淡退到背景（当前组卡片保持原样，点一下即切组） */
+.seg-card.off { opacity: 0.55; }
+.seg-card.off:hover { opacity: 0.85; }
 /* 赶不上的段：左侧一道红条。光靠状态条一行字不够 —— 用户翻到这张卡片时
    必须一眼看出"这趟车按当前接驳时间是赶不上的"。 */
 .seg-card.miss { box-shadow: inset 3px 0 0 var(--danger); }
