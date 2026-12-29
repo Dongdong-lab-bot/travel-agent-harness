@@ -732,6 +732,71 @@ body.lb-open { overflow: hidden; }
 
 .flow-hint { font-size: 12px; color: var(--muted); margin-top: 10px; }
 
+/* 流程页概览卡：目的地 / 天数 / 节奏 / 交通时刻 / 有雨天数 / 兴趣方向 */
+.flow-overview {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: linear-gradient(180deg, #f5f9ff 0%, var(--panel) 100%);
+  padding: 11px 12px;
+  margin-bottom: 10px;
+}
+.flow-ov-head { display: flex; align-items: center; gap: 8px; }
+.flow-ov-title {
+  flex: 1; min-width: 0; font-size: 14px; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.flow-ov-pace {
+  flex: none; padding: 0 8px; border-radius: 999px;
+  background: var(--brand-soft); color: var(--brand);
+  font-size: 11.5px; line-height: 1.75;
+}
+.flow-ov-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.flow-ov-chip {
+  padding: 1px 8px; border-radius: 999px;
+  border: 1px solid #d9e6f8; background: #fff;
+  color: var(--ink-2); font-size: 11.5px; line-height: 1.7;
+}
+.flow-ov-sub { margin-top: 6px; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+
+/* 每天头部：主题独占一行，日期 / 地点数 / 天气同一行（天气始终可见，展开与否都能看到） */
+.flow-day-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.flow-day-when { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.flow-day-weather {
+  flex: none; padding: 0 7px; border-radius: 999px;
+  background: #f1f5f9; color: var(--ink-2); border: 1px solid #e2e8f0;
+  font-size: 11px; line-height: 1.65; white-space: nowrap;
+}
+.flow-day-weather.wet { background: #eef6ff; color: var(--brand); border-color: #cfe3fb; }
+
+/* 展开后的天气说明 / 被交通时刻撤掉的时段提示 */
+.flow-weather-note {
+  margin: 0 12px 4px; padding: 7px 10px;
+  border-radius: 9px; background: #f8fafc; border: 1px solid #eef2f7;
+  font-size: 12px; color: var(--ink-2); line-height: 1.55;
+}
+.flow-weather-note.wet { background: #eff6ff; border-color: #cfe3fb; color: #1c5fb8; }
+.flow-cut {
+  margin: 0 12px 4px; padding: 6px 10px;
+  border-radius: 9px; background: #fff7ea; border: 1px solid #f6e3c2;
+  font-size: 12px; color: #b45309; line-height: 1.55;
+}
+
+/* 地点序号与「自由安排」占位项：占位项用虚线弱化，与真实景点区分 */
+.flow-stop-idx {
+  flex: none; width: 18px; height: 18px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 11px; font-weight: 600; color: var(--brand); background: var(--brand-soft);
+}
+.flow-stop.is-free .flow-stop-card { background: #fbfcfe; border-style: dashed; }
+.flow-stop.is-free .flow-stop-name { color: var(--ink-2); }
+.flow-stop.is-free .flow-stop-idx { color: var(--muted); background: #eef2f7; }
+
+.flow-unplaced {
+  margin-top: 10px; padding: 8px 11px;
+  border-radius: 10px; background: #fff7ea; border: 1px solid #f6e3c2;
+  font-size: 12px; color: #b45309; line-height: 1.55;
+}
+
 /* 流程页顶部的版本条：与路线抽屉同一套观感，多版时才出现 */
 .flow-ver {
   display: flex; align-items: center; justify-content: center;
@@ -1163,6 +1228,15 @@ body.lb-open { overflow: hidden; }
 }
 .seg-bar > i { display: block; height: 100%; min-width: 2px; }
 .seg-path { font-size: 13px; color: var(--ink); margin-top: 2px; line-height: 1.4; }
+/* 每段路的「出发时间 -> 到达时间」：接驳段是建议出发 -> 预计到达，高铁/航班抄班次时刻 */
+.seg-time {
+  display: inline-flex; align-items: center;
+  margin-top: 3px; padding: 1px 7px; border-radius: 6px;
+  background: var(--brand-soft); color: var(--brand);
+  font-size: 12px; font-weight: 600; line-height: 1.65;
+  font-variant-numeric: tabular-nums;
+}
+.seg-card.miss .seg-time { background: #fdecec; color: var(--danger); }
 .seg-meta { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
 /* 跨城段是三条信息（去车站 / 班次 / 从车站），必须各占一行：
    挤成一行时"10.1 km · G302 512 分钟 · 6.9 km"会被读成一段路走了 10.1 km */

@@ -1187,3 +1187,48 @@ def test_plan_route_schema_exposes_plan_label():
 
     spec = build_default_registry().get("plan_route")
     assert "plan" in spec.parameters["properties"]
+
+
+def test_plan_route_depart_time_gives_predicted_arrival(monkeypatch):
+    """每段路线要能写出「几点出发 → 预计几点到达」：出发时间原样回传，到达按耗时推算。"""
+    _patch(monkeypatch, ROUTES)
+    result = json.loads(
+        map_tools.plan_route("30.669,104.063", "30.657,104.081", depart_time="09:00")
+    )
+    assert result["depart_time"] == "09:00"
+    assert result["arrive_time"] == "09:14"  # 驾车 14 分钟
+    assert "arrive_next_day" not in result
+
+
+def test_plan_route_depart_time_crossing_midnight_marks_next_day(monkeypatch):
+    _patch(monkeypatch, ROUTES)
+    result = json.loads(
+        map_tools.plan_route("30.669,104.063", "30.657,104.081", depart_time="23:50")
+    )
+    assert result["depart_time"] == "23:50"
+    assert result["arrive_time"] == "00:04"
+    assert result["arrive_next_day"] is True
+
+
+@pytest.mark.parametrize("bad", ["9点", "25:00", "12:60", "abc"])
+def test_plan_route_rejects_bad_depart_time(monkeypatch, bad):
+    _patch(monkeypatch, ROUTES)
+    result = json.loads(
+        map_tools.plan_route("30.669,104.063", "30.657,104.081", depart_time=bad)
+    )
+    assert "invalid depart_time" in result["error"]
+    assert "distance_meters" not in result
+
+
+def test_plan_route_without_depart_time_has_no_times(monkeypatch):
+    _patch(monkeypatch, ROUTES)
+    result = json.loads(map_tools.plan_route("30.669,104.063", "30.657,104.081"))
+    assert "depart_time" not in result
+    assert "arrive_time" not in result
+
+
+def test_plan_route_schema_exposes_depart_time():
+    from agent_harness.tools import build_default_registry
+
+    spec = build_default_registry().get("plan_route")
+    assert "depart_time" in spec.parameters["properties"]

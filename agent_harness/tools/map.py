@@ -101,6 +101,9 @@ DEFAULT_MODE = "driving"
 #: 路线接口的返回说明。写进返回值，让模型知道"这距离是开车算的还是走路算的"。
 _MODE_CN = {"driving": "驾车", "walking": "步行", "transit": "公交"}
 
+#: ``plan_route`` 的 depart_time 只收 24 小时制 HH:MM。
+_ROUTE_HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
 #: 腾讯 ``place/v1/search`` 周边检索（官方文档）：radius 单位米，取值 10~1000；
 #: 不写 auto_extend 时默认 1，会在范围内结果不足时按 1/2/5 公里逐步扩大范围。
 NEARBY_RADIUS_MIN = 10
@@ -900,6 +903,30 @@ def _rail_service_line(legs: dict[str, Any]) -> str:
     return ""
 
 
+def _route_depart_window(depart_text: str, duration_minutes: Any) -> tuple[str, str, bool] | None:
+    """把 ``HH:MM`` + 耗时换成 (出发, 预计到达, 是否次日)；格式不对返回 None。"""
+    match = _ROUTE_HHMM.match(str(depart_text or "").strip())
+    if not match:
+        return None
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    start = hour * 60 + minute
+    try:
+        span = float(duration_minutes)
+    except (TypeError, ValueError):
+        span = 0
+    if not math.isfinite(span) or span < 0:
+        span = 0
+    total = start + int(round(span))
+    next_day = total >= 24 * 60
+    total %= 24 * 60
+    return (
+        f"{start // 60:02d}:{start % 60:02d}",
+        f"{total // 60:02d}:{total % 60:02d}",
+        next_day,
+    )
+
+
 @tool(
     name="plan_route",
     description=(
@@ -915,7 +942,9 @@ def _rail_service_line(legs: dict[str, Any]) -> str:
         "ask them first whether they want the route drawn; call it once they say yes. "
         "When drawing a multi-stop itinerary, call it once per consecutive pair of "
         "stops (arrival/hotel -> first stop, then stop -> stop each day), in the same "
-        "turn. "
+        "turn. The stops must be exactly the places of the same reply's itinerary (same "
+        "names, count and order) -- never draw a different set of stops than the plan the "
+        "reply describes. "
         "Both `from_place` and `to_place` accept a place name ('宽窄巷子') or "
         "'lat,lng' coordinates ('30.669,104.063', latitude first). Pass the place "
         "NAME when you already have one (e.g. from `search_nearby` / `poi_info`) so "
@@ -932,7 +961,11 @@ def _rail_service_line(legs: dict[str, Any]) -> str:
         "stops. Quote those names as given; never add trains, directions or timetables "
         "that are not in `segments`. "
         "If it returns an error for transit, say the route could not be found; never "
-        "invent a distance or duration."
+        "invent a distance or duration. "
+        "When the leg is part of a schedule (e.g. drawing a day-by-day itinerary), pass "
+        "`depart_time` ('HH:MM'): the result echoes it and returns the predicted "
+        "`arrive_time` (departure + duration), which the route card shows as "
+        "departure -> arrival. Chain legs with the previous leg's `arrive_time`."
     ),
     parameters={
         "type": "object",
@@ -974,13 +1007,23 @@ def _rail_service_line(legs: dict[str, Any]) -> str:
                 ),
                 "default": "",
             },
+            "depart_time": {
+                "type": "string",
+                "description": (
+                    "optional planned departure time 'HH:MM' for this leg. Pass it when the "
+                    "leg is part of a schedule (e.g. a day-by-day itinerary): the result "
+                    "echoes `depart_time` and returns the predicted `arrive_time` "
+                    "(departure + duration). Chain legs with the previous leg's `arrive_time`."
+                ),
+                "default": "",
+            },
         },
         "required": ["from_place", "to_place"],
     },
 )
 def plan_route(
     from_place: str, to_place: str, mode: str = DEFAULT_MODE, city: str = "",
-    plan: str = "",
+    plan: str = "", depart_time: str = "",
 ) -> str:
     """算两个地点之间的距离与耗时（JSON 文本）。"""
     if not isinstance(from_place, str) or not from_place.strip():
@@ -995,6 +1038,14 @@ def plan_route(
             mode=mode,
             supported=list(ROUTE_MODES),
             hint="Use one of: driving, walking, transit.",
+        )
+
+    depart_text = str(depart_time or "").strip()
+    if depart_text and not _ROUTE_HHMM.match(depart_text):
+        return err(
+            "MapError: invalid depart_time, expected HH:MM",
+            depart_time=depart_time,
+            hint="Pass the planned departure time as 24h 'HH:MM', e.g. '09:00'.",
         )
 
     if not _geo.has_any_key():
@@ -1140,6 +1191,15 @@ def plan_route(
         # 多套备选路线（推荐两套游览路线）时模型给每套路线一个标签：
         # 路线页据此把同标签的各段归为一组、不同标签分成可选方案。
         out["plan"] = plan_label
+    if depart_text:
+        window = _route_depart_window(depart_text, legs.get("duration_minutes"))
+        if window:
+            out["depart_time"], out["arrive_time"], next_day = window
+            if next_day:
+                out["arrive_next_day"] = True
+            out["note"] += (
+                " depart_time 是这段路的计划出发时间，arrive_time 是按耗时推算的预计到达时间。"
+            )
     return json.dumps(out, ensure_ascii=False)
 
 

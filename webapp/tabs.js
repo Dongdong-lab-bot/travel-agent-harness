@@ -64,6 +64,11 @@
   var planVersions = [];
   var planViewMid = "";
 
+  /* 用户最近点开的那条回复（查看路线 / 查看流程 / 查看住宿）。切到「路线」「流程」
+     页时据此停在同一回复的对应版本，不悄悄拿另一条回复的内容顶上；打开会话
+     （load）时清空 = 回到最新一版。 */
+  var focusMid = "";
+
   /* 住宿表格版本：一次提问（含附近搜索/报价）= 一版，与路线、行程互不影响。 */
   var stayVersions = [];
   var stayViewMid = "";
@@ -269,7 +274,34 @@
     $$("#tabs button").forEach(function (b) {
       b.classList.toggle("on", b.dataset.tab === name);
     });
+    followFocus(name);
     renderTab();
+  }
+
+  /** 手动切到「路线」「流程」页时跟着用户最近点开的那条回复走：
+   *  「查看路线」和「查看流程」是同一条回复的两个视图，在两个页之间来回切不该
+   *  看到另一条回复的内容。已在内存里就直接切（不发请求），没加载过才按版本取；
+   *  这条回复没有对应产物就保持现状（不拿别条回复的产物顶替这条）。 */
+  function followFocus(name) {
+    var mid = focusMid;
+    if (!mid || (name !== "route" && name !== "flow")) return;
+    if (name === "flow") {
+      if (detailRequest && detailRequest.tab === "flow") return;
+      if (loaded.itinerary && loaded.itinerary.message_id === mid) {
+        planViewMid = mid;
+        return;
+      }
+      if (planVersionOf(mid)) showPlanVersion(mid);
+      return;
+    }
+    if (routeRequest && routeRequest.mid === mid) return;
+    if (loaded.routes && loaded.routes.length && loaded.routes.every(function (a) {
+      return a && a.payload && a.message_id === mid;
+    })) {
+      viewMid = mid;
+      return;
+    }
+    if (versionOf(mid)) showVersion(mid);
   }
 
   function reset(convId) {
@@ -286,6 +318,7 @@
     viewMid = "";
     planVersions = [];
     planViewMid = "";
+    focusMid = "";
     stayVersions = [];
     stayViewMid = "";
     stayFocus = null;
@@ -326,6 +359,7 @@
     viewMid = "";
     planViewMid = "";
     stayViewMid = "";
+    focusMid = "";
     stayFocus = null;
 
     if (prefetched) {
@@ -536,12 +570,14 @@
     if (!convId) return;
     var target = String(mid || "");
     stayFocus = null;
+    focusMid = target;
     // opening 已经带回当前版本及其车次。再次点击时保留地图节点和抽屉。
     if (target && loaded.routes && loaded.routes.length && loaded.routes.every(function (a) {
       return a && a.payload && a.message_id === target;
     })) {
       routeRequest = null;
       viewMid = target;
+      focusMid = target;
       setTab("route");
       return;
     }
@@ -565,6 +601,7 @@
     loaded.routes = batch.routes;
     loaded.trains = batch.trains;
     lastRouteKey = "";
+    focusMid = target;
     renderTab();
   }
 
@@ -643,6 +680,7 @@
   async function showStayVersion(mid) {
     var convId = currentConv;
     if (!convId) return;
+    if (mid) focusMid = String(mid);
     if (mid && loaded.lodgings && loaded.lodgings.length &&
         loaded.lodgings.every(function (a) { return a && a.payload && a.message_id === mid; })) {
       detailRequest = null;
@@ -720,6 +758,7 @@
   async function showPlanVersion(mid) {
     var convId = currentConv;
     if (!convId) return;
+    focusMid = String(mid || "");
     if (mid && loaded.itinerary && loaded.itinerary.payload && loaded.itinerary.message_id === mid) {
       detailRequest = null;
       planViewMid = mid;
@@ -802,6 +841,7 @@
       if (dot) dot.remove();
     }
   }
+
 
   // ------------------------------------------------------------ 渲染入口
 
@@ -988,6 +1028,14 @@
         transfer: p.transfer_count || 0,
         // 跨城要用出行日期查 12306（预售期只有 14 天）；市内段不用，传空即可
         date: p.date || "",
+        // 每段路的时间：市内段来自 plan_route 的 depart_time / arrive_time（预计到达），
+        // 跨城段在拆成接驳/高铁后由 splitCrossSeg 按 trip 补齐。
+        departTime: isCross ? "" : String(p.depart_time || ""),
+        arriveTime: isCross ? "" : String(p.arrive_time || ""),
+        arriveNextDay: !isCross && p.arrive_next_day === true,
+        departTag: "",
+        arriveTag: isCross ? "" : "预计",
+        timeVerb: "出发",
         // 模型已选定的班次（plan_intercity 产物自带）：地图侧取接驳几何时
         // 必须按它锁定车次，否则 /api/intercity 会重新挑一趟更早的车 ——
         // 中转行程就会变成"11:23 才到贵阳、卡片却是 08:10 发的车"（换不上）。
@@ -1214,6 +1262,57 @@
     return m ? Number(m[1]) * 60 + Number(m[2]) : null;
   }
 
+  /** 把 ``HH:MM`` 加上分钟数；跨过午夜时 ``next`` 为 true（用于预计到达时间）。 */
+  function addMinutesHHMM(text, minutes) {
+    var start = hhmmMinutes(text);
+    var span = Number(minutes);
+    if (start == null || minutes == null || minutes === "" || !isFinite(span) || span < 0) return null;
+    var total = start + Math.round(span);
+    var next = total >= 24 * 60;
+    total %= 24 * 60;
+    var h = Math.floor(total / 60);
+    var m = total % 60;
+    return {
+      time: (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m,
+      next: next
+    };
+  }
+
+  /** 「出发时间 + 分钟数 → 预计到达」那一组时间字段（接驳段 / 换站段 / 出站段）。
+   *  出发时间缺了或认不出就不画时间行 —— 宁可不写，不编时间。 */
+  function estTimeFields(depart, minutes, verb, departTag, arriveTag) {
+    var res = addMinutesHHMM(depart, minutes);
+    if (!res) return { departTime: "", arriveTime: "" };
+    return {
+      departTime: String(depart || ""),
+      arriveTime: res.time,
+      departNextDay: false,
+      arriveNextDay: res.next,
+      departTag: departTag || "",
+      arriveTag: arriveTag || "",
+      timeVerb: verb || "出发"
+    };
+  }
+
+  /** 班次（高铁 / 航班）那一段的时间：直接抄班次的发车（起飞）与到站（落地）时间。
+   *  估算出来的时刻（航班）标「预计」，不冒充真实班次。 */
+  function rideTimeFields(depart, arrive, nextDay, estimated, mode) {
+    var dep = String(depart || "");
+    var arr = String(arrive || "");
+    if (!dep || !arr) return { departTime: "", arriveTime: "" };
+    var d1 = hhmmMinutes(dep);
+    var d2 = hhmmMinutes(arr);
+    return {
+      departTime: dep,
+      arriveTime: arr,
+      departNextDay: false,
+      arriveNextDay: nextDay === true || (d1 != null && d2 != null && d2 < d1),
+      departTag: estimated ? "预计" : "",
+      arriveTag: estimated ? "预计" : "",
+      timeVerb: String(mode || "").toLowerCase() === "flight" ? "起飞" : "发车"
+    };
+  }
+
   /** 由车次产物补一条高铁段：找到的第一班，车站两端的坐标取自市内段端点。
    *  车站没出现在市内段端点里（比如虎门）就跳过 —— 不凭空编坐标。 */
   function trainCrossSeg(city, trains) {
@@ -1265,6 +1364,7 @@
       to_stop: { name: b.name, lat: b.lat, lng: b.lng },
       duration_minutes: mins
     };
+    var railTime = rideTimeFields(depart, arrive, !!(depart && arrive && arrive < depart), false, "rail");
     return {
       key: "rail|" + q5(a.lat) + "," + q5(a.lng) + "|" + q5(b.lat) + "," + q5(b.lng),
       artId: "train:" + (tr.train_no || ""),
@@ -1285,6 +1385,13 @@
       minutes: mins,
       transfer: 0,
       date: found.date,
+      departTime: railTime.departTime,
+      arriveTime: railTime.arriveTime,
+      departNextDay: railTime.departNextDay,
+      arriveNextDay: railTime.arriveNextDay,
+      departTag: railTime.departTag,
+      arriveTag: railTime.arriveTag,
+      timeVerb: railTime.timeVerb,
       // 与 /api/intercity 的 trip 同形：卡片 meta 与状态条直接读 option
       trip: {
         mode: "rail",
@@ -1426,6 +1533,13 @@
     // 不判掉会多出一张"公交 · 10 分钟 深圳北站 → 深圳北站"的 0 km 空卡片
     // （2026-12-24 实测 深圳北站→遵义站）。
     if (accLegs.length && !samePlace(cx.from, boardPt)) {
+      // 去车站 / 去机场的接驳段：工具倒推的「建议出发时间」（must_leave_by）
+      // → 加上接驳耗时得到「预计到达」。没有 must_leave_by（例如航班没有真实时刻）
+      // 就不画时间行。
+      var accMins = trip.access && trip.access.minutes != null
+        ? Math.round(trip.access.minutes)
+        : legsMinutes(accLegs);
+      var accTime = estTimeFields(timing.must_leave_by, accMins, "出发", "建议", "预计");
       parts.push({
         key: cx.key + "|acc",
         artId: cx.artId,
@@ -1445,13 +1559,18 @@
         km: trip.access && trip.access.distance_meters != null
           ? Math.round(trip.access.distance_meters / 100) / 10
           : legsKm(accLegs),
-        minutes: trip.access && trip.access.minutes != null
-          ? Math.round(trip.access.minutes)
-          : legsMinutes(accLegs),
+        minutes: accMins,
         transfer: rideTransfers(accLegs),
         approx: !!(trip.access && trip.access.approx),
         leaveBy: timing.must_leave_by || "",
         date: cx.date,
+        departTime: accTime.departTime,
+        arriveTime: accTime.arriveTime,
+        departNextDay: accTime.departNextDay,
+        arriveNextDay: accTime.arriveNextDay,
+        departTag: accTime.departTag,
+        arriveTag: accTime.arriveTag,
+        timeVerb: accTime.timeVerb,
         preloaded: accLegs
       });
     }
@@ -1483,10 +1602,16 @@
           : (r.duration_minutes != null ? Math.round(r.duration_minutes) : null)
       } : opt;
       var rideTrip = spec ? { mode: trip.mode, option: rideOpt, timing: {}, legs: [r] } : trip;
+      var rideMode = String(trip.mode || "").toLowerCase() === "flight" ? "flight" : "rail";
+      // 高铁 / 航班段：直接抄这一段的班次发车时间与到站时间（中转行程每段各有各的班次）
+      var rideTime = rideTimeFields(
+        rideOpt.depart, rideOpt.arrive, rideOpt.arrive_next_day === true,
+        rideOpt.estimated === true, rideMode
+      );
       parts.push({
         key: cx.key + (spec ? "|ride" + (n + 1) : "|ride"),
         artId: cx.artId,
-        mode: String(trip.mode || "").toLowerCase() === "flight" ? "flight" : "rail",
+        mode: rideMode,
         scope: "cross",
         // 与其他派生段同一组：高铁组 / 航班组
         planKey: cx.planKey || cx.key,
@@ -1503,6 +1628,13 @@
           : (r.duration_minutes != null ? Math.round(r.duration_minutes) : null),
         transfer: 0,
         date: cx.date,
+        departTime: rideTime.departTime,
+        arriveTime: rideTime.arriveTime,
+        departNextDay: rideTime.departNextDay,
+        arriveNextDay: rideTime.arriveNextDay,
+        departTag: rideTime.departTag,
+        arriveTag: rideTime.arriveTag,
+        timeVerb: rideTime.timeVerb,
         trip: rideTrip,
         via: spec ? [] : (Array.isArray(opt.via) ? opt.via.slice() : []),
         preloaded: [r]
@@ -1513,6 +1645,9 @@
         if (xLegs.length) {
           var xFromStop = r.to_stop || {};
           var xToStop = (legs[rideIdx[1]] || {}).from_stop || {};
+          var xMins = legsMinutes(xLegs);
+          // 换站段：从第一段车到站时刻出发，按换站耗时估算到达第二段车的站
+          var xTime = estTimeFields(rideTime.arriveTime, xMins, "出发", "", "预计");
           parts.push({
             key: cx.key + "|xfer",
             artId: cx.artId,
@@ -1537,10 +1672,17 @@
             steps: stepList(tripSteps(xLegs)),
             opts: null,
             km: legsKm(xLegs),
-            minutes: legsMinutes(xLegs),
+            minutes: xMins,
             transfer: rideTransfers(xLegs),
             approx: false,
             date: cx.date,
+            departTime: xTime.departTime,
+            arriveTime: xTime.arriveTime,
+            departNextDay: xTime.departNextDay,
+            arriveNextDay: xTime.arriveNextDay,
+            departTag: xTime.departTag,
+            arriveTag: xTime.arriveTag,
+            timeVerb: xTime.timeVerb,
             preloaded: xLegs
           });
         }
@@ -1548,6 +1690,11 @@
     });
 
     if (egrLegs.length && !samePlace(alightPt, cx.to)) {
+      var egrMins = trip.egress && trip.egress.minutes != null
+        ? Math.round(trip.egress.minutes)
+        : legsMinutes(egrLegs);
+      // 出站接驳：从城际到站时刻出发，按接驳耗时估算到达最终目的地
+      var egrTime = estTimeFields(opt.arrive, egrMins, "出发", "", "预计");
       parts.push({
         key: cx.key + "|egr",
         artId: cx.artId,
@@ -1566,12 +1713,17 @@
         km: trip.egress && trip.egress.distance_meters != null
           ? Math.round(trip.egress.distance_meters / 100) / 10
           : legsKm(egrLegs),
-        minutes: trip.egress && trip.egress.minutes != null
-          ? Math.round(trip.egress.minutes)
-          : legsMinutes(egrLegs),
+        minutes: egrMins,
         transfer: rideTransfers(egrLegs),
         approx: !!(trip.egress && trip.egress.approx),
         date: cx.date,
+        departTime: egrTime.departTime,
+        arriveTime: egrTime.arriveTime,
+        departNextDay: egrTime.departNextDay,
+        arriveNextDay: egrTime.arriveNextDay,
+        departTag: egrTime.departTag,
+        arriveTag: egrTime.arriveTag,
+        timeVerb: egrTime.timeVerb,
         preloaded: egrLegs
       });
     }
@@ -2094,6 +2246,29 @@
     return detail.join(" · ");
   }
 
+  /** 段卡上的时间行：**出发时间 → 到达时间**。
+   *
+   *  每段路都能看出"几点走、几点到"：
+   *  - 去车站的接驳段：工具倒推的「建议出发时间」→ 按接驳耗时算的「预计到达」；
+   *  - 高铁 / 航班：直接抄班次的发车（起飞）与到站时间；
+   *  - 出站接驳 / 市内段：上一段到达或计划出发时间 → 按时长推算的预计到达。
+   *  字段由后端 / 跨城拆段写入；缺任一端就不画这一行（宁可不写，不编时间）。 */
+  function segTimeText(s) {
+    if (!s || !s.departTime || !s.arriveTime) return "";
+    var verb = s.timeVerb || "出发";
+    var dep = (s.departTag ? s.departTag + " " : "") +
+      (s.departNextDay ? "次日 " : "") + s.departTime;
+    var arr = (s.arriveTag ? s.arriveTag + " " : "") +
+      (s.arriveNextDay ? "次日 " : "") + s.arriveTime;
+    return dep + " " + verb + " → " + arr + " 到达";
+  }
+
+  function segTimeHtml(s) {
+    var text = segTimeText(s);
+    if (!text) return "";
+    return '<div class="seg-time">' + esc(text) + "</div>";
+  }
+
   /** 一张分段卡：**段头常显，明细默认折叠**。
    *
    *  抽屉只有 44% 屏高，一段公交的明细能有七八步；全展开会把后面几段顶出
@@ -2117,6 +2292,7 @@
       (expandable ? '<i class="seg-chev" aria-hidden="true"></i>' : "") +
       "</div>" +
       '<div class="seg-path">' + esc(placeName(s.from)) + " → " + esc(placeName(s.to)) + "</div>" +
+      segTimeHtml(v) +
       '<div class="seg-meta">' + segMetaHtml(v, i) + "</div>" +
       replanNote(s, i) +
       (expandable
@@ -2150,6 +2326,11 @@
       key: s.key, artId: s.artId,
       mode: s.mode, scope: s.scope, from: s.from, to: s.to, date: s.date,
       km: o.km, minutes: o.minutes, transfer: o.transfer,
+      // 时间属于这一段的班次/行程安排，不随备选方案（同一条路的另一套走法）变
+      departTime: s.departTime, arriveTime: s.arriveTime,
+      departTag: s.departTag, arriveTag: s.arriveTag,
+      departNextDay: s.departNextDay, arriveNextDay: s.arriveNextDay,
+      timeVerb: s.timeVerb,
       // 这一套没给换乘链/步骤时退回主方案的：宁可展示粗略的一套，
       // 也别让卡片突然空一块（老产物的 alternatives 只有里程和时长）
       legs: o.legs || s.legs,
@@ -2381,8 +2562,19 @@
     }
     var card = document.querySelector('#route-overlay .seg-card[data-seg="' + i + '"]');
     if (!card) return;
+    var view = segView(lastSegs[i] || {}, i);
     var metaEl = card.querySelector(".seg-meta");
-    if (metaEl) metaEl.innerHTML = segMetaHtml(segView(lastSegs[i] || {}, i), i);
+    if (metaEl) metaEl.innerHTML = segMetaHtml(view, i);
+    // 班次到货后卡片上可能才第一次有时间可写（首帧还没拿到 trip）：
+    // 有时间行就替换，没有就插到 .seg-path 后面，与首帧渲染的位置一致。
+    var timeHtml = segTimeHtml(view);
+    var timeEl = card.querySelector(".seg-time");
+    if (timeEl && timeHtml) timeEl.outerHTML = timeHtml;
+    else if (timeEl) timeEl.remove();
+    else if (timeHtml) {
+      var pathEl = card.querySelector(".seg-path");
+      if (pathEl) pathEl.insertAdjacentHTML("afterend", timeHtml);
+    }
     // 赶不上的段标红：状态条只有一行，用户翻卡片时也必须看得出来
     if (trip && trip.timing && trip.timing.feasible === false) {
       card.classList.add("miss");
@@ -2994,11 +3186,31 @@
   /* 每一天的展开状态：{ "1": true }。每天独立开合、互不影响，不设「选中天」。 */
   var flowOpen = {};
 
+  var PACE_CN = { relaxed: "轻松", balanced: "适中", intensive: "紧凑" };
+
+  /** 一天的天气短句：「小雨 7~14℃ · 降水 80%」。缺哪个字段就略过哪个，不补默认值。 */
+  function flowWeatherText(w) {
+    if (!w) return "";
+    var bits = [];
+    var name = String(w.weather || "").trim();
+    if (name) bits.push(name);
+    var lo = w.temp_min;
+    var hi = w.temp_max;
+    if (lo != null && hi != null) bits.push(lo + "~" + hi + "℃");
+    else if (hi != null) bits.push("最高 " + hi + "℃");
+    else if (lo != null) bits.push("最低 " + lo + "℃");
+    if (w.precip_prob != null) bits.push("降水 " + w.precip_prob + "%");
+    return bits.join(" ");
+  }
+
+  /** 流程页模型：逐日安排 + 天气（来自工具产物 weather，缺了就不显示，不编天气）
+   *  + 交通约束（transport）+ 装不下的地点（unplaced）。 */
   function flowModel() {
     var p = itineraryData();
     if (!p) return null;
+    var rows = Array.isArray(p.weather) ? p.weather : [];
     var days = [];
-    p.itinerary.forEach(function (day) {
+    p.itinerary.forEach(function (day, idx) {
       var nodes = [];
       var slots = day.slots || {};
       ["morning", "afternoon", "evening"].forEach(function (k) {
@@ -3006,9 +3218,34 @@
           nodes.push({ name: name, slot: SLOT_LABEL[k], key: k });
         });
       });
-      if (nodes.length) days.push({ day: day.day, theme: day.theme, nodes: nodes });
+      if (!nodes.length) return;
+      // 逐日天气与行程第 N 天一一对应（weather[0] = 第 1 天）
+      var w = rows[idx] || null;
+      var cuts = [];
+      if (day.cuts && typeof day.cuts === "object") {
+        ["morning", "afternoon", "evening"].forEach(function (k) {
+          if (day.cuts[k]) cuts.push(String(day.cuts[k]));
+        });
+        Object.keys(day.cuts).forEach(function (k) {
+          if (["morning", "afternoon", "evening"].indexOf(k) < 0 && day.cuts[k]) {
+            cuts.push(String(day.cuts[k]));
+          }
+        });
+      }
+      days.push({ day: day.day, theme: day.theme, nodes: nodes, weather: w, cuts: cuts });
     });
-    return days.length ? days : null;
+    if (!days.length) return null;
+    var rainy = 0;
+    days.forEach(function (d) { if (d.weather && d.weather.wet) rainy += 1; });
+    return {
+      days: days,
+      destination: String(p.destination || ""),
+      pace: PACE_CN[p.pace] || "",
+      interests: Array.isArray(p.interests) ? p.interests : [],
+      transport: p.transport && typeof p.transport === "object" ? p.transport : null,
+      unplaced: Array.isArray(p.unplaced) ? p.unplaced : [],
+      rainy: rainy
+    };
   }
 
   /** 流程页顶部的版本条：只有一版时不出现，样式与路线抽屉的版本条一致。 */
@@ -3027,32 +3264,90 @@
   }
 
   function renderFlow() {
-    var days = flowModel();
+    var plan = flowModel();
     var bar = planVerBarHtml();
-    if (!days) return bar + empty("这一段对话还没有行程。排好后这里会画出每天的参观顺序。");
+    if (!plan) return bar + empty("这一段对话还没有行程。排好后这里会画出每天的参观顺序。");
 
-    var html = [bar, '<div class="flow-list">'];
-    days.forEach(function (d) {
+    var html = [bar];
+
+    // 概览卡：目的地 / 天数 / 节奏 / 交通时刻 / 有雨天数 / 兴趣方向
+    var chips = [];
+    if (plan.transport && plan.transport.arrive_time) {
+      chips.push("首日 " + plan.transport.arrive_time + " 抵达");
+    }
+    if (plan.transport && plan.transport.depart_time) {
+      chips.push("末日 " + plan.transport.depart_time + " 返程");
+    }
+    if (plan.rainy) chips.push(plan.rainy + " 天有雨");
+    var headTitle = (plan.destination ? esc(plan.destination) + " · " : "") +
+      plan.days.length + " 天行程";
+    html.push(
+      '<div class="flow-overview">',
+      '<div class="flow-ov-head"><b class="flow-ov-title">' + headTitle + "</b>" +
+        (plan.pace ? '<span class="flow-ov-pace">节奏 ' + esc(plan.pace) + "</span>" : "") +
+        "</div>"
+    );
+    if (chips.length) {
+      html.push('<div class="flow-ov-chips">' + chips.map(function (c) {
+        return '<span class="flow-ov-chip">' + esc(c) + "</span>";
+      }).join("") + "</div>");
+    }
+    if (plan.interests.length) {
+      html.push('<div class="flow-ov-sub">兴趣方向：' + esc(plan.interests.join(" · ")) + "</div>");
+    }
+    html.push("</div>");
+
+    html.push('<div class="flow-list">');
+    plan.days.forEach(function (d) {
       var open = !!flowOpen[String(d.day)];
+      var w = d.weather;
+      var wText = flowWeatherText(w);
+      var metaBits = [];
+      var dateBits = [];
+      if (w && w.date) dateBits.push(String(w.date).slice(5));
+      if (w && w.weekday) dateBits.push(String(w.weekday));
+      if (dateBits.length) metaBits.push(dateBits.join(" "));
+      metaBits.push(d.nodes.length + " 个地点");
+      if (w && w.wet) metaBits.push("有雨带伞");
       html.push(
         '<section class="flow-day' + (open ? " open" : "") + '" data-day="' + esc(String(d.day)) + '">',
         '<button class="flow-day-head" type="button" aria-expanded="' + (open ? "true" : "false") + '">',
-        '<span class="flow-day-no">第 ' + esc(String(d.day)) + ' 天</span>',
+        '<span class="flow-day-no">第 ' + esc(String(d.day)) + " 天</span>",
         '<span class="flow-day-main">',
         (d.theme ? '<span class="flow-day-theme">' + esc(d.theme) + "</span>" : ""),
-        '<span class="flow-day-meta">' + d.nodes.length + " 个地点</span>",
+        '<span class="flow-day-meta">',
+        '<span class="flow-day-when">' + esc(metaBits.join(" · ")) + "</span>",
+        (wText ? '<span class="flow-day-weather' + (w && w.wet ? " wet" : "") + '">' +
+          esc(wText) + "</span>" : ""),
+        "</span>",
         "</span>",
         '<span class="flow-day-chev" aria-hidden="true">' +
           '<svg width="14" height="14" viewBox="0 0 14 14"><path d="M3 5.5 7 9.5l4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
           "</span>",
         "</button>",
-        '<div class="flow-day-body"><div class="flow-day-inner"><ol class="flow-stops">'
+        '<div class="flow-day-body"><div class="flow-day-inner">'
       );
-      d.nodes.forEach(function (n) {
+      // 展开后的天气说明：有雨时给出可执行的建议，而不是只重复一遍数字
+      if (wText) {
         html.push(
-          '<li class="flow-stop" data-slot="' + esc(n.key) + '">',
+          '<div class="flow-weather-note' + (w && w.wet ? " wet" : "") + '">' +
+          "天气预报：" + esc(wText) +
+          (w && w.wet ? "。当天有降水，记得带伞，户外地点尽量放在雨小的时候或换成室内场馆。" : "") +
+          "</div>"
+        );
+      }
+      // 因为交通时刻被撤掉的时段：说清为什么，别让用户以为漏排了
+      d.cuts.forEach(function (c) {
+        html.push('<div class="flow-cut">' + esc(c) + "</div>");
+      });
+      html.push('<ol class="flow-stops">');
+      d.nodes.forEach(function (n, k) {
+        var free = /^(自由安排|机动)/.test(n.name);
+        html.push(
+          '<li class="flow-stop' + (free ? " is-free" : "") + '" data-slot="' + esc(n.key) + '">',
           '<span class="flow-stop-rail" aria-hidden="true"><i class="flow-stop-dot"></i></span>',
           '<span class="flow-stop-card">',
+          '<span class="flow-stop-idx">' + (k + 1) + "</span>",
           '<span class="flow-stop-slot">' + esc(n.slot) + "</span>",
           '<span class="flow-stop-name">' + esc(n.name) + "</span>",
           "</span>",
@@ -3062,6 +3357,10 @@
       html.push("</ol></div></div></section>");
     });
     html.push("</div>");
+    if (plan.unplaced.length) {
+      html.push('<div class="flow-unplaced">还没排进日程：' + esc(plan.unplaced.join("、")) +
+        "。可以延长天数，或换掉部分地点。</div>");
+    }
     html.push('<div class="flow-hint">点击某一天展开当天安排，每天可单独展开或收起。</div>');
     return html.join("");
   }
@@ -3379,6 +3678,12 @@
     assignPlanKeys: assignPlanKeys,
     splitCrossSeg: splitCrossSeg,
     crossRideIndex: crossRideIndex,
+    // 路线卡片时间行 / 流程页天气（tests/test_webapp_flow_weather_time.py）
+    addMinutesHHMM: addMinutesHHMM,
+    segTimeText: segTimeText,
+    routeSegments: routeSegments,
+    flowModel: flowModel,
+    renderFlow: renderFlow,
   };
 
   init();

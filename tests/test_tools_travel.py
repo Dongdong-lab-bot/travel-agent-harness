@@ -1117,3 +1117,126 @@ def test_prompt_puts_each_multi_spot_photo_under_its_own_spot():
 def test_travel_tools_reject_unknown_arguments(registry):
     payload = _load(registry.execute("get_weather", {"location": "杭州", "nope": 1}))
     assert "UnknownArguments" in payload["error"]
+
+
+# ----------------------------------------------------------------------
+# 流程页逐日天气预报（weather 参数）
+# ----------------------------------------------------------------------
+
+
+WEATHER_ROWS = [
+    {
+        "date": "2026-12-30",
+        "weekday": "周三",
+        "weather": "小雨",
+        "weather_code": 61,
+        "temp_max": 18.4,
+        "temp_min": 12.2,
+        "precip_prob": 75,
+        "wet": True,
+    },
+    {
+        "date": "2026-12-31",
+        "weekday": "周四",
+        "weather": "多云",
+        "temp_max": 21,
+        "temp_min": 14,
+        "precip_prob": 10,
+        "wet": False,
+    },
+]
+
+
+def test_normalize_weather_keeps_display_fields_and_fills_wet():
+    rows = travel.normalize_weather(WEATHER_ROWS, days=3)
+    assert len(rows) == 2
+    assert rows[0]["weather"] == "小雨" and rows[0]["wet"] is True
+    assert rows[0]["temp_max"] == 18.4 and rows[0]["temp_min"] == 12.2
+    assert rows[0]["precip_prob"] == 75
+    # wet 缺失时按天气文字判：含「雨」就是有降水
+    assert travel.normalize_weather([{"date": "2026-12-30", "weather": "中雨"}])[0]["wet"] is True
+    assert travel.normalize_weather([{"date": "2026-12-30", "weather": "晴"}])[0]["wet"] is False
+
+
+def test_normalize_weather_accepts_whole_get_weather_payload_and_caps_days():
+    """模型图省事把 get_weather 整份结果传进来也认；天数最多取 days 条。"""
+    rows = travel.normalize_weather({"forecast": WEATHER_ROWS}, days=1)
+    assert len(rows) == 1 and rows[0]["weather"] == "小雨"
+    # 模型偶尔传 JSON 字符串（工具结果被原样贴回来）
+    assert travel.normalize_weather(json.dumps(WEATHER_ROWS), days=2)[1]["weather"] == "多云"
+
+
+def test_normalize_weather_drops_garbage_without_inventing():
+    rows = travel.normalize_weather(
+        [
+            "不是对象",
+            {},
+            {"temp_max": 20},                     # 只有温度没有日期/天气 → 跳过
+            {"date": "2026-12-30", "weather": "晴", "temp_max": "hot", "temp_min": None,
+             "precip_prob": 999},
+        ],
+        days=3,
+    )
+    assert len(rows) == 1
+    # 非数字温度丢掉；超范围的降水概率夹到 100（不照抄 999%）
+    assert "temp_max" not in rows[0] and "temp_min" not in rows[0]
+    assert rows[0]["precip_prob"] == 100
+
+
+def test_build_plan_attaches_weather_only_when_given():
+    plain = travel.build_plan("茂名", 2, must_see=["仙人洞", "中国第一滩"])
+    assert "weather" not in plain
+    assert not any("天气预报" in note for note in plain["notes"])
+
+    planned = travel.build_plan("茂名", 2, must_see=["仙人洞", "中国第一滩"], weather=WEATHER_ROWS)
+    assert [row["weather"] for row in planned["weather"]] == ["小雨", "多云"]
+    assert planned["weather"][0]["wet"] is True and planned["weather"][1]["wet"] is False
+    assert any("天气预报" in note for note in planned["notes"])
+
+
+def test_plan_itinerary_tool_accepts_weather_and_shows_it(registry):
+    payload = _load(
+        registry.execute(
+            "plan_itinerary",
+            {
+                "destination": "茂名",
+                "days": 2,
+                "must_see": ["仙人洞", "中国第一滩", "露天矿生态公园"],
+                "day_themes": ["仙人洞探幽", "滨海踏浪"],
+                "weather": WEATHER_ROWS,
+            },
+        )
+    )
+    assert "error" not in payload
+    assert [row["weather"] for row in payload["weather"]] == ["小雨", "多云"]
+    assert payload["itinerary"][0]["theme"] == "仙人洞探幽"
+
+
+def test_plan_itinerary_schema_documents_weather(registry):
+    params = registry.get("plan_itinerary").parameters
+    assert "weather" in params["properties"]
+    assert "weather" not in params.get("required", [])
+    assert "forecast" in registry.get("plan_itinerary").description
+
+
+def test_prompt_keeps_reply_itinerary_and_route_on_the_same_places(registry):
+    """同一条回复的正文、行程、路线必须来自同一套地点（茂名仙人洞不一致的回归）。"""
+    from agent_harness.prompts import VACATION_SYSTEM_PROMPT
+
+    assert "**正文、行程、路线必须是同一套内容**" in VACATION_SYSTEM_PROMPT
+    assert "正文里写到的**每一个景点**都要放进" in VACATION_SYSTEM_PROMPT
+    assert "`unplaced`" in VACATION_SYSTEM_PROMPT
+    # 改行程必须重新调 plan_itinerary，不能只在正文里改口
+    assert "重新调用** `plan_itinerary`" in VACATION_SYSTEM_PROMPT
+    # 查过天气要把 forecast 传进 plan_itinerary(weather=...)
+    assert "`forecast` 数组原样传给 `plan_itinerary`" in VACATION_SYSTEM_PROMPT
+    # 路线与同一回复的行程逐点一致，并逐段传 depart_time
+    assert "路线必须与**同一回复**里的行程/正文一致" in VACATION_SYSTEM_PROMPT
+    assert "`depart_time`" in VACATION_SYSTEM_PROMPT
+    assert "`timing.must_leave_by`" in VACATION_SYSTEM_PROMPT
+    plan_desc = registry.get("plan_itinerary").description
+    assert "single source of truth for what the flow page shows" in plan_desc
+    assert "call this tool again with the new `must_see`" in plan_desc
+    route_desc = registry.get("plan_route").description
+    assert "same reply's itinerary" in route_desc
+    assert "never draw a different set of stops" in route_desc

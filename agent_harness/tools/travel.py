@@ -2751,6 +2751,73 @@ def resolve_pace(pace: str) -> str:
     return _PACE_ALIASES.get(_normalize_key(pace), "balanced")
 
 
+def _weather_number(value: Any, low: float, high: float) -> float | None:
+    """天气数值清洗：非数字/NaN 丢弃，超范围夹到边界（模型偶尔把 26 写成 260）。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return max(low, min(high, number))
+
+
+def normalize_weather(raw: Any, days: int = 3) -> list[dict[str, Any]]:
+    """把模型传来的天气整理成逐日列表（最多 ``days`` 条）。
+
+    接受三种写法，都是模型实际会传的：
+    - ``get_weather`` 返回的 ``forecast`` 数组（推荐）；
+    - 整份 ``get_weather`` 结果（带 ``forecast`` 键）；
+    - 单天的对象 / JSON 字符串。
+
+    只保留前端展示需要的字段；坏行直接跳过，不猜、不抛异常。
+    """
+    data = raw
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return []
+    if isinstance(data, dict):
+        if isinstance(data.get("forecast"), list):
+            data = data["forecast"]
+        else:
+            data = [data]
+    if not isinstance(data, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in data:
+        if len(out) >= max(int(days), 0):
+            break
+        if not isinstance(item, dict):
+            continue
+        weather = str(item.get("weather") or "").strip()[:24]
+        date = str(item.get("date") or "").strip()[:16]
+        if not weather and not date:
+            continue
+        row: dict[str, Any] = {}
+        if date:
+            row["date"] = date
+        weekday = str(item.get("weekday") or "").strip()[:8]
+        if weekday:
+            row["weekday"] = weekday
+        if weather:
+            row["weather"] = weather
+        for key, bounds in (("temp_max", (-80, 70)), ("temp_min", (-80, 70))):
+            number = _weather_number(item.get(key), *bounds)
+            if number is not None:
+                row[key] = int(number) if number.is_integer() else round(number, 1)
+        rain = _weather_number(item.get("precip_prob"), 0, 100)
+        if rain is not None:
+            row["precip_prob"] = int(round(rain))
+        if isinstance(item.get("wet"), bool):
+            row["wet"] = item["wet"]
+        elif weather:
+            row["wet"] = any(word in weather for word in ("雨", "雪", "雹"))
+        out.append(row)
+    return out
+
+
 def build_plan(
     destination: str,
     days: int,
@@ -2760,6 +2827,7 @@ def build_plan(
     arrive_minutes: int | None = None,
     depart_minutes: int | None = None,
     day_themes: list[str] | None = None,
+    weather: Any = None,
 ) -> dict[str, Any]:
     """行程编排的纯函数版本：把候选景点填进逐日时段槽位。
 
@@ -2883,6 +2951,13 @@ def build_plan(
         "notes": notes,
         "source": "local_planner",
     }
+    weather_rows = normalize_weather(weather, days)
+    if weather_rows:
+        result["weather"] = weather_rows
+        notes.append(
+            "已附上逐日天气预报（weather，来自 get_weather）：回答里要如实转述天气、"
+            "气温与降水概率，不要自己编；下雨天优先安排室内或调整户外顺序。"
+        )
     if transport:
         result["transport"] = transport
     return result
@@ -2897,9 +2972,17 @@ def build_plan(
         "interests and pace, and give each day a short distinctive title via `day_themes` "
         "(one per day, in order) instead of letting the theme repeat, and then refine the "
         "result in your final answer. "
+        "`must_see` is the single source of truth for what the flow page shows: every place "
+        "your reply says you will visit must be passed in `must_see` (in visit order), and "
+        "the reply must not name places that are not in it. If you change the plan (add / "
+        "drop / reorder stops), call this tool again with the new `must_see` instead of only "
+        "editing the reply text. "
         "IMPORTANT: if you already know the real arrival / departure time (from `search_train` "
         "or `flight_deals`), pass them as `arrive_time` / `depart_time` -- the tool then drops "
         "the day-1 / last-day segments that no longer fit and explains why in `cuts`. "
+        "If you checked the forecast with `get_weather`, pass its `forecast` rows as `weather` "
+        "(one per day, starting with day 1) -- the flow page then shows the forecast weather "
+        "under each day. "
         "Call it without them only when the traveller's transport is genuinely unknown. "
         "After presenting a concrete multi-stop itinerary when the user did not ask for "
         "a route, end your reply by asking once whether they want the daily route drawn "
@@ -2967,6 +3050,17 @@ def build_plan(
                     "before it are dropped. For a same-day round trip pass both."
                 ),
             },
+            "weather": {
+                "type": "array",
+                "description": (
+                    "per-day forecast copied from `get_weather`'s `forecast` rows, first row = "
+                    "day 1, one row per day; the flow page shows them under each day. Example: "
+                    '[{"date":"2026-12-30","weekday":"周三","weather":"小雨","temp_max":22,'
+                    '"temp_min":16,"precip_prob":70,"wet":true}]. Use the real get_weather '
+                    "result -- never invent weather."
+                ),
+                "items": {"type": "object"},
+            },
         },
         "required": ["destination", "days"],
     },
@@ -2980,6 +3074,7 @@ def plan_itinerary(
     arrive_time: str | None = None,
     depart_time: str | None = None,
     day_themes: list[str] | None = None,
+    weather: Any = None,
 ) -> str:
     """按天生成上午 / 下午 / 晚上的行程骨架（JSON 文本）。
 
@@ -3005,5 +3100,6 @@ def plan_itinerary(
         arrive_minutes=arrive_minutes,
         depart_minutes=depart_minutes,
         day_themes=day_themes,
+        weather=weather,
     )
     return json.dumps(result, ensure_ascii=False)
