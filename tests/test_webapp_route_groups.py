@@ -48,8 +48,11 @@ def test_overlay_renders_groups_with_title_before_segment_count():
     ov = _block("function routeOverlayHtml(", "function sumText(")
     assert "segGroups(segs)" in ov
     assert "groupHeadHtml(" in ov
-    # 第一组的头留在 sheet 顶层（也是拖拽把手），其余几组的头进 seg-list
-    assert "topHeads.join" in ov
+    # 所有组头（含第一组、跨城方案组）都在 seg-list 里，样式与游览路线组头完全一致；
+    # 抽屉顶部只剩拖拽把手与版本条，不再让第一组独占顶部当“总标题”
+    assert "topHeads" not in ov
+    assert "groupHeadHtml(segs, g.items, true" in ov
+    assert '<div class="seg-list">\' + cards' in ov
     head = _block("function groupHeadHtml(", "function segGroupTitle(")
     assert "route-title" in head and "route-count" in head
     assert 'data-gseg="' in head
@@ -76,9 +79,13 @@ def test_group_heading_styles():
     assert "#route-sheet .route-sum b.route-title" in CSS
     assert ".route-sum.route-group-head" in CSS
     assert ".route-sum span.route-tag" in CSS
+    # 第一组也在列表里，第一条虚线不要重复画
+    assert "#route-sheet .seg-list > .route-sum.route-group-head:first-child" in CSS
     # 摘要行改为可换行：标题独占一行，段数/按钮/详情在第二行
     block = CSS.split("#route-sheet .route-sum {", 1)[1].split("}", 1)[0]
     assert "flex-wrap: wrap" in block
+    # 组头不再兼任拖拽把手（都在可滚动的 .seg-list 里）
+    assert "cursor: grab" not in block
 
 
 def test_multi_plan_has_single_active_group_state():

@@ -371,7 +371,7 @@ def test_search_live_hotels_near_keeps_only_in_radius_and_sorts_by_distance(monk
     monkeypatch.setattr(
         live_price,
         "_near_candidate_hotels",
-        lambda *args, **kwargs: {"501": "近店", "504": "更近店", "502": "远店", "503": "无坐标店"},
+        lambda *args, **kwargs: ({"501": "近店", "504": "更近店", "502": "远店", "503": "无坐标店"}, []),
     )
     monkeypatch.setattr(live_price, "_fetch_hotel_html", lambda url: (HOTEL_HTML, url, "http_html"))
     named = {
@@ -417,7 +417,7 @@ def test_search_live_hotels_near_empty_does_not_fall_back_to_city_cheapest(monke
         "_resolve_near_anchor",
         lambda near, city: {"name": "测试乐园", "lat": 31.1000, "lng": 121.6000},
     )
-    monkeypatch.setattr(live_price, "_near_candidate_hotels", lambda *a, **k: {"502": "远店"})
+    monkeypatch.setattr(live_price, "_near_candidate_hotels", lambda *a, **k: ({"502": "远店"}, []))
     monkeypatch.setattr(live_price, "_fetch_hotel_html", lambda url: (HOTEL_HTML, url, "http_html"))
     monkeypatch.setattr(
         live_price,
@@ -468,11 +468,13 @@ def test_near_candidates_use_map_nearby_hotel_names_as_keyword_queries(monkeypat
 
     monkeypatch.setattr(maps, "search_nearby", fake_nearby)
     monkeypatch.setattr(live_price, "keyword_hotel_candidates", fake_hits)
-    got = live_price._near_candidate_hotels(
+    got, pois = live_price._near_candidate_hotels(
         "上海", 2, {"name": "上海迪士尼乐园", "lat": 31.144039, "lng": 121.660317},
         3000, "2026-12-25", "2026-12-27",
     )
     assert got == {"4687213": "玩具總動員酒店"}
+    # 没有坐标的地图结果不进 POI 名单（无法参与同名核验）
+    assert pois == []
     assert "上海迪士尼乐园" in seen["keywords"]
     assert "上海迪士尼度假区玩具总动员酒店" in seen["keywords"]
     assert seen["nearby_kwargs"]["radius"] == 3000
@@ -484,3 +486,51 @@ def test_hotel_cache_key_separates_near_and_radius():
     wider = live_price._hotel_cache_key("上海", "2026-12-25", "2026-12-27",
                                         near="上海迪士尼乐园", radius=8000)
     assert base != near and near != wider
+
+
+def test_parse_trip_hotels_converts_traditional_names_to_simplified():
+    """hk.trip.com 返回繁体店名（玩具總動員酒店），解析时统一转简体，不能原样透给用户。"""
+    assert live_price._to_simplified("玩具總動員酒店") == "玩具总动员酒店"
+    html = HOTEL_HTML.replace("测试酒店A", "測試酒店A").replace("测试酒店B", "玩具總動員酒店")
+    rows = live_price.parse_trip_hotels_html(html, limit=5)
+    assert [r["name"] for r in rows] == ["测试酒店A", "玩具总动员酒店", "测试酒店C"]
+
+
+def test_near_hotel_names_prefer_tencent_map_names(monkeypatch):
+    """带 near 时最终店名取腾讯地图同名 POI 的规范简体名；Trip.com 原名留在 platform_name。"""
+    from datetime import date
+
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+    monkeypatch.setattr(
+        live_price, "_resolve_near_anchor",
+        lambda near, city: {"name": "上海迪士尼乐园", "lat": 31.144039, "lng": 121.660317},
+    )
+    pois = [{
+        "name": "上海迪士尼度假区玩具总动员酒店", "poi_id": "poi-1", "city": "上海",
+        "location": {"lat": 31.14420, "lng": 121.66040},
+    }]
+    monkeypatch.setattr(
+        live_price, "_near_candidate_hotels",
+        lambda *a, **k: ({"4687213": "玩具總動員酒店"}, pois),
+    )
+    monkeypatch.setattr(live_price, "_fetch_hotel_html", lambda url: ("<html></html>", url, "http_html"))
+    monkeypatch.setattr(
+        live_price, "search_named_hotel_rows",
+        lambda *a, **k: ([{
+            "name": "玩具總動員酒店", "price_per_night_cny": 1990, "total_price_cny": 4218,
+            "hotel_id": "4687213", "booking_url": "u",
+            "location": {"lat": 31.14410, "lng": 121.66030},
+        }], "u"),
+    )
+    data = json.loads(
+        live_price.search_live_hotels("上海", "2026-12-25", "2026-12-27",
+                                      near="上海迪士尼乐园", radius=2000)
+    )
+    hotel = data["hotels"][0]
+    assert hotel["name"] == "上海迪士尼度假区玩具总动员酒店"
+    assert hotel["name_source"] == "tencent_map"
+    assert hotel["platform_name"] == "玩具总动员酒店"
+    assert hotel["poi_id"] == "poi-1"
+    # 页面按 CNY 展示：工具明确标注人民币，不需要再换算
+    assert data["currency"] == "CNY" and hotel["currency"] == "CNY"
+    assert "不需要再做汇率换算" in data["price_note"]

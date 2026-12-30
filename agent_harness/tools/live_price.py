@@ -174,6 +174,19 @@ def _clean_text(value: Any) -> str:
     return " ".join(str(value or "").replace("\xa0", " ").split())
 
 
+def _to_simplified(value: Any) -> str:
+    """Trip.com 的香港站（hk.trip.com）会把店名渲染成繁体（如「玩具總動員酒店」）。
+
+    页面请求虽然带了 ``locale=zh-CN``，站点仍按 ``zh-HK`` 返回繁体；这里统一转成简体，
+    带 near 时最终店名还会优先换成腾讯地图同名 POI 的规范名（见 ``_prefer_map_names``）。
+    没装 opencc 的旧环境退回原文，至少不报错。
+    """
+    text = _clean_text(value)
+    if text and _opencc_t2s is not None:
+        text = _opencc_t2s.convert(text)
+    return text
+
+
 def _now_iso() -> str:
     return datetime.now(_TZ_CN).isoformat(timespec="seconds")
 
@@ -1076,7 +1089,7 @@ def parse_trip_hotels_html(
         name_el = card.select_one(".hotelName")
         if name_el is None:
             continue
-        name = _clean_text(name_el.get_text(" ", strip=True))
+        name = _to_simplified(name_el.get_text(" ", strip=True))
         if not name:
             continue
         room_el = card.select_one(".room-price") or card.select_one(".room-right-versionb")
@@ -1207,12 +1220,13 @@ def _near_candidate_hotels(
     radius_m: int,
     checkin: str,
     checkout: str,
-) -> dict[str, str]:
-    """按景点/地标名联想 Trip.com 酒店条目，返回 {hotel_id: 单店搜索词}。
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """按景点/地标名联想 Trip.com 酒店条目，返回 ``({hotel_id: 单店搜索词}, 地图 POI 列表)``。
 
     Trip.com 对景点名的联想并不全（如「上海迪士尼乐园」漏了旁边的玩具总动员酒店），
-    所以再用地图周边查到的酒店店名补一轮联想；地图店名只当搜索线索，
-    最终返回的店名/价格/坐标仍全部来自 Trip.com 自己的页面，不与地图 POI 拼接。
+    所以再用地图周边查到的酒店店名补一轮联想；地图店名既当搜索线索，也留着给
+    ``_prefer_map_names`` 把最终店名换成腾讯地图的规范简体名（价格/坐标仍全部来自
+    Trip.com 自己的页面，不用地图的数据拼价格）。
     """
     from agent_harness.tools import map as maps
 
@@ -1232,12 +1246,15 @@ def _near_candidate_hotels(
         )
     except Exception:  # noqa: BLE001 —— 地图失败时只用景点名联想
         nearby = {}
+    pois: list[dict[str, Any]] = []
     for poi in (nearby.get("results") or [])[:10] if isinstance(nearby, dict) else []:
         if not isinstance(poi, dict):
             continue
         poi_name = _clean_text(poi.get("name"))
         if not poi_name:
             continue
+        if isinstance(poi.get("location"), dict):
+            pois.append(poi)
         queries.append(poi_name)
         if city_text and poi_name.startswith(city_text) and len(poi_name) > len(city_text):
             queries.append(poi_name[len(city_text):])
@@ -1245,7 +1262,7 @@ def _near_candidate_hotels(
     try:
         hits = keyword_hotel_candidates(city_id, queries, checkin, checkout)
     except Exception:  # noqa: BLE001 —— 关键词联想失败按没找到处理
-        return {}
+        return {}, pois
     candidates: dict[str, str] = {}
     for hit in hits:
         if hit.get("city_id") not in (None, city_id):
@@ -1256,7 +1273,60 @@ def _near_candidate_hotels(
         candidates[hid] = _clean_text(hit.get("keyword") or hit.get("query") or name)
         if len(candidates) >= 16:
             break
-    return candidates
+    return candidates, pois
+
+
+def _prefer_map_names(
+    rows: list[dict[str, Any]],
+    pois: list[dict[str, Any]],
+    city: str,
+) -> list[dict[str, Any]]:
+    """把附近酒店的最终店名换成腾讯地图同名 POI 的规范简体名。
+
+    Trip.com 香港站返回的是繁体或较长的写法（「玩具總動員酒店」），用户看到的页面
+    上酒店名应取地图那一套简体规范名。只有店名 + 坐标能核验为同一家（复用
+    ``hotel_match._evidence``）才替换；核验不上就保留已转简体的 Trip.com 店名，
+    绝不把别家店的名字安上来。原 Trip.com 店名留在 ``platform_name`` 里。
+    """
+    if not rows:
+        return rows
+    from agent_harness.tools import hotel_match, map as maps
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        trip_name = _to_simplified(item.get("platform_name") or item.get("name") or "")
+        item["platform_name"] = trip_name or _clean_text(item.get("name"))
+        item["name"] = trip_name
+        loc = item.get("location") or {}
+        best: tuple[float, dict[str, Any]] | None = None
+        if pois and loc:
+            for poi in pois:
+                try:
+                    reason = hotel_match._evidence(poi, item, city)
+                except Exception:  # noqa: BLE001 —— 单家 POI 比对失败不影响其他候选
+                    reason = None
+                if not reason:
+                    continue
+                p_loc = poi.get("location") or {}
+                try:
+                    dist = maps._haversine_meters(
+                        float(loc["lat"]), float(loc["lng"]),
+                        float(p_loc["lat"]), float(p_loc["lng"]),
+                    )
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if best is None or dist < best[0]:
+                    best = (dist, poi)
+        if best is not None:
+            item["name"] = _to_simplified(best[1].get("name") or trip_name)
+            item["name_source"] = "tencent_map"
+            if best[1].get("poi_id"):
+                item["poi_id"] = str(best[1]["poi_id"])
+        else:
+            item["name_source"] = "trip_com"
+        out.append(item)
+    return out
 
 
 def _near_named_hotel_rows(
@@ -1270,16 +1340,17 @@ def _near_named_hotel_rows(
     rooms: int,
     low: int,
     high: int,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
     """逐家打开单店页拿 Trip.com 本轮展示价，保留半径内、坐标可核验的有价酒店。
 
-    返回 ``(rows, candidate_count)``；每行带 ``distance_m``（直线距离，米）。
+    返回 ``(rows, candidate_count, map_pois)``；每行带 ``distance_m``（直线距离，米），
+    ``map_pois`` 供最终店名取腾讯地图规范名用。
     """
     from agent_harness.tools import _batch, map as maps
 
-    candidates = _near_candidate_hotels(city, city_id, anchor, radius_m, checkin, checkout)
+    candidates, pois = _near_candidate_hotels(city, city_id, anchor, radius_m, checkin, checkout)
     if not candidates:
-        return [], 0
+        return [], 0, pois
 
     def fetch_one(pair: tuple[str, str]) -> list[dict[str, Any]]:
         hid, word = pair
@@ -1307,7 +1378,7 @@ def _near_named_hotel_rows(
         return out
 
     rows = [row for group in _batch.collect(fetch_one, list(candidates.items()), 40) for row in group]
-    return rows, len(candidates)
+    return rows, len(candidates), pois
 
 
 @tool(
@@ -1316,7 +1387,9 @@ def _near_named_hotel_rows(
         "个人自用：读取 Trip.com 中文酒店公开搜索页的**当前展示价**。"
         "附近酒店只问位置/距离用 search_nearby；附近住宿要本店公开参考价用 search_nearby_prices。"
         "本工具在用户给出目的地城市、入住日期、离店日期（以及人数/房间数若有）时调用。"
-        "返回真实酒店名、页面每晚展示价、连住总价、免费取消信息、详情链接，"
+        "返回真实酒店名（已转简体；带 near 时优先取腾讯地图同名 POI 的规范店名，"
+        "`platform_name` 保留 Trip.com 原店名）、页面每晚展示价（人民币 CNY）、连住总价、"
+        "免费取消信息、详情链接，"
         "带 near 时还返回每家的 distance_m（到该点的直线距离，米）；"
         "默认按总价从低到高返回最多 5 家。`city` 可传常见中文城市名或 Trip.com 数字城市 ID；"
         "`checkin`/`checkout` 格式 YYYY-MM-DD；`adults` 默认 2、`rooms` 默认 1、`limit` 最多 5；"
@@ -1498,7 +1571,7 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
     if anchor is not None:
         from agent_harness.tools import map as maps
 
-        named_rows, named_candidates = _near_named_hotel_rows(
+        named_rows, named_candidates, nearby_pois = _near_named_hotel_rows(
             _clean_text(city),
             city_id,
             anchor,
@@ -1531,16 +1604,20 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
             item["distance_m"] = int(round(dist))
             item.pop("rank", None)
             kept[key] = item
-        ranked = sorted(
-            kept.values(),
-            key=lambda r: (
-                r["distance_m"],
-                r.get("total_price_cny")
-                if r.get("total_price_cny") is not None
-                else r.get("price_per_night_cny")
-                if r.get("price_per_night_cny") is not None
-                else 10**12,
+        ranked = _prefer_map_names(
+            sorted(
+                kept.values(),
+                key=lambda r: (
+                    r["distance_m"],
+                    r.get("total_price_cny")
+                    if r.get("total_price_cny") is not None
+                    else r.get("price_per_night_cny")
+                    if r.get("price_per_night_cny") is not None
+                    else 10**12,
+                ),
             ),
+            nearby_pois,
+            _clean_text(city),
         )
         rows = []
         for idx, row in enumerate(ranked[:lim], start=1):
@@ -1585,7 +1662,8 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
         "price_note": (
             "price_per_night_cny 是页面展示的房型售价（通常按 1 间房/1 晚展示），"
             f"total_price_cny 是 {nights} 晚、{room_count} 间房的页面总额（通常含税费，"
-            "见 total_includes_taxes）。价格随会员、优惠券、房态实时波动，最终以"
+            "见 total_includes_taxes）。页面按 CNY 展示（请求参数 curr=CNY），"
+            "所有价格已经是人民币，不需要再做汇率换算。价格随会员、优惠券、房态实时波动，最终以"
             "Trip.com 预订支付页为准；请同时告诉用户查询时间。"
         ),
         "note": (

@@ -192,7 +192,8 @@ def test_named_hotel_lookup_binds_unmatched_poi_with_coordinate_check(monkeypatc
     data = json.loads(hm.search_nearby_prices("景德镇", "29.286227,117.221811", "2026-12-29", "2026-12-31"))
     assert calls and calls[0][0] == 305
     first, second = data["results"]
-    assert first["quote"]["total_price_cny"] == 338 and first["quote"]["platform_name"] == "海友酒店(景德鎮陶溪川店)"
+    # platform_name 是给用户看的：Trip 返回的繁体店名统一转简体
+    assert first["quote"]["total_price_cny"] == 338 and first["quote"]["platform_name"] == "海友酒店(景德镇陶溪川店)"
     assert "quote" not in second and "reference_price" not in second
     # 店名相同但坐标对不上时仍不采信
     assert hm._evidence(poi, {"name": "海友酒店(景德鎮陶溪川店)",

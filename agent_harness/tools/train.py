@@ -623,7 +623,8 @@ def _query_prices(
         "Station names can be Chinese ('北京', '杭州东') or 3-letter 12306 codes ('BJP'). "
         "Set with_price=true when the user asks about cost or budget. "
         "The result includes a `booking_url` with the route and date pre-filled plus a "
-        "`booking_note` -- offer it to the user when they want to buy, and pass the "
+        "`booking_note` -- ALWAYS include this link whenever you mention any train code "
+        "from the result (not only when the user says they want to buy), and pass the "
         "'this tool does not sell tickets' disclaimer on."
     ),
     parameters={

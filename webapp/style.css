@@ -1072,12 +1072,14 @@ body.lb-open { overflow: hidden; }
 #route-sheet.dragging .grab { cursor: grabbing; }
 #route-sheet.dragging .grab::before { background: var(--brand); width: 56px; }
 /* 版本条：一次提问 = 一版，上一版/下一版在版本之间走。
-   常驻薄薄一行，超过一版才出现 —— 只有一版时这行字没有任何信息量。 */
+   常驻薄薄一行，超过一版才出现 —— 只有一版时这行字没有任何信息量。
+   它和顶部把手一起当拖拽区（组头/摘要都在下方可滚动列表里，不再兼任）。 */
 #route-sheet .ver-bar {
   flex: 0 0 auto; display: flex; align-items: center; justify-content: center;
   gap: 10px; padding: 0 14px 6px; font-size: 12px; color: var(--ink-2);
-  user-select: none;
+  user-select: none; cursor: grab; touch-action: none;
 }
+#route-sheet.dragging .ver-bar { cursor: grabbing; }
 #route-sheet .ver-bar button {
   width: 26px; height: 26px; padding: 0; border-radius: 8px;
   border: 1px solid var(--line); background: #fff; color: var(--ink-2);
@@ -1088,16 +1090,15 @@ body.lb-open { overflow: hidden; }
   border-color: var(--brand); color: var(--brand);
 }
 #route-sheet .ver-bar button:disabled { opacity: .32; cursor: default; }
-/* 摘要那一行也能拖 —— 20px 的把手太窄，实测很难一次抓住。
-   第一行是「起点 → 终点」全程标题（独占一行，放不下省略号截断），
-   第二行才是「N 段 · 查看全程 · 摘要」—— 与地图上多个方案分组时的每组标题一致。 */
+/* 摘要 / 组头那一行。所有方案组的头（含跨城方案组）都放在 .seg-list 里、用同一套
+   样式：第一行是「起点 → 终点」全程标题（独占一行），第二行是「N 段 · 查看全程 · 摘要」。
+   跨城方案与游览路线是互相独立的兄弟组，谁都不占抽屉顶部当总标题。 */
 #route-sheet .route-sum {
   flex: 0 0 auto; padding: 0 14px 8px;
   display: flex; align-items: center; justify-content: flex-start; flex-wrap: wrap;
   gap: 3px 8px;
-  cursor: grab; touch-action: none; user-select: none;
+  user-select: none;
 }
-#route-sheet.dragging .route-sum { cursor: grabbing; }
 #route-sheet .route-sum b { font-size: 14px; }
 /* 全程标题：起点 → 终点。一整行的主标题，比「N 段」醒目但不抢按钮 */
 #route-sheet .route-sum b.route-title {
@@ -1105,14 +1106,17 @@ body.lb-open { overflow: hidden; }
   font-size: 13px; font-weight: 650; color: var(--ink); line-height: 1.45;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/* 多方案（高铁 / 航班）时，第二组起放在 .seg-list 里当分组标题：
-   不再是拖拽把手，虚线隔开上一组的末段 */
+/* 方案组头（跨城方案 / 游览路线 / 多套班次）：都在列表里，虚线隔开上一组的末段。
+   有效宽度与组内的段卡一致：列表左右各 10px + 组头各 4px = 14px。 */
 #route-sheet .route-sum.route-group-head {
   padding: 12px 4px 4px; margin-top: 6px;
   border-top: 1px dashed var(--line);
   cursor: default;
 }
-#route-sheet.dragging .route-sum.route-group-head { cursor: grabbing; }
+/* 列表里第一组（不论是不是跨城方案）：上面没有别组，不要多一条虚线 */
+#route-sheet .seg-list > .route-sum.route-group-head:first-child {
+  padding-top: 4px; margin-top: 0; border-top: 0;
+}
 /* 右侧摘要自己吃掉剩余宽度：多了「查看全程」按钮后，窄屏上先省略号截断它 */
 #route-sheet .route-sum span {
   font-size: 11.5px; color: var(--muted);

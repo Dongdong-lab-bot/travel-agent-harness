@@ -239,7 +239,7 @@ def _bind(results, prices, city, *, details=None):
         poi["status"] = "已匹配"
         poi.pop("reference_price", None)
         poi["quote"] = {
-            "reason": reason, "platform_name": row["name"],
+            "reason": reason, "platform_name": live_price._to_simplified(row["name"]),
             "source": "Trip.com",
             "fetched_at": prices["fetched_at"], "currency": "CNY",
             "booking_url": row.get("booking_url") or prices.get("source_url"),
@@ -284,7 +284,7 @@ def _bind(results, prices, city, *, details=None):
         poi["status"] = "已找到同名参考价"
         ref = {
             "reason": "同名但坐标相距较远，可能是同品牌其他门店，仅供参考",
-            "platform_name": row["name"],
+            "platform_name": live_price._to_simplified(row["name"]),
             "source": "Trip.com",
             "fetched_at": prices["fetched_at"], "currency": "CNY",
             "booking_url": row.get("booking_url") or prices.get("source_url"),

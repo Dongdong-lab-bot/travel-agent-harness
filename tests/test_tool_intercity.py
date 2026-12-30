@@ -564,6 +564,28 @@ def test_tool_returns_json_and_drops_the_geometry(monkeypatch):
     assert "plan_route" in out["note"]
 
 
+def test_tool_rail_result_carries_12306_booking_link(monkeypatch):
+    """每个高铁方案都带 12306 订票链接（预填上车站/下车站/日期），正文提到车次就用它。"""
+    from urllib.parse import unquote
+
+    _stub_sources(monkeypatch, board=RAIL_BOARD, alight=RAIL_ALIGHT)
+    monkeypatch.setattr(
+        intercity, "_resolve_end",
+        lambda text: SHENZHEN if "世界" in text else BEIJING,
+    )
+    out = json.loads(intercity.plan_intercity(
+        "世界之窗", "故宫博物院", mode="rail", date="2026-11-22", plan="方案一：G79 深圳北出发",
+    ))
+    assert out["ok"] is True
+    url = unquote(out["booking_url"])
+    assert url.startswith(intercity.train.BOOKING_URL_BASE)
+    assert "fs=深圳北,IOQ" in url and "ts=北京西,BXP" in url and "date=2026-11-22" in url
+    assert "不售票" in out["booking_note"]
+    assert "booking_url" in out["note"]
+    # 航班方案是估算时刻，不拼订票链接
+    assert intercity._rail_booking_info({"mode": "flight", "option": {}}) == {}
+
+
 def test_tool_reports_bad_mode_without_crashing():
     out = json.loads(intercity.plan_intercity("深圳", "北京", mode="bike"))
     assert "unsupported mode" in out["error"]

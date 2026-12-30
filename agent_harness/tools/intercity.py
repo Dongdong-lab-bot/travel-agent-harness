@@ -1414,6 +1414,43 @@ def reset_cache() -> None:
         _place_cache.clear()
 
 
+def _rail_booking_info(result: dict[str, Any]) -> dict[str, str]:
+    """给铁路方案拼 12306 官方查询链接（预填上车站 / 下车站与乘车日期）。
+
+    直达取 ``option.from_station`` / ``to_station``；中转取第一段上车站与最后一段
+    下车站。站名解析不出电码时宁可省略链接，也不拼一个打不开的 URL。
+    """
+    if result.get("mode") != "rail":
+        return {}
+    option = result.get("option") or {}
+    legs = option.get("legs") if isinstance(option.get("legs"), list) else None
+    if legs and len(legs) >= 2:
+        from_name = str(legs[0].get("from_station") or "")
+        to_name = str(legs[-1].get("to_station") or "")
+    else:
+        from_name = str(option.get("from_station") or "")
+        to_name = str(option.get("to_station") or "")
+    date_text = str(result.get("date") or "")
+    if not from_name or not to_name or not date_text:
+        return {}
+    try:
+        index, error = train.load_station_index(build_session())
+        if error or not isinstance(index, dict):
+            return {}
+        from_code, from_std = train.resolve_station(
+            from_name, index["by_name"], index["by_code"]
+        )
+        to_code, to_std = train.resolve_station(
+            to_name, index["by_name"], index["by_code"]
+        )
+    except Exception:  # noqa: BLE001 —— 站名字典不可用不影响主流程，只是少一个链接
+        return {}
+    return {
+        "booking_url": train.train_booking_url(from_std, from_code, to_std, to_code, date_text),
+        "booking_note": train.BOOKING_NOTE,
+    }
+
+
 @tool(
     name="plan_intercity",
     description=(
@@ -1429,6 +1466,10 @@ def reset_cache() -> None:
         "`access`/`egress` (local transfer minutes) and `timing` with `must_leave_by` "
         "and `feasible`. If `timing.feasible` is false the user cannot catch that train "
         "on the same day -- say so plainly instead of pretending it works. "
+        "For rail it also carries `booking_url` (12306 official query page with "
+        "boarding/alighting stations and date pre-filled) and `booking_note` -- always "
+        "include `booking_url` in the reply whenever you mention a train code from this "
+        "result (each option when comparing several plans). "
         "`seat_type` (e.g. '二等座') restricts availability to that seat class; sold-out "
         "trains are skipped. The tool follows the ladder itself: direct train, then "
         "automatic same-station transfer (站内中转). If only a city transfer (市内中转, "
@@ -1598,8 +1639,10 @@ def plan_intercity(
     if plan_label:
         result["plan"] = plan_label
     if result.get("ok"):
+        result.update(_rail_booking_info(result))
         result["note"] = (
             f"{result.get('note', '')} 地图上的全程路线（含两端市内接驳）由路线页自动补齐；"
             "不要再用 plan_route 算这两座城市之间的距离。"
+            "只要在正文里向用户推荐了具体车次，就要把本条结果的 booking_url 一起给出。"
         )
     return json.dumps(result, ensure_ascii=False)

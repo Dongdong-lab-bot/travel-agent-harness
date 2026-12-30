@@ -121,11 +121,12 @@ def test_sheet_height_is_free_with_magnetic_snaps():
     assert 'sheet.dataset.snap = h <= SNAP_PEEK + 4 ? "peek" : "free"' in TABS
 
 
-def test_route_summary_is_also_a_drag_handle():
-    """20px 的横条把手太难抓，摘要那一行也一起当拖拽区。"""
+def test_top_handle_and_version_bar_are_drag_handles():
+    """顶部把手 + 版本条当拖拽区；组头/摘要都在可滚动列表里，不能再当把手。"""
     assert 'sheet.querySelector(".grab")' in TABS
-    assert 'sheet.querySelector(".route-sum")' in TABS
-    assert "cursor: grab" in CSS.split("#route-sheet .route-sum {", 1)[1].split("}", 1)[0]
+    assert 'sheet.querySelector(".ver-bar")' in TABS
+    assert 'sheet.querySelector(".route-sum")' not in TABS
+    assert "cursor: grab" in CSS.split("#route-sheet .ver-bar {", 1)[1].split("}", 1)[0]
 
 
 def test_pointer_capture_goes_to_the_sheet():

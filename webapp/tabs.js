@@ -2253,29 +2253,27 @@
         status;
     }
 
-    // 同一轮里既有高铁又有航班时，按方案分组：每组各自一个「起点 → 终点 · N 段
-    // · 查看全程」头 + 自己那几段（高铁：接驳 + 高铁 + 接驳；航班：接驳 + 航班 +
-    // 接驳）。以前两套方案的五花八门段全串在一个列表里，根本分不清哪几段是一趟。
+    // 同一轮里既有跨城方案又有游览路线（或高铁 vs 航班、多套备选）时，按方案分组：
+    // 每组各自一个「起点 → 终点 · N 段 · 查看全程」头 + 自己那几段。
+    // 所有组头都放进 .seg-list，样式完全一致：跨城方案和游览路线是互相独立的兄弟组，
+    // 不能再让第一组（往往是跨城方案）独占抽屉顶部当"总标题"，那会被看成
+    // 游览路线隶属于跨城方案。抽屉顶部只留拖拽把手与版本条。
     var groups = segGroups(segs);
-    var topHeads = [];
     var cards = "";
     if (groups) {
-      groups.forEach(function (g, gi) {
-        var head = groupHeadHtml(segs, g.items, gi > 0, g.key, g.tag);
-        if (gi === 0) topHeads.push(head);
-        else cards += head;
+      groups.forEach(function (g) {
+        cards += groupHeadHtml(segs, g.items, true, g.key, g.tag);
         g.items.forEach(function (i) { cards += segCardHtml(segs[i], i); });
       });
     } else {
       var onlyKey = segs.length ? (segs[0].planKey || "") : "";
       var onlyTag = segs.length ? (segs[0].planLabel || "") : "";
-      topHeads.push(groupHeadHtml(segs, segs.map(function (_, i) { return i; }), false, onlyKey, onlyTag));
-      cards = segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
+      cards = groupHeadHtml(segs, segs.map(function (_, i) { return i; }), true, onlyKey, onlyTag) +
+        segs.map(function (s, i) { return segCardHtml(s, i); }).join("");
     }
 
     return bar +
       '<div id="route-sheet" data-snap="half"><div class="grab"></div>' + verBarHtml() +
-      topHeads.join("") +
       '<div class="seg-list">' + cards + "</div></div>" +
       status;
   }
@@ -2375,10 +2373,11 @@
   /** 一组路线的头：起点 → 终点、方案角标（车次/中转/标签）、N 段、「查看全程」、
    *  市内/跨城摘要。
    *
-   *  第一组的头留在 sheet 顶层（同时是抽屉拖拽把手）；`inner` 为真时是后面
-   *  几组的头，放进 `.seg-list` 里跟着列表滚，`data-gseg` 记着这组段的下标
-   *  —— 切方案时摘要要按组重算（见 syncOption）；`data-gkey` 记组 key，
-   *  点「查看全程」/选段时据此同步地图与卡片的选中态。 */
+   *  所有组头（包括第一组、跨城方案组）都放在 `.seg-list` 里，用同一套
+   *  `.route-group-head` 样式（`inner` 保留是为了兼容调用方，实际恒为 true）。
+   *  顶部只剩 `.grab` 把手与版本条，跨城方案与游览路线是互相独立的兄弟组。
+   *  `data-gseg` 记着这组段的下标——切方案时摘要要按组重算（见 syncOption）；
+   *  `data-gkey` 记组 key，点「查看全程」/选段时据此同步地图与卡片的选中态。 */
   function groupHeadHtml(segs, indices, inner, gkey, gtag) {
     var group = indices.map(function (i) { return segs[i]; }).filter(Boolean);
     if (!group.length) return "";
@@ -3228,8 +3227,9 @@
     // passive 让浏览器不因为"可能 preventDefault"而等主线程。
     sheet.addEventListener("wheel", function (e) { e.stopPropagation(); }, { passive: true });
 
-    // 拖拽区：把手 + 摘要行（两处都试，哪个存在绑哪个）
-    var handles = [sheet.querySelector(".grab"), sheet.querySelector(".route-sum")]
+    // 拖拽区：顶部把手 + 版本条（摘要/组头都进了可滚动的 .seg-list，不能再当把手，
+    // 否则按住组头想拖抽屉会与列表滚动打架）。两处都试，哪个存在绑哪个。
+    var handles = [sheet.querySelector(".grab"), sheet.querySelector(".ver-bar")]
       .filter(Boolean);
     if (!handles.length) return;
 
