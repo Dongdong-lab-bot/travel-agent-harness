@@ -145,27 +145,32 @@ const sandbox = {
 };
 vm.runInNewContext(code, sandbox);
 const Tabs = sandbox.window.Tabs;
+const pkRes = payload.planKeys ? Tabs.assignPlanKeys(payload.planKeys) : null;
 const out = {
   groups: Tabs.segGroups(payload.segs),
   titles: (payload.titles || []).map(function (g) { return Tabs.segGroupTitle(g); }),
   chains: payload.chains ? Tabs.splitChains(payload.chains) : null,
   planInfo: payload.planInfo ? Tabs.planGroupInfo(payload.planInfo) : null,
-  planKeys: payload.planKeys
-    ? Tabs.assignPlanKeys(payload.planKeys).map(function (s) { return s.planKey; })
+  planKeys: pkRes ? pkRes.map(function (s) { return s.planKey; }) : null,
+  afterGroups: pkRes ? (Tabs.segGroups(pkRes) || []) : null,
+  dupDrop: payload.dupCase
+    ? Tabs.dropDuplicatedDerived(payload.dupCase.parts, payload.dupCase.city, payload.dupCase.planKey)
+        .map(function (p) { return p.key; })
     : null,
 };
 process.stdout.write(JSON.stringify(out));
 """
 
 
-def _run(segs=None, titles=None, chains=None, plan_info=None, plan_keys=None) -> dict:
+def _run(segs=None, titles=None, chains=None, plan_info=None, plan_keys=None,
+         dup_case=None) -> dict:
     env = dict(os.environ, TABS_PATH=str(ROOT / "webapp" / "tabs.js"))
     proc = subprocess.run(
         [NODE, "-e", _NODE_DRIVER],
         input=json.dumps({
             "segs": segs or [], "titles": titles or [],
             "chains": chains or [], "planInfo": plan_info or [],
-            "planKeys": plan_keys or [],
+            "planKeys": plan_keys or [], "dupCase": dup_case,
         }),
         capture_output=True,
         text=True,
@@ -197,6 +202,10 @@ _PT = {
     "景点B": (22.65, 114.15),
     "景点C": (22.58, 114.02),
     "景点D": (22.62, 113.95),
+    "上海虹桥站": (31.194, 121.321),
+    "迪士尼乐园": (31.144, 121.660),
+    "迪士尼小镇": (31.143, 121.667),
+    "上海市": (31.230, 121.474),
 }
 
 
@@ -425,3 +434,75 @@ def test_assign_plan_keys_merges_a_city_access_leg_into_the_only_matching_cross_
     b["planStationTo"] = "遵义站"
     keys = _run(plan_keys=[acc, a, b])["planKeys"]
     assert keys == ["x:artA", "x:artA", "x:artB"]
+
+
+@pytestmark_node
+def test_labeled_single_access_leg_is_added_to_cross_plans_not_a_tour_group():
+    """单景点实测（2026-12-30）：模型给「到达站→景点」这一段打上「游览：…」单段标签。
+    它只是跨城出站接驳，不算一套游览路线：并进到达同一站的每套前往方案，
+    两套前往方案各接一份，跨城组与游览组不再多出一组。"""
+    def cross(art, label):
+        s = _seg("ride", "rail", "cross", "", "rail", "深圳北站", "上海虹桥站", label, label)
+        s["artId"] = art
+        s["planStationFrom"] = "深圳北站"
+        s["planStationTo"] = "上海虹桥站"
+        return s
+
+    r1 = cross("artA", "前往一：G270 深圳北出发")
+    r2 = cross("artB", "前往二：T2790 深圳出发")
+    leg = _seg("leg", "transit", "city", "", "", "上海虹桥站", "迪士尼乐园",
+               "游览：迪士尼乐园两天一晚", "游览：迪士尼乐园两天一晚")
+    res = _run(plan_keys=[r1, r2, leg])
+    assert res["planKeys"] == [
+        "plan:rail:前往一：G270 深圳北出发",
+        "plan:rail:前往二：T2790 深圳出发",
+        "plan:rail:前往一：G270 深圳北出发",
+        "plan:rail:前往二：T2790 深圳出发",
+    ]
+    got = res["afterGroups"]
+    assert len(got) == 2
+    assert [g["items"] for g in got] == [[0, 2], [1, 3]]
+    assert got[0]["label"].startswith("前往一")
+    assert got[1]["label"].startswith("前往二")
+    assert all("游览" not in g["label"] for g in got)
+
+
+@pytestmark_node
+def test_labeled_single_city_leg_away_from_station_keeps_its_own_plan_key():
+    """标签单段的两端接不上任何跨城方案的上下车站时，仍保留自己的方案组。"""
+    r1 = _seg("ride", "rail", "cross", "", "rail", "深圳北站", "上海虹桥站",
+              "前往一：G270 深圳北出发", "前往一：G270 深圳北出发")
+    r1["artId"] = "artA"
+    r1["planStationFrom"] = "深圳北站"
+    r1["planStationTo"] = "上海虹桥站"
+    leg = _seg("leg", "transit", "city", "", "", "迪士尼乐园", "迪士尼小镇",
+               "游览：小镇散步", "游览：小镇散步")
+    res = _run(plan_keys=[r1, leg])
+    assert res["planKeys"] == [
+        "plan:rail:前往一：G270 深圳北出发",
+        "plan:transit:游览：小镇散步",
+    ]
+
+
+@pytestmark_node
+def test_expand_cross_drops_derived_egress_when_access_leg_was_merged():
+    """跨城展开成 接驳+车次+出站接驳 时，若同起终点的进入站接驳已并入本方案，
+    派生出来的出站接驳不再重复出卡（保留模型 plan_route 那一段）。"""
+    pk = "plan:rail:前往一：G270 深圳北出发"
+    parts = [
+        {"key": "acc", "derived": True, "scope": "city", "planKey": pk,
+         "from": _pt("深圳北站"), "to": _pt("上海虹桥站")},
+        {"key": "ride", "derived": False, "scope": "cross", "planKey": pk,
+         "from": _pt("上海虹桥站"), "to": _pt("上海虹桥站")},
+        {"key": "egr", "derived": True, "scope": "city", "planKey": pk,
+         "from": _pt("上海虹桥站"), "to": _pt("迪士尼乐园")},
+    ]
+    city = [{"key": "leg", "derived": False, "scope": "city", "planKey": pk,
+             "from": _pt("上海虹桥站"), "to": _pt("迪士尼乐园")}]
+    got = _run(dup_case={"parts": parts, "city": city, "planKey": pk})
+    assert got["dupDrop"] == ["acc", "ride"]
+    # 起终点不同的出站接驳（或别的方案）不受影响
+    other = [{"key": "leg", "derived": False, "scope": "city", "planKey": "other",
+              "from": _pt("上海虹桥站"), "to": _pt("迪士尼乐园")}]
+    assert _run(dup_case={"parts": parts, "city": other, "planKey": pk})["dupDrop"] == \
+        ["acc", "ride", "egr"]

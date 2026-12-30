@@ -1253,9 +1253,24 @@
    *     出发站/到达站，就并入那个方案。 */
   function assignPlanKeys(segs) {
     if (!segs || !segs.length) return segs;
+    // 显式 `plan` 标签先按「交通方式 + 标签」分组：多段链 = 一套游览路线；
+    // 带标签的跨城段本身就是一套前往方案；但带标签的**单段市内接驳**
+    // （模型把「到达站→景点」起名成「游览：…」）先押后，等跨城方案建好后
+    // 并进对应的前往方案，不冒充一套游览路线。
+    var labelCount = {};
     segs.forEach(function (s) {
       var lbl = s.planLabel || "";
-      if (lbl) { s.planKey = "plan:" + (s.mode || "") + ":" + lbl; return; }
+      if (!lbl) return;
+      s._labelKey = "plan:" + (s.mode || "") + ":" + lbl;
+      labelCount[s._labelKey] = (labelCount[s._labelKey] || 0) + 1;
+    });
+    segs.forEach(function (s) {
+      var lbl = s.planLabel || "";
+      if (lbl) {
+        var defer = s.scope === "city" && s._chain == null && labelCount[s._labelKey] === 1;
+        s.planKey = defer ? "" : s._labelKey;
+        return;
+      }
       if (s.scope === "cross") { s.planKey = "x:" + (s.artId || s.key); return; }
       if (s._chain != null) { s.planKey = "c:" + s._chain; return; }
       s.planKey = "";
@@ -1276,13 +1291,31 @@
       }
     });
 
-    // 进站 / 出站市内段按站名归到唯一的跨城方案下（唯一命中才并）。
+    // 进站 / 出站市内段按站名归到跨城方案下（唯一命中才并）。
+    // 跨城方案表带上带标签的跨城段（两套前往方案各自有标签，到达站在 planStationTo）。
     var crossPlans = {};
-    crossSegs.forEach(function (s) {
+    segs.forEach(function (s) {
+      if (s.scope !== "cross" || !s.planKey) return;
       (crossPlans[s.planKey] = crossPlans[s.planKey] || []).push(s);
     });
     var planKeys = Object.keys(crossPlans);
-    if (!planKeys.length) return segs;
+    var deferred = segs.filter(function (s) {
+      return s.scope === "city" && s.planLabel && s.planKey === "" && s._chain == null;
+    });
+    if (!planKeys.length) {
+      deferred.forEach(function (s) { s.planKey = s._labelKey; });
+      return segs;
+    }
+    function hitsFor(s) {
+      return planKeys.filter(function (pk) {
+        return crossPlans[pk].some(function (x) {
+          var stFrom = stationKey(x.planStationFrom || "");
+          var stTo = stationKey(x.planStationTo || "");
+          return (stFrom && stationKey(s.to && s.to.name) === stFrom) ||
+                 (stTo && stationKey(s.from && s.from.name) === stTo);
+        });
+      });
+    }
     var chains = {};
     segs.forEach(function (s) {
       if (s.scope !== "city" || s._chain == null || s.planLabel) return;
@@ -1294,21 +1327,38 @@
       // 即使从到达站出发也要单独成组（跨城方案与游览路线分开）。
       if (items.length !== 1) return;
       var head = items[0];
-      var tail = items[items.length - 1];
-      if (!head || !tail) return;
-      var hits = planKeys.filter(function (pk) {
-        return crossPlans[pk].some(function (x) {
-          var stFrom = stationKey(x.planStationFrom || "");
-          var stTo = stationKey(x.planStationTo || "");
-          return (stFrom && stationKey(tail.to && tail.to.name) === stFrom) ||
-                 (stTo && stationKey(head.from && head.from.name) === stTo);
-        });
-      });
-      if (hits.length === 1) {
-        items.forEach(function (s) { s.planKey = hits[0]; });
-      }
+      var hits = hitsFor(head);
+      if (hits.length === 1) head.planKey = hits[0];
     });
-    return segs;
+    // 带标签的单段接驳（典型：单景点时模型把 到达站→景点 起名「游览：…」）：
+    // 只要首尾对上某个跨城方案的上/下车站就并进跨城方案，清掉「游览」标签；
+    // 多套前往方案到同一站时每套都接上（复制该段），每套都是完整的门到门。
+    var extra = [];
+    deferred.forEach(function (s) {
+      var hits = hitsFor(s);
+      if (!hits.length) { s.planKey = s._labelKey; return; }
+      function absorb(seg, pk) {
+        seg.planKey = pk;
+        seg.planLabel = "";
+        seg.planTag = "";
+      }
+      absorb(s, hits[0]);
+      hits.slice(1).forEach(function (pk) {
+        var cp = {};
+        Object.keys(s).forEach(function (k) { cp[k] = s[k]; });
+        cp.planKey = pk;
+        cp.key = String(s.key || "") + "|" + pk;
+        absorb(cp, pk);
+        extra.push({ after: s, seg: cp });
+      });
+    });
+    if (!extra.length) return segs;
+    var withClones = [];
+    segs.forEach(function (s) {
+      withClones.push(s);
+      extra.forEach(function (e) { if (e.after === s) withClones.push(e.seg); });
+    });
+    return withClones;
   }
 
   /** 一段公交的几套走法：第一套取自顶层（主方案），其余来自 `alternatives`。
@@ -1863,13 +1913,28 @@
     return -1;
   }
 
+  /** 拆出来的派生接驳（derived）与已并入同一跨城方案的单段接驳同起终点时丢掉：
+   *  保留模型 plan_route 那一段（带真实路线明细），同一次接驳只出一张卡。 */
+  function dropDuplicatedDerived(parts, citySegs, planKey) {
+    return (parts || []).filter(function (p) {
+      if (!p || !p.derived) return true;
+      return !(citySegs || []).some(function (c) {
+        return c && !c.derived && c.scope === "city" && c.planKey === planKey &&
+          samePlace(c.from, p.from) && samePlace(c.to, p.to);
+      });
+    });
+  }
+
   /** 有 trip 就展开、没有就原样放回（首帧 / 取不到班次时的兜底）。 */
   function expandCross(segs) {
     var out = [];
+    var citySegs = segs.filter(function (s) {
+      return s && s.scope === "city" && !s.derived;
+    });
     segs.forEach(function (s) {
       if (s.scope !== "cross") { out.push(s); return; }
       var parts = splitCrossSeg(s, crossTrips[s.artId]);
-      if (parts) out = out.concat(parts);
+      if (parts) out = out.concat(dropDuplicatedDerived(parts, citySegs, s.planKey));
       else out.push(s);
     });
     return out;
@@ -3941,6 +4006,8 @@
     planGroupInfo: planGroupInfo,
     splitChains: splitChains,
     assignPlanKeys: assignPlanKeys,
+    expandCross: expandCross,
+    dropDuplicatedDerived: dropDuplicatedDerived,
     splitCrossSeg: splitCrossSeg,
     crossRideIndex: crossRideIndex,
     // 路线卡片时间行 / 流程页天气（tests/test_webapp_flow_weather_time.py）
