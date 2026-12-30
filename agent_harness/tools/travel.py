@@ -676,13 +676,57 @@ def resolve_level(level: str) -> tuple[str, float, bool]:
     return "comfort", LEVEL_FACTORS["comfort"], False
 
 
+def _money_num(value: Any) -> float | None:
+    """把 ``￥538.5`` / ``1,200`` / ``468`` 解析成正数金额。
+
+    解析不出或不是正数时返回 ``None`` —— 宁可不用这个建议价，也不能把
+    0 元或异常值写进预算。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        text = (
+            value.strip()
+            .replace("\uffe5", "")
+            .replace("\u00a5", "")
+            .replace(",", "")
+            .replace(" ", "")
+        )
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _fmt_money(value: float) -> str:
+    text = f"{round(float(value), 2):.2f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
 def estimate_cost(
     destination: str,
     days: int,
     travelers: int,
     level: str = "comfort",
+    *,
+    hotel_nightly: Any = None,
+    hotel_name: str = "",
+    transport_price: Any = None,
+    transport_label: str = "",
 ) -> dict[str, Any]:
-    """预算估算的纯函数版本（便于单测，也便于将来被别处复用）。"""
+    """预算估算的纯函数版本（便于单测，也便于将来被别处复用）。
+
+    ``hotel_nightly`` / ``transport_price`` 是**可选的真实建议价**（同类建议多个时
+    只传第一条）：给了就用它们替换「住宿」「往返交通」两项并重算合计，同时在
+    ``adjustments`` 里写清依据；不给就照本地单价表估算。
+    """
     days = max(int(days), 1)
     travelers = max(int(travelers), 1)
     nights = max(days - 1, 1)
@@ -705,13 +749,61 @@ def estimate_cost(
         "tickets": round(tickets),
         "intercity_roundtrip": round(intercity),
     }
+
+    adjustments: list[dict[str, Any]] = []
+    h_price = _money_num(hotel_nightly)
+    if h_price is not None:
+        new_lodging = round(h_price * rooms * nights)
+        name = str(hotel_name or "").strip()
+        basis = (
+            f"按第一条建议酒店{('「' + name + '」') if name else ''}"
+            f" ￥{_fmt_money(h_price)}/晚 × {rooms} 间 × {nights} 晚"
+        )
+        adjustments.append(
+            {
+                "key": "lodging",
+                "label": "住宿",
+                "from": breakdown["lodging"],
+                "to": new_lodging,
+                "basis": basis,
+                "source": "suggestion",
+            }
+        )
+        breakdown["lodging"] = new_lodging
+    t_price = _money_num(transport_price)
+    if t_price is not None:
+        new_intercity = round(t_price * travelers * 2)
+        label_txt = str(transport_label or "").strip()
+        basis = (
+            f"按第一条建议班次{('「' + label_txt + '」') if label_txt else ''}"
+            f" ￥{_fmt_money(t_price)}/人 × {travelers} 人 × 2（往返）"
+        )
+        adjustments.append(
+            {
+                "key": "intercity_roundtrip",
+                "label": "往返交通",
+                "from": breakdown["intercity_roundtrip"],
+                "to": new_intercity,
+                "basis": basis,
+                "source": "suggestion",
+            }
+        )
+        breakdown["intercity_roundtrip"] = new_intercity
+
     total = sum(breakdown.values())
 
-    notes = [
-        f"住宿按 {rooms} 间房 x {nights} 晚估算（2 人一间）。",
-        f"往返大交通按每人 {int(costs['intercity_roundtrip'])} 元估算，不随档位变化。",
-        "单价为量级参考，节假日与旺季会明显上浮；建议再用 search 核对当地实际价格。",
-    ]
+    notes: list[str] = []
+    if h_price is None:
+        notes.append(f"住宿按 {rooms} 间房 x {nights} 晚估算（2 人一间）。")
+    if t_price is None:
+        notes.append(f"往返大交通按每人 {int(costs['intercity_roundtrip'])} 元估算，不随档位变化。")
+    for adj in adjustments:
+        notes.append(
+            f"{adj['label']}已按第一条建议更新：原估算 ￥{adj['from']} → ￥{adj['to']}。"
+        )
+    notes.append(
+        "单价为量级参考，节假日与旺季会明显上浮；建议再用 search 核对当地实际价格。"
+    )
     if not matched:
         notes.insert(
             0,
@@ -742,6 +834,7 @@ def estimate_cost(
         "breakdown": breakdown,
         "total": total,
         "per_person": round(total / travelers),
+        "adjustments": adjustments,
         "notes": notes,
         "source": "local_estimate",
     }
@@ -753,6 +846,10 @@ def estimate_cost(
         "Estimate the cost of a trip from a built-in price table. "
         "Returns a breakdown (lodging / meals / local transit / tickets / travel) plus a total. "
         "Use it for any budget question, then adjust the result with real prices you found online. "
+        "If you already have suggested hotels or trains/flights, pass the FIRST suggestion's real "
+        "price (hotel_nightly = CNY per room per night; transport_price = one-way CNY per person) "
+        "so the lodging / round-trip transport lines use real prices (multiple suggestions: "
+        "only pass the first one). "
         "Levels: 'economy', 'comfort' (default), 'luxury'."
     ),
     parameters={
@@ -782,6 +879,30 @@ def estimate_cost(
                 "enum": ["economy", "comfort", "luxury"],
                 "default": "comfort",
             },
+            "hotel_nightly": {
+                "type": "number",
+                "minimum": 0,
+                "description": (
+                    "optional real price of the FIRST suggested hotel in CNY per room per "
+                    "night; lodging becomes price x rooms x nights"
+                ),
+            },
+            "hotel_name": {
+                "type": "string",
+                "description": "optional name of that suggested hotel (for the budget note)",
+            },
+            "transport_price": {
+                "type": "number",
+                "minimum": 0,
+                "description": (
+                    "optional real one-way ticket price per person (CNY) of the FIRST suggested "
+                    "train/flight; round-trip transport becomes price x travelers x 2"
+                ),
+            },
+            "transport_label": {
+                "type": "string",
+                "description": "optional label of that suggested train/flight, e.g. 'G2930 二等座'",
+            },
         },
         "required": ["destination", "days", "travelers"],
     },
@@ -791,6 +912,10 @@ def estimate_budget(
     days: int = 3,
     travelers: int = 2,
     level: str = "comfort",
+    hotel_nightly: Any = None,
+    hotel_name: str = "",
+    transport_price: Any = None,
+    transport_label: str = "",
 ) -> str:
     """按目的地 / 天数 / 人数 / 档位估算花费（JSON 文本）。"""
     if not isinstance(destination, str) or not destination.strip():
@@ -799,7 +924,16 @@ def estimate_budget(
     days = _clamp(days, 1, 30, 3)
     travelers = _clamp(travelers, 1, 30, 2)
 
-    result = estimate_cost(destination.strip(), days, travelers, level)
+    result = estimate_cost(
+        destination.strip(),
+        days,
+        travelers,
+        level,
+        hotel_nightly=hotel_nightly,
+        hotel_name=hotel_name,
+        transport_price=transport_price,
+        transport_label=transport_label,
+    )
     return json.dumps(result, ensure_ascii=False)
 
 

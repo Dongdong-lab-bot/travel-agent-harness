@@ -796,6 +796,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         - ``route_versions``：同 ``/route_versions`` 的 items；
         - ``itinerary_versions``：同 ``/itinerary_versions`` 的 items；
         - ``stay_versions``：同 ``/stay_versions`` 的 items；
+        - ``budget_versions``：同 ``/budget_versions`` 的 items；
         - ``artifacts.list``：元数据列表（右侧"有内容"的小圆点用）；
         - ``artifacts.latest``：非 route/photos/lodging 的各 kind 最新一条完整产物；
         - ``artifacts.photos``：最多 12 条 photos 完整产物（聊天区图带 + 相册共用）；
@@ -818,6 +819,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         versions = store.list_route_versions(uid, conversation_id)
         plan_versions = store.list_itinerary_versions(uid, conversation_id)
         stay_vers = store.list_stay_versions(uid, conversation_id)
+        budget_vers = store.list_budget_versions(uid, conversation_id)
 
         items = store.list_artifacts(uid, conversation_id)
         # 每种只取最新一条的完整内容：一堆历史行程全拉下来既慢又没用
@@ -859,6 +861,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             lodgings_meta = group[-_OPENING_MAX_ROUTE_ARTS:][::-1]
 
         latest_plan_id = plan_versions[-1]["artifact_id"] if plan_versions else ""
+        latest_budget_id = budget_vers[-1]["artifact_id"] if budget_vers else ""
         wanted = (
             [a["id"] for a in latest_meta.values()]
             + [a["id"] for a in photo_meta]
@@ -866,6 +869,7 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
             + [a["id"] for a in trains_meta]
             + [a["id"] for a in lodgings_meta]
             + ([latest_plan_id] if latest_plan_id else [])
+            + ([latest_budget_id] if latest_budget_id else [])
         )
         full = store.get_artifacts_many(uid, wanted)
         latest_payload = {
@@ -876,12 +880,16 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         # 行程同样按块单独查：默认列表 50 条所有 kind 共用，图一多会把最新行程挤出
         if latest_plan_id and latest_plan_id in full:
             latest_payload["itinerary"] = full[latest_plan_id]
+        # 预算同理：顺带图一多时用版本表最后一条兜底，保证预算页有最新一版
+        if latest_budget_id and latest_budget_id in full:
+            latest_payload["budget"] = full[latest_budget_id]
 
         return {
             "conversation": conv,
             "route_versions": versions,
             "itinerary_versions": plan_versions,
             "stay_versions": stay_vers,
+            "budget_versions": budget_vers,
             "artifacts": {
                 "list": items,
                 "latest": latest_payload,
@@ -1087,6 +1095,20 @@ def create_app(config: AppConfig | None = None) -> FastAPI:
         if not store.get_conversation(uid, conversation_id):
             raise HTTPException(status_code=404, detail="not_found")
         items = store.list_itinerary_versions(uid, conversation_id)
+        return {"items": items, "total": len(items)}
+
+    @app.get("/api/conversations/{conversation_id}/budget_versions")
+    async def budget_versions(
+        conversation_id: str, uid: str = Depends(user_id)
+    ) -> dict[str, Any]:
+        """这条会话算过几版预算：一条助手回复 = 一版，按发生顺序从 1 编号。
+
+        只给元数据（``message_id`` / ``artifact_id`` / ``no`` / ``total`` / ``at``）。
+        具体那一版走 ``GET /api/artifacts/{artifact_id}`` —— 预算正文按需单条取。
+        """
+        if not store.get_conversation(uid, conversation_id):
+            raise HTTPException(status_code=404, detail="not_found")
+        items = store.list_budget_versions(uid, conversation_id)
         return {"items": items, "total": len(items)}
 
     @app.get("/api/artifacts/{artifact_id}")

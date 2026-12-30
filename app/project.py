@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -21,6 +22,7 @@ from urllib.parse import urlparse
 __all__ = [
     "TOOL_KIND",
     "artifact_from_tool",
+    "apply_budget_suggestions",
     "citations_from_tool",
     "RunAccumulator",
     "MAX_CITATIONS",
@@ -37,6 +39,10 @@ TOOL_KIND = {
     "estimate_budget": "budget",
     "search_hotels": "stays",
     "find_stay": "stays",
+    # 实时酒店/航班公开页结果同样进产物：住宿页要显示推荐酒店，预算才能按
+    # 第一条建议酒店更新住宿金额。
+    "search_live_hotels": "stays",
+    "search_live_flights": "flights",
     # 附近住宿表格：搜索结果和报价结果都进「住宿」选项卡
     "search_nearby": "lodging",
     "search_nearby_prices": "lodging",
@@ -182,6 +188,23 @@ def artifact_from_tool(
             )
         ):
             return None
+    if tool in ("search_hotels", "search_live_hotels"):
+        # 报错或没查到酒店不落产物：否则住宿页/预算会拿到空表
+        if (
+            not isinstance(payload, dict)
+            or payload.get("error")
+            or not isinstance(payload.get("hotels"), list)
+            or not payload.get("hotels")
+        ):
+            return None
+    if tool == "search_live_flights":
+        if (
+            not isinstance(payload, dict)
+            or payload.get("error")
+            or not isinstance(payload.get("flights"), list)
+            or not payload.get("flights")
+        ):
+            return None
 
     title = ""
     if isinstance(payload, dict):
@@ -214,6 +237,347 @@ def artifact_from_tool(
             if not payload.get("geometry_key"):
                 payload = dict(payload, geometry_missing=True)
     return {"kind": kind, "title": title, "payload": payload}
+
+
+# ------------------------------------------------ 预算按建议酒店/班次更新
+
+_BUDGET_LABEL = {
+    "lodging": "住宿",
+    "meals": "餐饮",
+    "local_transit": "市内交通",
+    "tickets": "门票",
+    "intercity_roundtrip": "往返交通",
+}
+
+
+def _budget_num(value: Any) -> float | None:
+    """解析正数金额：``468`` / ``"￥538.5"`` / ``"1,200"``；解析不出返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        text = (
+            value.strip()
+            .replace("\uffe5", "")
+            .replace("\u00a5", "")
+            .replace(",", "")
+            .replace(" ", "")
+        )
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def _money_text(value: float) -> str:
+    text = f"{round(float(value), 2):.2f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _hotel_from_artifact(
+    art: dict[str, Any], rooms: int, nights: int
+) -> dict[str, Any] | None:
+    """从一条产物里取「第一条建议酒店」及其住宿金额。没有可用价格返回 None。"""
+    payload = (art or {}).get("payload")
+    if not isinstance(payload, dict):
+        return None
+
+    hotels = payload.get("hotels")
+    if isinstance(hotels, list) and hotels and isinstance(hotels[0], dict):
+        hotel = hotels[0]
+        name = str(hotel.get("name") or hotel.get("hotel_name") or "").strip()
+        nightly = _budget_num(hotel.get("price_per_night_cny"))
+        if nightly is None:
+            nightly = _budget_num(hotel.get("price_per_night"))
+        if nightly is None:
+            nightly = _budget_num(hotel.get("nightly_from"))
+        if nightly is None:
+            room_rows = hotel.get("rooms")
+            if isinstance(room_rows, list) and room_rows and isinstance(room_rows[0], dict):
+                nightly = _budget_num(room_rows[0].get("price_per_night"))
+        total = _budget_num(hotel.get("total_price_cny"))
+        if total is None:
+            total = _budget_num(hotel.get("total_estimate"))
+        if nightly is None and total is None:
+            return None
+        mock = bool(payload.get("is_mock")) or hotel.get("is_mock") is True
+        suffix = "（演示价）" if mock else ""
+        if nightly is not None:
+            amount = round(nightly * rooms * nights)
+            basis = (
+                f"按第一条建议酒店「{name}」￥{_money_text(nightly)}/晚 × "
+                f"{rooms} 间 × {nights} 晚{suffix}"
+            )
+            return {"name": name, "amount": amount, "basis": basis}
+        src_rooms = _budget_num(payload.get("rooms")) or float(rooms)
+        src_nights = _budget_num(payload.get("nights")) or float(nights)
+        scale = (rooms / src_rooms) * (nights / src_nights) if src_rooms and src_nights else 1.0
+        amount = round(total * scale)
+        basis = f"按第一条建议酒店「{name}」全程总价 ￥{_money_text(total)}{suffix}"
+        if abs(scale - 1.0) > 1e-6:
+            basis += f"（折算 {rooms} 间 × {nights} 晚）"
+        return {"name": name, "amount": amount, "basis": basis}
+
+    # 附近住宿报价表：results 里优先已核验的 quote，其次同名门店参考价
+    results = payload.get("results")
+    if isinstance(results, list):
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            info = row.get("quote") if isinstance(row.get("quote"), dict) else None
+            is_ref = info is None
+            if is_ref:
+                info = (
+                    row.get("reference_price")
+                    if isinstance(row.get("reference_price"), dict)
+                    else None
+                )
+            if not info:
+                continue
+            name = str(row.get("name") or info.get("hotel_name") or "").strip()
+            nightly = _budget_num(info.get("price_per_night_cny"))
+            total = _budget_num(info.get("total_price_cny"))
+            if nightly is not None:
+                amount = round(nightly * rooms * nights)
+                basis = (
+                    f"按第一条建议酒店「{name}」￥{_money_text(nightly)}/晚 × "
+                    f"{rooms} 间 × {nights} 晚"
+                )
+            elif total is not None:
+                src_rooms = _budget_num(payload.get("rooms")) or float(rooms)
+                src_nights = _budget_num(payload.get("nights")) or float(nights)
+                scale = (rooms / src_rooms) * (nights / src_nights) if src_rooms and src_nights else 1.0
+                amount = round(total * scale)
+                basis = f"按第一条建议酒店「{name}」全程总价 ￥{_money_text(total)}"
+            else:
+                continue
+            if is_ref:
+                basis += "（同名门店参考价）"
+            return {"name": name, "amount": amount, "basis": basis}
+    return None
+
+
+def _seat_price(prices: Any) -> tuple[float | None, str]:
+    """从 ``search_train`` 的 ``prices``（席别 -> ￥538.5）里挑一个票价。
+
+    优先二等座（最常被建议的席别），其次硬座/一等座/软卧/商务座，最后任一可解析项。
+    """
+    if not isinstance(prices, dict):
+        return None, ""
+    order: list[str] = []
+    for key in ("二等座", "硬座", "一等座", "软卧", "商务座"):
+        if key in prices:
+            order.append(key)
+    for key in prices:
+        if key not in order:
+            order.append(str(key))
+    for key in order:
+        price = _budget_num(prices.get(key))
+        if price is not None:
+            return price, key
+    return None, ""
+
+
+def _transport_from_artifact(
+    art: dict[str, Any],
+    travelers: int,
+    train_prices: dict[str, tuple[float, str]] | None = None,
+) -> dict[str, Any] | None:
+    """从一条产物里取「第一条建议班次」及其往返票价。没有真实票价返回 None。
+
+    ``plan_intercity`` 自己不带票价，但若同轮另调了 ``search_train(with_price=true)``，
+    按车次号（直达 ``G2930`` 或中转 ``G6011/G6083``）对上它的真实票价。
+    """
+    payload = (art or {}).get("payload")
+    if not isinstance(payload, dict):
+        return None
+
+    trains = payload.get("trains")
+    if isinstance(trains, list):
+        for train in trains:
+            if not isinstance(train, dict):
+                continue
+            price, seat = _seat_price(train.get("prices"))
+            if price is None:
+                continue
+            code = str(train.get("train_no") or train.get("code") or "").strip()
+            frm = str(train.get("from_station") or "").strip()
+            to = str(train.get("to_station") or "").strip()
+            label = code + (f" {seat}" if seat else "")
+            if frm and to:
+                label += f"（{frm}→{to}）"
+            amount = round(price * travelers * 2)
+            basis = (
+                f"按第一条建议班次「{label}」￥{_money_text(price)}/人 × "
+                f"{travelers} 人 × 2（往返）"
+            )
+            return {"name": label, "amount": amount, "basis": basis}
+
+    flights = payload.get("flights")
+    if isinstance(flights, list):
+        for flight in flights:
+            if not isinstance(flight, dict):
+                continue
+            price = _budget_num(flight.get("price_cny"))
+            if price is None:
+                price = _budget_num(flight.get("price"))
+            if price is None:
+                continue
+            code = str(
+                flight.get("flight_no") or flight.get("flightNo") or flight.get("code") or ""
+            ).strip()
+            airline = str(flight.get("airline") or "").strip()
+            label = " ".join(part for part in (code, airline) if part).strip() or "航班"
+            amount = round(price * travelers * 2)
+            basis = (
+                f"按第一条建议班次「{label}」￥{_money_text(price)}/人 × "
+                f"{travelers} 人 × 2（往返）"
+            )
+            return {"name": label, "amount": amount, "basis": basis}
+
+    option = payload.get("option")
+    if isinstance(option, dict) and train_prices:
+        code = str(option.get("code") or "").strip()
+        parts = [part.strip() for part in code.split("/") if part.strip()]
+        if parts and all(part in train_prices for part in parts):
+            price = sum(train_prices[part][0] for part in parts)
+            seat = train_prices[parts[0]][1]
+            frm = str(option.get("from_station") or "").strip()
+            to = str(option.get("to_station") or "").strip()
+            label = code + (f" {seat}" if seat else "")
+            if frm and to:
+                label += f"（{frm}→{to}）"
+            amount = round(price * travelers * 2)
+            basis = (
+                f"按第一条建议班次「{label}」￥{_money_text(price)}/人 × "
+                f"{travelers} 人 × 2（往返）"
+            )
+            return {"name": label, "amount": amount, "basis": basis}
+    return None
+
+
+def apply_budget_suggestions(
+    payload: Any, artifacts: Any
+) -> Any:
+    """按同一轮工具结果里的第一条建议酒店/班次，更新预算的住宿与往返交通。
+
+    预算页金额要跟聊天里推荐的东西对得上：模型可能先调 ``estimate_budget`` 再查
+    酒店/车次，所以落库前统一用本轮第一条建议价重算。规则：
+
+    - 酒店：本轮按调用顺序第一条能给出价格的建议（``search_live_hotels`` /
+      ``search_nearby_prices`` / ``search_hotels`` 的第一家），住宿 =
+      每晚价 × 房间数 × 晚数（只有总价时按房间/晚数折算）；
+    - 交通：第一条带真实票价的班次（``search_train`` 率先有价的车次 /
+      ``search_live_flights`` 的首个航班），往返交通 = 单程票价 × 人数 × 2；
+    - 多个建议只取第一条；模型在 ``estimate_budget`` 里已显式传入的建议价
+      （payload 已有对应 ``adjustments``）优先，不再覆盖；
+    - 没有可用建议、或 payload 不是预算结构时原样返回（同一对象）。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    breakdown = payload.get("breakdown")
+    if not isinstance(breakdown, dict) or not breakdown:
+        return payload
+    arts = artifacts if isinstance(artifacts, list) else []
+    travelers = int(_budget_num(payload.get("travelers")) or 1)
+    days = int(_budget_num(payload.get("days")) or 1)
+    nights = int(_budget_num(payload.get("nights")) or max(days - 1, 1))
+    rooms = int(_budget_num(payload.get("rooms")) or max(math.ceil(travelers / 2), 1))
+
+    existing = [dict(a) for a in (payload.get("adjustments") or []) if isinstance(a, dict)]
+    done = {str(a.get("key")) for a in existing}
+    new_bd = dict(breakdown)
+    added: list[dict[str, Any]] = []
+
+    if "lodging" not in done:
+        for art in arts:
+            if not isinstance(art, dict):
+                continue
+            sug = _hotel_from_artifact(art, rooms, nights)
+            if not sug:
+                continue
+            old = round(_budget_num(new_bd.get("lodging")) or 0)
+            new = int(sug["amount"])
+            new_bd["lodging"] = new
+            adj = {
+                "key": "lodging",
+                "label": _BUDGET_LABEL["lodging"],
+                "from": old,
+                "to": new,
+                "basis": sug["basis"],
+                "source": "suggestion",
+            }
+            existing.append(adj)
+            added.append(adj)
+            done.add("lodging")
+            break
+
+    if "intercity_roundtrip" not in done:
+        # 先扫一遍同轮 search_train 的真实票价：plan_intercity 自己不带价，
+        # 靠车次号与它对上，建议班次与预算金额才一致
+        train_prices: dict[str, tuple[float, str]] = {}
+        for art in arts:
+            if not isinstance(art, dict):
+                continue
+            p = art.get("payload")
+            if not isinstance(p, dict):
+                continue
+            rows = p.get("trains")
+            if not isinstance(rows, list):
+                continue
+            for train in rows:
+                if not isinstance(train, dict):
+                    continue
+                code = str(train.get("train_no") or train.get("code") or "").strip()
+                if not code or code in train_prices:
+                    continue
+                price, seat = _seat_price(train.get("prices"))
+                if price is not None:
+                    train_prices[code] = (price, seat)
+        for art in arts:
+            if not isinstance(art, dict):
+                continue
+            sug = _transport_from_artifact(art, travelers, train_prices)
+            if not sug:
+                continue
+            old = round(_budget_num(new_bd.get("intercity_roundtrip")) or 0)
+            new = int(sug["amount"])
+            new_bd["intercity_roundtrip"] = new
+            adj = {
+                "key": "intercity_roundtrip",
+                "label": _BUDGET_LABEL["intercity_roundtrip"],
+                "from": old,
+                "to": new,
+                "basis": sug["basis"],
+                "source": "suggestion",
+            }
+            existing.append(adj)
+            added.append(adj)
+            done.add("intercity_roundtrip")
+            break
+
+    if not added:
+        return payload
+
+    total = round(sum(v for v in new_bd.values() if isinstance(v, (int, float))))
+    out = dict(payload)
+    out["breakdown"] = new_bd
+    out["total"] = total
+    out["per_person"] = round(total / travelers) if travelers > 0 else total
+    out["adjustments"] = existing
+    notes = list(payload.get("notes") or [])
+    for adj in added:
+        notes.append(
+            f"{adj['label']}已按第一条建议更新：原估算 ￥{adj['from']} → ￥{adj['to']}。"
+        )
+    out["notes"] = notes
+    return out
 
 
 def _query_stats(payload: dict[str, Any]) -> dict[str, Any]:

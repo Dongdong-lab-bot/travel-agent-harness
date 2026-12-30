@@ -73,6 +73,11 @@
   var stayVersions = [];
   var stayViewMid = "";
 
+  /* 预算版本：一条回复算过预算 = 一版（按 message_id 归组），与其它版本互不影响。
+     ``budgetViewMid`` 语义同 ``viewMid``：空串 = 最新一版。 */
+  var budgetVersions = [];
+  var budgetViewMid = "";
+
   var MODE_CN = {
     driving: "驾车", walking: "步行", transit: "公交",
     riding: "骑行", rail: "高铁", flight: "航班"
@@ -278,13 +283,13 @@
     renderTab();
   }
 
-  /** 手动切到「路线」「流程」页时跟着用户最近点开的那条回复走：
-   *  「查看路线」和「查看流程」是同一条回复的两个视图，在两个页之间来回切不该
+  /** 手动切到「路线」「流程」「预算」页时跟着用户最近点开的那条回复走：
+   *  「查看路线 / 查看流程 / 查看预算」是同一条回复的不同视图，在页之间来回切不该
    *  看到另一条回复的内容。已在内存里就直接切（不发请求），没加载过才按版本取；
    *  这条回复没有对应产物就保持现状（不拿别条回复的产物顶替这条）。 */
   function followFocus(name) {
     var mid = focusMid;
-    if (!mid || (name !== "route" && name !== "flow")) return;
+    if (!mid || (name !== "route" && name !== "flow" && name !== "budget")) return;
     if (name === "flow") {
       if (detailRequest && detailRequest.tab === "flow") return;
       if (loaded.itinerary && loaded.itinerary.message_id === mid) {
@@ -292,6 +297,15 @@
         return;
       }
       if (planVersionOf(mid)) showPlanVersion(mid);
+      return;
+    }
+    if (name === "budget") {
+      if (detailRequest && detailRequest.tab === "budget") return;
+      if (loaded.budget && loaded.budget.message_id === mid) {
+        budgetViewMid = mid;
+        return;
+      }
+      if (budgetVersionOf(mid)) showBudgetVersion(mid);
       return;
     }
     if (routeRequest && routeRequest.mid === mid) return;
@@ -321,6 +335,8 @@
     focusMid = "";
     stayVersions = [];
     stayViewMid = "";
+    budgetVersions = [];
+    budgetViewMid = "";
     stayFocus = null;
     currentStayRows = [];
     // 方案选择跟着这一批数据走：换会话后旧下标可能指向不存在的方案
@@ -359,6 +375,7 @@
     viewMid = "";
     planViewMid = "";
     stayViewMid = "";
+    budgetViewMid = "";
     focusMid = "";
     stayFocus = null;
 
@@ -366,6 +383,7 @@
       routeVersions = seed || [];
       planVersions = prefetched.itinerary_versions || [];
       stayVersions = prefetched.stay_versions || [];
+      budgetVersions = prefetched.budget_versions || [];
       loaded = {};
       var latestFull = prefetched.latest || {};
       Object.keys(latestFull).forEach(function (kind) {
@@ -445,6 +463,9 @@
     var svers = await loadStayVersions(convId);
     if (seq !== loadSeq) return;
     stayVersions = svers;
+    var bvers = await loadBudgetVersions(convId);
+    if (seq !== loadSeq) return;
+    budgetVersions = bvers;
 
     updateDots(items);
     renderTab();
@@ -702,6 +723,94 @@
     finishDetail(req, true);
   }
 
+  // ------------------------------------------------------------ 预算（版本 + 数据）
+
+  async function loadBudgetVersions(convId) {
+    if (!convId) {
+      budgetVersions = [];
+      return [];
+    }
+    try {
+      var data = await api("/conversations/" + convId + "/budget_versions");
+      var items = data.items || [];
+      if (convId === currentConv) budgetVersions = items;
+      return items;
+    } catch (e) {
+      if (convId === currentConv) budgetVersions = [];
+      return [];
+    }
+  }
+
+  /** 某条消息对应第几版预算。找不到就 null。 */
+  function budgetVersionOf(mid) {
+    var want = String(mid || "");
+    for (var i = 0; i < budgetVersions.length; i++) {
+      if (String(budgetVersions[i].message_id) === want) {
+        return {
+          no: budgetVersions[i].no,
+          total: budgetVersions.length,
+          index: i,
+          artifact_id: budgetVersions[i].artifact_id,
+        };
+      }
+    }
+    return null;
+  }
+
+  /** 正在看的预算是第几版。budgetViewMid 为空 = 最新一版。 */
+  function currentBudgetVersion() {
+    if (budgetViewMid) return budgetVersionOf(budgetViewMid);
+    if (!budgetVersions.length) return null;
+    var last = budgetVersions.length - 1;
+    return {
+      no: budgetVersions[last].no,
+      total: budgetVersions.length,
+      index: last,
+      artifact_id: budgetVersions[last].artifact_id,
+    };
+  }
+
+  /** 切到某一版预算（气泡下的「查看预算」按钮、预算页版本条都走这里）。 */
+  async function showBudgetVersion(mid) {
+    var convId = currentConv;
+    if (!convId) return;
+    var target = String(mid || "");
+    focusMid = target;
+    if (target && loaded.budget && loaded.budget.payload && loaded.budget.message_id === target) {
+      detailRequest = null;
+      budgetViewMid = target;
+      setTab("budget");
+      return;
+    }
+    var req = beginDetail("budget", target);
+    if (!req) return;
+    setTab("budget");
+    if (!budgetVersions.length) await loadBudgetVersions(convId);
+    if (req !== detailRequest) return;
+    var v = budgetVersionOf(target);
+    if (!v) return finishDetail(req, false);
+    var art = null;
+    try {
+      if (v.artifact_id) {
+        art = await api("/artifacts/" + v.artifact_id);
+      } else {
+        // 老响应没有 artifact_id 时按 kind 列表兜底找这一版
+        var list = await api("/conversations/" + convId + "/artifacts?kind=budget");
+        var hit = (list.items || []).filter(function (a) {
+          return String(a.message_id) === target;
+        })[0];
+        if (hit) art = await api("/artifacts/" + hit.id);
+      }
+    } catch (e) {
+      return finishDetail(req, false);
+    }
+    if (req !== detailRequest || req.seq !== loadSeq) return;
+    if (!art || !art.payload) return finishDetail(req, false);
+    budgetViewMid = target;
+    loaded.budget = art;
+    finishDetail(req, true);
+  }
+
   /**
    * 行程版本表：一次重新规划（一条新的助手消息）= 一版。
    * 与路线版本分开取、分开记，两边各自切换互不影响。
@@ -821,7 +930,8 @@
         return;
       }
       var need = mapping[b.dataset.tab];
-      if (need && kinds[need]) addDot(b);
+      // 住宿页现在也能展示 search_live_hotels / find_stay 的推荐结果
+      if (need && (kinds[need] || (b.dataset.tab === "stays" && kinds.stays))) addDot(b);
     });
   }
 
@@ -857,12 +967,12 @@
     if (wrap) wrap.classList.toggle("map-mode", mapMode);
     if (detailRequest && detailRequest.tab === name && detailRequest.seq === loadSeq) {
       var pending = detailRequest;
-      var label = name === "flow" ? "行程" : "住宿";
+      var label = name === "flow" ? "行程" : (name === "budget" ? "预算" : "住宿");
       body.innerHTML = pending.failed
         ? '<div class="empty-tab" role="alert">未能加载这一版' + label + '。<button type="button" class="btn-ghost">重试</button></div>'
         : window.App.loadingHtml("正在加载" + label, true);
       if (pending.failed) body.querySelector("button").onclick = function () {
-        (name === "flow" ? showPlanVersion : showStayVersion)(pending.mid);
+        (name === "flow" ? showPlanVersion : (name === "budget" ? showBudgetVersion : showStayVersion))(pending.mid);
       };
       return;
     }
@@ -880,7 +990,7 @@
     if (name === "flow") { body.innerHTML = renderFlow(); bindFlow(); }
     else if (name === "stays") { body.innerHTML = renderStays(); bindStays(); }
     else if (name === "photos") body.innerHTML = renderPhotos();
-    else if (name === "budget") body.innerHTML = renderBudget();
+    else if (name === "budget") { body.innerHTML = renderBudget(); bindBudget(); }
     else if (name === "sources") renderSourcesTab();
   }
 
@@ -3150,25 +3260,48 @@
 
   // ------------------------------------------------------------ 预算
 
+  /** 预算页顶部的版本条：只有一版时不出现，样式与流程/住宿页一致。 */
+  function budgetVerBarHtml() {
+    var total = budgetVersions.length;
+    if (total < 2) return "";
+    var cur = currentBudgetVersion();
+    var no = cur ? cur.no : 1;
+    return '<div class="ver-bar flow-ver budget-ver">' +
+      '<button type="button" data-budget-ver="-1" aria-label="上一版"' +
+      (no <= 1 ? " disabled" : "") + ">&#8249;</button>" +
+      "<span>第 " + no + " 版 / 共 " + total + " 版</span>" +
+      '<button type="button" data-budget-ver="1" aria-label="下一版"' +
+      (no >= total ? " disabled" : "") + ">&#8250;</button>" +
+      "</div>";
+  }
+
   function renderBudget() {
+    var bar = budgetVerBarHtml();
     var art = loaded.budget;
     if (!art || !art.payload) {
-      return empty("这一段对话还没有预算。问一句「两个人三天大概花多少」，这里会给出分项。");
+      return bar + empty("这一段对话还没有预算。问一句「两个人三天大概花多少」，这里会给出分项。");
     }
     var p = art.payload;
     var bd = p.breakdown || {};
     var total = p.total || 0;
     var keys = Object.keys(bd);
-    if (!keys.length) return empty("预算结果里没有分项。");
+    if (!keys.length) return bar + empty("预算结果里没有分项。");
+    var adjustments = Array.isArray(p.adjustments) ? p.adjustments.filter(function (a) {
+      return a && typeof a === "object";
+    }) : [];
+    var adjByKey = {};
+    adjustments.forEach(function (a) { if (a.key) adjByKey[a.key] = a; });
 
-    var html = ['<div style="font-size:13px;color:var(--muted);margin-bottom:10px">' +
+    var html = [bar, '<div style="font-size:13px;color:var(--muted);margin-bottom:10px">' +
       esc(p.destination || "") + " · " + (p.days || 0) + " 天 · " + (p.travelers || 1) + " 人</div>"];
 
     keys.forEach(function (k) {
       var v = bd[k] || 0;
       var pct = total ? Math.max(2, Math.round((v / total) * 100)) : 0;
+      var adj = adjByKey[k];
       html.push(
-        '<div class="bud-row"><span class="n">' + esc(BUD_LABEL[k] || k) + "</span>" +
+        '<div class="bud-row' + (adj ? " adjusted" : "") + '"><span class="n">' + esc(BUD_LABEL[k] || k) +
+        (adj ? '<i class="bud-tag">按建议</i>' : "") + "</span>" +
         '<span class="bar"><i style="width:' + pct + '%"></i></span>' +
         '<span class="v">￥' + v + "</span></div>"
       );
@@ -3177,8 +3310,34 @@
     html.push('<div class="bud-total">合计 ￥' + total +
       (p.per_person ? ' <span style="font-weight:400;font-size:12px;color:var(--muted)">（人均 ￥' + p.per_person + "）</span>" : "") +
       "</div>");
-    html.push('<div class="bud-note">这是估算值，不是实时报价；实际以预订页面为准。</div>');
+    if (adjustments.length) {
+      html.push('<ul class="bud-adj">');
+      adjustments.forEach(function (a) {
+        var label = BUD_LABEL[a.key] || a.label || a.key || "";
+        var from = Number(a.from) || 0;
+        var to = Number(a.to) || 0;
+        html.push('<li><b>' + esc(String(label)) + "</b> " +
+          (a.basis ? esc(String(a.basis)) : "") +
+          '<span class="bud-adj-diff">原估算 ￥' + from + " → ￥" + to + "</span></li>");
+      });
+      html.push("</ul>");
+      html.push('<div class="bud-note">已按本轮第一条建议酒店/班次更新住宿、往返交通；其余项目为估算值，实际以预订页面为准。</div>');
+    } else {
+      html.push('<div class="bud-note">这是估算值，不是实时报价；实际以预订页面为准。</div>');
+    }
     return html.join("");
+  }
+
+  function bindBudget() {
+    $$(".budget-ver [data-budget-ver]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var cur = currentBudgetVersion();
+        if (!cur) return;
+        var idx = cur.index + Number(btn.dataset.budgetVer);
+        if (idx < 0 || idx >= budgetVersions.length) return;
+        showBudgetVersion(budgetVersions[idx].message_id);
+      });
+    });
   }
 
   // ------------------------------------------------------------ 流程（垂直时间线）
@@ -3473,9 +3632,83 @@
     return '<span class="stay-meal unknown">不确定</span>';
   }
 
+  /** 没有附近住宿表格（或推荐酒店比旧表格更新）时，用 search_live_hotels /
+   *  find_stay / search_hotels 的最新产物渲染住宿页。用户手动翻看旧版表格时不顶替。 */
+  function liveStayArt(table) {
+    var art = loaded.stays;
+    if (!art || !art.payload) return null;
+    var p = art.payload;
+    var rows = Array.isArray(p.hotels) && p.hotels.length ? p.hotels
+      : (Array.isArray(p.stays) && p.stays.length ? p.stays : null);
+    if (!rows) return null;
+    if (stayViewMid) return null;
+    var tableAt = Number(table && table.created_at);
+    var liveAt = Number(art.created_at);
+    if (isFinite(tableAt) && isFinite(liveAt) && tableAt >= liveAt) return null;
+    return art;
+  }
+
+  function renderLiveStays(art) {
+    var p = art.payload;
+    var rows = Array.isArray(p.hotels) ? p.hotels : (Array.isArray(p.stays) ? p.stays : []);
+    var isLive = p.is_live === true;
+    var isMock = p.is_mock === true;
+    var title = isLive ? "推荐酒店" : (isMock ? "推荐酒店（演示价）" : "住宿位置");
+    var sub = [];
+    if (p.city) sub.push(p.city);
+    if (p.checkin && p.checkout) {
+      sub.push(p.checkin + " 至 " + p.checkout + (p.nights ? "（" + p.nights + " 晚）" : ""));
+    }
+    sub.push("共 " + rows.length + " 家");
+    if (isLive) sub.push("Trip.com 公开页参考价");
+    var body = rows.map(function (h, i) {
+      if (!h || typeof h !== "object") return "";
+      var name = String(h.name || h.hotel_name || ("酒店 " + (i + 1)));
+      var price = "";
+      var subPrice = "";
+      if (h.price_per_night_cny != null) {
+        price = "￥" + h.price_per_night_cny + "/晚";
+        if (h.total_price_cny != null) subPrice = "全程 ￥" + h.total_price_cny;
+      } else if (h.total_price_cny != null) {
+        price = "全程 ￥" + h.total_price_cny;
+      } else if (h.nightly_from != null) {
+        price = "￥" + h.nightly_from + "/晚起";
+        if (h.total_estimate != null) subPrice = "全程约 ￥" + h.total_estimate;
+      }
+      var addr = String(h.address || h.location_text || h.area ||
+        (typeof h.location === "string" ? h.location : "") || "").trim();
+      var link = String(h.booking_url || "").trim();
+      return "<tr>" +
+        '<td class="stay-name-cell"><span class="stay-name">' + esc(name) + "</span></td>" +
+        "<td>" + (addr ? esc(addr) : '<span class="stay-none">—</span>') + "</td>" +
+        '<td class="stay-dist">' + (h.rank ? "第 " + esc(String(h.rank)) + " 位" : "—") + "</td>" +
+        "<td>" + (price
+          ? '<div class="stay-price"><b>' + esc(price) + "</b>" +
+            (subPrice ? '<div class="stay-price-sub">' + esc(subPrice) + "</div>" : "") + "</div>"
+          : '<span class="stay-none">—</span>') + "</td>" +
+        "<td>" + (link
+          ? '<a class="stay-addr" href="' + esc(link) + '" target="_blank" rel="noopener noreferrer">预订页</a>'
+          : '<span class="stay-none">—</span>') + "</td>" +
+        "</tr>";
+    }).join("");
+    var head = "<tr><th>酒店</th><th>位置</th><th>排序</th><th>价格</th><th>预订</th></tr>";
+    var foot = isLive
+      ? "这是查询时的公开页参考价，房价/房态会变，以预订页支付金额为准；总价含税情况以返回字段为准。"
+      : (isMock ? "价格为演示数据，实际以官方页面为准。" : "仅提供位置与地址，不含价格。");
+    return '<div class="stay-card">' +
+      '<div class="stay-head"><h4>' + esc(title) + "</h4>" +
+      '<span class="stay-sub">' + esc(sub.join(" · ")) + "</span></div>" +
+      '<div class="stay-table-wrap"><table class="stay-table"><thead>' + head +
+      "</thead><tbody>" + body + "</tbody></table></div>" +
+      "</div>" +
+      '<div class="stay-foot">' + esc(foot) + "</div>";
+  }
+
   function renderStays() {
-    var bar = stayVerBarHtml();
     var art = currentStayArt();
+    var live = liveStayArt(art);
+    if (live) return renderLiveStays(live);
+    var bar = stayVerBarHtml();
     var p = art && art.payload;
     if (!p || !Array.isArray(p.results) || !p.results.length) {
       currentStayRows = [];
@@ -3690,6 +3923,10 @@
     loadStayVersions: loadStayVersions,
     showStayVersion: showStayVersion,
     stayVersionOf: stayVersionOf,
+    loadBudgetVersions: loadBudgetVersions,
+    showBudgetVersion: showBudgetVersion,
+    budgetVersionOf: budgetVersionOf,
+    currentBudgetVersion: currentBudgetVersion,
     // 纯函数，供单测（tests/test_webapp_route_groups.py）直接用 node 跑
     segGroups: segGroups,
     segGroupTitle: segGroupTitle,

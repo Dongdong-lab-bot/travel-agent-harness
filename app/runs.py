@@ -32,7 +32,12 @@ from agent_harness.tools import build_default_registry
 
 from app import memory, persona, store
 from app.config import AppConfig, ROOT
-from app.project import RunAccumulator, artifact_from_tool, citations_from_tool
+from app.project import (
+    RunAccumulator,
+    apply_budget_suggestions,
+    artifact_from_tool,
+    citations_from_tool,
+)
 
 __all__ = ["RunManager", "Busy", "manager"]
 
@@ -596,6 +601,14 @@ class RunManager:
 
         # 产物与出处先入库，再更新消息 —— 消息状态一旦变成 done，前端会立刻
         # 去拉产物；反过来的话会出现"消息好了但选项卡是空的"。
+        # 预算落库前先按本轮第一条建议酒店/班次真实价更新金额：模型可能先调
+        # estimate_budget 再查酒店/车次，顺序不定，这里统一收口。
+        for art in run.artifacts:
+            if art.get("kind") == "budget":
+                try:
+                    art["payload"] = apply_budget_suggestions(art.get("payload"), run.artifacts)
+                except Exception:  # noqa: BLE001 —— 更新失败就保留原估算
+                    pass
         for art in run.artifacts:
             try:
                 store.add_artifact(

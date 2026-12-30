@@ -38,6 +38,7 @@ __all__ = [
     "get_artifact",
     "list_route_versions",
     "list_itinerary_versions",
+    "list_budget_versions",
     "list_stay_versions",
     "geometry_get",
     "geometry_put",
@@ -625,6 +626,51 @@ def list_itinerary_versions(
             "artifact_id": row["artifact_id"],
             "no": len(versions) + 1,
             "days": int(days or 0),
+            "at": row["at"],
+        }
+        mid = row["message_id"]
+        if mid in index_by_msg:
+            # 同一条回复里的中间稿被最后一次覆盖，编号不跳
+            entry["no"] = versions[index_by_msg[mid]]["no"]
+            versions[index_by_msg[mid]] = entry
+        else:
+            index_by_msg[mid] = len(versions)
+            versions.append(entry)
+    return versions
+
+
+def list_budget_versions(
+    user_id: str, conversation_id: str
+) -> list[dict[str, Any]]:
+    """这条会话算过几次预算，按发生顺序从 1 编号。
+
+    版本粒度与行程一致：一条 assistant 回复 = 一版；同一回复里调了多次
+    ``estimate_budget`` 只保留最后一次（用户看到的是最终结果）。返回元数据 +
+    这一版产物的 ``artifact_id`` 与合计（预算正文很小，切版本时按 id 单条取）。
+    """
+    rows = db.get_conn().execute(
+        "SELECT a.id AS artifact_id, a.message_id AS message_id,"
+        "       a.created_at AS at, a.payload_json AS payload_json"
+        " FROM artifacts a"
+        " JOIN conversations c ON c.id = a.conversation_id"
+        " JOIN messages m ON m.id = a.message_id"
+        " WHERE a.conversation_id = ? AND c.user_id = ? AND a.kind = 'budget'"
+        " ORDER BY m.seq ASC, a.created_at ASC, a.rowid ASC",
+        (conversation_id, user_id),
+    ).fetchall()
+    versions: list[dict[str, Any]] = []
+    index_by_msg: dict[str, int] = {}
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (json.JSONDecodeError, ValueError):
+            payload = {}
+        total = payload.get("total") if isinstance(payload, dict) else None
+        entry = {
+            "message_id": row["message_id"],
+            "artifact_id": row["artifact_id"],
+            "no": len(versions) + 1,
+            "total": int(total) if isinstance(total, (int, float)) else 0,
             "at": row["at"],
         }
         mid = row["message_id"]

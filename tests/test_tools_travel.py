@@ -243,6 +243,48 @@ def test_estimate_budget_returns_json_string(registry):
     assert _load(out)["currency"] == "CNY"
 
 
+def test_estimate_cost_uses_suggested_hotel_and_transport_prices():
+    """给了第一条建议酒店/班次真实价：替换住宿与往返交通并写清依据。"""
+    base = travel.estimate_cost("杭州", 3, 2, "comfort")
+    assert base["adjustments"] == []
+    out = travel.estimate_cost(
+        "杭州", 3, 2, "comfort",
+        hotel_nightly=468, hotel_name="西湖边酒店",
+        transport_price="￥538.5", transport_label="G2930 二等座",
+    )
+    assert out["breakdown"]["lodging"] == 468 * out["rooms"] * out["nights"]
+    assert out["breakdown"]["intercity_roundtrip"] == round(538.5 * 2 * 2)
+    assert out["breakdown"]["meals"] == base["breakdown"]["meals"]
+    assert out["total"] == sum(out["breakdown"].values())
+    assert out["per_person"] == round(out["total"] / 2)
+    assert [a["key"] for a in out["adjustments"]] == ["lodging", "intercity_roundtrip"]
+    assert "西湖边酒店" in out["adjustments"][0]["basis"]
+    assert "G2930 二等座" in out["adjustments"][1]["basis"]
+    assert any("已按第一条建议更新" in n for n in out["notes"])
+
+
+def test_estimate_cost_ignores_unusable_overrides():
+    base = travel.estimate_cost("杭州", 3, 2, "comfort")
+    for bad in (None, "", "abc", 0, -5, True):
+        out = travel.estimate_cost("杭州", 3, 2, "comfort", hotel_nightly=bad, transport_price=bad)
+        assert out["breakdown"] == base["breakdown"]
+        assert out["adjustments"] == []
+
+
+def test_estimate_budget_forwards_suggestion_prices(registry):
+    out = _load(registry.execute(
+        "estimate_budget",
+        {
+            "destination": "杭州", "days": 3, "travelers": 2, "level": "comfort",
+            "hotel_nightly": 468, "hotel_name": "西湖边酒店",
+            "transport_price": 538.5, "transport_label": "G2930 二等座",
+        },
+    ))
+    assert out["breakdown"]["lodging"] == 936
+    assert out["breakdown"]["intercity_roundtrip"] == 2154
+    assert len(out["adjustments"]) == 2
+
+
 # ----------------------------------------------------------------------
 # 4) 纯函数：抽句
 # ----------------------------------------------------------------------
@@ -1119,6 +1161,11 @@ def test_estimate_budget_schema_contract(registry):
     params = registry.get("estimate_budget").parameters
     assert set(params["required"]) == {"destination", "days", "travelers"}
     assert params["properties"]["level"]["enum"] == ["economy", "comfort", "luxury"]
+    # 可选的建议酒店/班次真实价入参（不改变 required）
+    for key in ("hotel_nightly", "hotel_name", "transport_price", "transport_label"):
+        assert key in params["properties"], key
+    assert params["properties"]["hotel_nightly"]["type"] == "number"
+    assert params["properties"]["transport_price"]["type"] == "number"
 
 
 def test_plan_itinerary_schema_contract(registry):

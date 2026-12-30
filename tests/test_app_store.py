@@ -921,6 +921,29 @@ def test_itinerary_versions_are_scoped_and_skip_orphans(appdb, other_user):
     assert store.list_itinerary_versions(other_user, conv["id"]) == []
 
 
+def test_budget_versions_number_and_keep_last_per_message(appdb, other_user):
+    """预算版本粒度同样是消息：同一条回复里多算一次只留最后结果，编号不跳。"""
+    conv = store.create_conversation("u_demo")
+    first = store.append_message(conv["id"], "assistant", "第一版预算")
+    second = store.append_message(conv["id"], "assistant", "更新后的预算")
+    a1 = store.add_artifact(conv["id"], first["id"], "budget", {"total": 1000})
+    store.add_artifact(conv["id"], first["id"], "budget", {"total": 1500})
+    a2 = store.add_artifact(conv["id"], second["id"], "budget", {"total": 2000})
+    # 别的 kind 不能混进预算版本
+    store.add_artifact(conv["id"], second["id"], "itinerary", {"days": 2})
+    # 无消息的孤儿产物不编号
+    store.add_artifact(conv["id"], None, "budget", {"total": 9})
+
+    versions = store.list_budget_versions("u_demo", conv["id"])
+
+    assert [v["no"] for v in versions] == [1, 2]
+    assert [v["message_id"] for v in versions] == [first["id"], second["id"]]
+    assert [v["total"] for v in versions] == [1500, 2000]
+    assert versions[0]["artifact_id"] != a1["id"]
+    assert versions[1]["artifact_id"] == a2["id"]
+    assert store.list_budget_versions(other_user, conv["id"]) == []
+
+
 # --------------------------------------------------------------------------- #
 # 几何的过期清理（P9）
 #

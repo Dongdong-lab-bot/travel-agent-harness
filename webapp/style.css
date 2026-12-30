@@ -616,14 +616,27 @@ body.lb-open { overflow: hidden; }
 .xy-loading.sm .xy-loading-text { font-size: 12.5px; }
 
 .bud-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
-.bud-row .n { width: 84px; color: var(--ink-2); flex: none; }
+.bud-row .n { width: 84px; color: var(--ink-2); flex: none; line-height: 1.25; }
 .bud-row .bar { flex: 1; height: 8px; background: var(--bg); border-radius: 99px; overflow: hidden; }
 .bud-row .bar i { display: block; height: 100%; background: var(--brand); border-radius: 99px; }
 .bud-row .v { width: 68px; text-align: right; flex: none; }
+.bud-row.adjusted .n { color: var(--brand); font-weight: 600; }
+.bud-tag {
+  display: block; font-style: normal; font-weight: 600;
+  font-size: 10.5px; line-height: 1.25; color: var(--brand);
+}
 .bud-total {
   margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
   font-size: 15px; font-weight: 700;
 }
+.bud-adj {
+  list-style: none; margin: 12px 0 0; padding: 10px 12px;
+  border: 1px solid #d6e8fb; border-radius: 10px; background: #f5f9ff;
+  font-size: 12px; color: var(--ink-2); line-height: 1.55;
+}
+.bud-adj li + li { margin-top: 6px; padding-top: 6px; border-top: 1px dashed #d6e8fb; }
+.bud-adj b { color: var(--brand); font-weight: 600; margin-right: 4px; }
+.bud-adj-diff { display: block; color: var(--muted); font-size: 11.5px; margin-top: 1px; }
 .bud-note { font-size: 12px; color: var(--muted); margin-top: 8px; }
 
 .src-list { list-style: none; margin: 0; padding: 0; }
@@ -869,6 +882,7 @@ body.lb-open { overflow: hidden; }
   font-size: 12px; color: var(--muted); line-height: 1.6;
 }
 .route-cta.stay-cta { margin-top: 6px; }
+.route-cta.budget-cta { margin-top: 6px; }
 
 /* ---------------- 路线地图（面板铺满 + 底部抽屉） ---------------- */
 

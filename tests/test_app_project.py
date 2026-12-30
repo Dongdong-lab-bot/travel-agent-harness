@@ -130,6 +130,247 @@ def test_driving_route_is_never_marked():
 
 
 # --------------------------------------------------------------------------- #
+# 实时酒店 / 航班结果进产物
+# --------------------------------------------------------------------------- #
+
+
+def test_live_hotel_and_flight_results_become_artifacts():
+    hotel = project.artifact_from_tool(
+        "search_live_hotels",
+        _content({"city": "杭州", "hotels": [{"name": "西湖边酒店", "price_per_night_cny": 468}]}),
+    )
+    assert hotel is not None
+    assert hotel["kind"] == "stays" and hotel["title"] == "杭州"
+    assert hotel["payload"]["hotels"][0]["name"] == "西湖边酒店"
+
+    flight = project.artifact_from_tool(
+        "search_live_flights",
+        _content({"origin": "深圳", "destination": "杭州", "flights": [{"flight_no": "CZ3567"}]}),
+    )
+    assert flight is not None and flight["kind"] == "flights"
+    # 空结果 / 报错不落产物（否则住宿页会挂在空表上）
+    assert project.artifact_from_tool("search_live_hotels", _content({"city": "杭州", "hotels": []})) is None
+    assert project.artifact_from_tool("search_live_hotels", _content({"error": "blocked"})) is None
+    assert project.artifact_from_tool("search_live_flights", _content({"flights": []})) is None
+
+
+# --------------------------------------------------------------------------- #
+# 预算按同轮第一条建议酒店 / 班次更新
+# --------------------------------------------------------------------------- #
+
+
+def _budget_payload(**overrides):
+    base = {
+        "destination": "杭州",
+        "days": 3,
+        "travelers": 2,
+        "nights": 2,
+        "rooms": 1,
+        "breakdown": {
+            "lodging": 1560,
+            "meals": 780,
+            "local_transit": 270,
+            "tickets": 540,
+            "intercity_roundtrip": 1800,
+        },
+        "total": 4950,
+        "per_person": 2475,
+        "notes": ["住宿按估算"],
+    }
+    base.update(overrides)
+    return base
+
+
+def _live_hotels(name, nightly, *, rooms=1, nights=2, total=None):
+    return {
+        "kind": "stays",
+        "title": "杭州",
+        "payload": {
+            "city": "杭州",
+            "rooms": rooms,
+            "nights": nights,
+            "is_live": True,
+            "hotels": [
+                {
+                    "name": name,
+                    "price_per_night_cny": nightly,
+                    "total_price_cny": total if total is not None else nightly * rooms * nights,
+                }
+            ],
+        },
+    }
+
+
+def _trains(train_no, seat_price, *, seat="二等座"):
+    return {
+        "kind": "trains",
+        "title": "杭州",
+        "payload": {
+            "from": "深圳",
+            "to": "杭州",
+            "trains": [
+                {
+                    "train_no": train_no,
+                    "from_station": "深圳北",
+                    "to_station": "杭州东",
+                    "prices": {seat: f"￥{seat_price}"},
+                }
+            ],
+        },
+    }
+
+
+def test_budget_uses_first_suggested_hotel_and_train_price():
+    payload = _budget_payload()
+    arts = [
+        _live_hotels("西湖边酒店", 468),
+        _trains("G2930", "538.5"),
+    ]
+    out = project.apply_budget_suggestions(payload, arts)
+
+    # 住宿 = 468/晚 × 1 间 × 2 晚；往返交通 = 538.5/人 × 2 人 × 2（往返）
+    assert out["breakdown"]["lodging"] == 936
+    assert out["breakdown"]["intercity_roundtrip"] == 2154
+    assert out["breakdown"]["meals"] == 780, "其余分项保持原估算"
+    assert out["total"] == sum(out["breakdown"].values())
+    assert out["per_person"] == round(out["total"] / 2)
+    assert [a["key"] for a in out["adjustments"]] == ["lodging", "intercity_roundtrip"]
+    hotel_adj, train_adj = out["adjustments"]
+    assert hotel_adj["from"] == 1560 and hotel_adj["to"] == 936
+    assert "西湖边酒店" in hotel_adj["basis"] and "468" in hotel_adj["basis"]
+    assert train_adj["from"] == 1800 and train_adj["to"] == 2154
+    assert "G2930" in train_adj["basis"] and "538.5" in train_adj["basis"]
+    assert any("住宿已按第一条建议更新" in n for n in out["notes"])
+    # 不改入参：原来的估算结果仍是原值
+    assert payload["breakdown"]["lodging"] == 1560
+    assert payload["total"] == 4950
+
+
+def test_budget_takes_only_the_first_of_multiple_suggestions():
+    arts = [
+        {
+            "kind": "stays",
+            "payload": {
+                "rooms": 1,
+                "nights": 2,
+                "hotels": [
+                    {"name": "第一家", "price_per_night_cny": 468},
+                    {"name": "第二家", "price_per_night_cny": 300},
+                ],
+            },
+        },
+        {
+            "kind": "trains",
+            "payload": {
+                "trains": [
+                    {"train_no": "G1", "prices": {"二等座": "￥538.5"}},
+                    {"train_no": "G2", "prices": {"二等座": "￥400"}},
+                ]
+            },
+        },
+    ]
+    out = project.apply_budget_suggestions(_budget_payload(), arts)
+    assert out["breakdown"]["lodging"] == 468 * 2
+    assert out["breakdown"]["intercity_roundtrip"] == 538.5 * 2 * 2
+    assert "第一家" in out["adjustments"][0]["basis"]
+    assert "G1" in out["adjustments"][1]["basis"]
+
+
+def test_budget_prefers_tool_provided_prices_and_skips_those_keys():
+    """模型在 estimate_budget 里显式传的建议价优先；只补还没定下来的项。"""
+    payload = _budget_payload(
+        breakdown={
+            "lodging": 999,
+            "meals": 780,
+            "local_transit": 270,
+            "tickets": 540,
+            "intercity_roundtrip": 1800,
+        },
+        adjustments=[
+            {"key": "lodging", "label": "住宿", "from": 1560, "to": 999,
+             "basis": "按第一条建议酒店「指定酒店」￥500/晚 × 1 间 × 2 晚"}
+        ],
+    )
+    out = project.apply_budget_suggestions(payload, [_live_hotels("另一家", 468), _trains("G2930", 538.5)])
+    assert out["breakdown"]["lodging"] == 999, "已有 adjustments 的项不被产物覆盖"
+    assert out["breakdown"]["intercity_roundtrip"] == 2154
+    assert [a["key"] for a in out["adjustments"]] == ["lodging", "intercity_roundtrip"]
+
+
+def test_budget_without_suggestions_is_left_untouched():
+    payload = _budget_payload()
+    out = project.apply_budget_suggestions(payload, [])
+    assert out is payload
+    # 只有没标价的附近搜索 / 无票价班次，也不算建议
+    no_price = [
+        {"kind": "lodging", "payload": {"results": [{"name": "某酒店", "status": "暂未查到对应报价"}]}},
+        {"kind": "trains", "payload": {"trains": [{"train_no": "G9"}]}},
+    ]
+    assert project.apply_budget_suggestions(payload, no_price) is payload
+    # 非预算结构 / 脏数据不崩
+    assert project.apply_budget_suggestions({"foo": 1}, no_price) == {"foo": 1}
+    assert project.apply_budget_suggestions(None, None) is None
+
+
+def test_budget_uses_nearby_quote_and_scales_rooms():
+    payload = _budget_payload(travelers=3, rooms=2, nights=2)
+    arts = [
+        {
+            "kind": "lodging",
+            "payload": {
+                "rooms": 1,
+                "nights": 2,
+                "table_stage": "quoted",
+                "results": [
+                    {"name": "没报价的", "status": "暂未查到对应报价"},
+                    {"name": "维也纳", "quote": {"price_per_night_cny": 350, "total_price_cny": 700}},
+                    {"name": "后面的", "quote": {"price_per_night_cny": 200, "total_price_cny": 400}},
+                ],
+            },
+        }
+    ]
+    out = project.apply_budget_suggestions(payload, arts)
+    # 350/晚 × 2 间 × 2 晚（不是按 1 间的 total 700）
+    assert out["breakdown"]["lodging"] == 350 * 2 * 2
+    assert "维也纳" in out["adjustments"][0]["basis"]
+
+
+def test_budget_matches_train_price_to_plan_intercity_suggestion():
+    """plan_intercity 自己不带票价：按车次号对上同轮 search_train 的真实票价。"""
+    arts = [
+        {
+            "kind": "route",
+            "payload": {
+                "mode": "rail",
+                "option": {"code": "G2930", "from_station": "深圳北", "to_station": "杭州东"},
+            },
+        },
+        _trains("G2930", "538.5"),
+    ]
+    out = project.apply_budget_suggestions(_budget_payload(), arts)
+    assert out["breakdown"]["intercity_roundtrip"] == 538.5 * 2 * 2
+    assert "G2930" in out["adjustments"][0]["basis"]
+    assert "深圳北→杭州东" in out["adjustments"][0]["basis"]
+
+
+def test_budget_flags_mock_hotel_price():
+    arts = [
+        {
+            "kind": "stays",
+            "payload": {
+                "is_mock": True,
+                "rooms": 1,
+                "nights": 2,
+                "hotels": [{"name": "模拟酒店", "nightly_from": 400}],
+            },
+        }
+    ]
+    out = project.apply_budget_suggestions(_budget_payload(), arts)
+    assert out["breakdown"]["lodging"] == 800
+    assert "演示价" in out["adjustments"][0]["basis"]
+
+
+# --------------------------------------------------------------------------- #
 # 一轮的用量
 # --------------------------------------------------------------------------- #
 

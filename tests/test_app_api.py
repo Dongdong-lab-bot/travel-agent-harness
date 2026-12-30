@@ -757,6 +757,46 @@ def test_itinerary_versions_404_for_unknown_conversation(client):
     assert client.get("/api/conversations/c_nope/itinerary_versions").status_code == 404
 
 
+def test_budget_versions_endpoint_lists_versions(client):
+    conv = store.create_conversation("u_demo")
+    m1 = store.append_message(conv["id"], "assistant", "第一版预算")
+    m2 = store.append_message(conv["id"], "assistant", "第二版预算")
+    a1 = store.add_artifact(conv["id"], m1["id"], "budget", {"total": 3000, "breakdown": {"lodging": 1000}})
+    a2 = store.add_artifact(conv["id"], m2["id"], "budget", {"total": 2600, "breakdown": {"lodging": 800}})
+
+    res = client.get(f"/api/conversations/{conv['id']}/budget_versions")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] == 2
+    assert [v["message_id"] for v in body["items"]] == [m1["id"], m2["id"]]
+    assert [v["no"] for v in body["items"]] == [1, 2]
+    assert [v["artifact_id"] for v in body["items"]] == [a1["id"], a2["id"]]
+    assert [v["total"] for v in body["items"]] == [3000, 2600]
+    # 按 artifact_id 能取回那一版正文
+    old = client.get(f"/api/artifacts/{a1['id']}").json()
+    assert old["payload"]["total"] == 3000
+
+
+def test_budget_versions_404_for_unknown_conversation(client):
+    assert client.get("/api/conversations/c_nope/budget_versions").status_code == 404
+
+
+def test_opening_keeps_latest_budget_even_with_many_photos(client):
+    """图多了把预算挤出前 50 条产物时，opening 仍要带最新一版预算。"""
+    conv = _new_conv(client)
+    m1 = store.append_message(conv["id"], "assistant", "旧预算")
+    store.add_artifact(conv["id"], m1["id"], "budget", {"total": 1000})
+    m2 = store.append_message(conv["id"], "assistant", "新预算")
+    newest = store.add_artifact(conv["id"], m2["id"], "budget", {"total": 2000})
+    for _ in range(60):
+        store.add_artifact(conv["id"], m2["id"], "photos", {"photos": []})
+
+    pack = client.get(f"/api/conversations/{conv['id']}/opening").json()
+    assert pack["artifacts"]["latest"]["budget"]["id"] == newest["id"]
+    assert pack["artifacts"]["latest"]["budget"]["payload"]["total"] == 2000
+    assert [v["message_id"] for v in pack["budget_versions"]] == [m1["id"], m2["id"]]
+
+
 # --------------------------------------------------------------------------- #
 # 产物自带的几何（2026-12-07）
 # --------------------------------------------------------------------------- #
@@ -1156,6 +1196,17 @@ def test_opening_returns_everything_in_one_request(client):
 
     assert body["itinerary_versions"][0]["artifact_id"] == arts["latest"]["itinerary"]["id"]
 
+    # 预算版本：一条回复一版，opening 同时给版本表与最新一版完整预算
+    bmsg = store.append_message(conv["id"], "assistant", "算一下预算")
+    b1 = store.add_artifact(conv["id"], bmsg["id"], "budget", {"total": 3200, "breakdown": {"lodging": 900}})
+    store.add_artifact(conv["id"], bmsg["id"], "budget", {"total": 2800, "breakdown": {"lodging": 700}})
+    body3 = client.get(f"/api/conversations/{conv['id']}/opening").json()
+    assert len(body3["budget_versions"]) == 1
+    assert body3["budget_versions"][0]["message_id"] == bmsg["id"]
+    assert body3["budget_versions"][0]["total"] == 2800
+    assert body3["budget_versions"][0]["artifact_id"] != b1["id"]
+    assert body3["artifacts"]["latest"]["budget"]["payload"]["total"] == 2800
+
     # 住宿表格：最新一版（同一消息的搜索+报价）进 artifacts.lodgings，并单独给版本表
     lmsg = store.append_message(conv["id"], "assistant", "附近酒店")
     store.add_artifact(conv["id"], lmsg["id"], "lodging", {
@@ -1249,3 +1300,163 @@ def test_get_artifacts_many_is_scoped_to_the_user(client):
     assert list(got) == [art["id"]]
     assert got[art["id"]]["payload"]["total"] == 1
     assert store.get_artifacts_many(other["id"], []) == {}
+
+
+def test_run_finish_updates_budget_from_same_turn_suggestions(client):
+    """一轮里先算预算、后查酒店/车次：落库前按同轮第一条建议真实价更新预算。"""
+    import time
+
+    from app.project import artifact_from_tool
+
+    conv = _new_conv(client)
+    msg = store.append_message(conv["id"], "assistant", "", status="running")
+    budget_art = artifact_from_tool(
+        "estimate_budget",
+        json.dumps(
+            {
+                "destination": "杭州", "days": 3, "travelers": 2,
+                "nights": 2, "rooms": 1,
+                "breakdown": {
+                    "lodging": 1560, "meals": 780, "local_transit": 270,
+                    "tickets": 540, "intercity_roundtrip": 1800,
+                },
+                "total": 4950, "per_person": 2475, "notes": [],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    hotel_art = artifact_from_tool(
+        "search_live_hotels",
+        json.dumps(
+            {
+                "city": "杭州", "rooms": 1, "nights": 2,
+                "hotels": [
+                    {"name": "西湖边酒店", "price_per_night_cny": 468, "total_price_cny": 936}
+                ],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    train_art = artifact_from_tool(
+        "search_train",
+        json.dumps(
+            {
+                "from": "深圳", "to": "杭州",
+                "trains": [
+                    {
+                        "train_no": "G2930", "from_station": "深圳北",
+                        "to_station": "杭州东", "prices": {"二等座": "￥538.5"},
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    assert budget_art and hotel_art and train_art
+    run = Run(
+        run_id="r_budget",
+        conversation_id=conv["id"],
+        user_id="u_demo",
+        assistant_message_id=msg["id"],
+        artifacts=[budget_art, hotel_art, train_art],
+    )
+    manager._runs[conv["id"]] = run
+    try:
+        manager._finish(run, time.perf_counter(), "预算如下", "", "帮我做杭州三天旅游规划")
+    finally:
+        manager._runs.pop(conv["id"], None)
+
+    saved = store.list_artifacts("u_demo", conv["id"], kind="budget")
+    assert len(saved) == 1
+    payload = store.get_artifact("u_demo", saved[0]["id"])["payload"]
+    assert payload["breakdown"]["lodging"] == 936
+    assert payload["breakdown"]["intercity_roundtrip"] == 2154
+    assert payload["total"] == 936 + 780 + 270 + 540 + 2154
+    assert [a["key"] for a in payload["adjustments"]] == ["lodging", "intercity_roundtrip"]
+    assert store.list_budget_versions("u_demo", conv["id"])[0]["total"] == payload["total"]
+
+
+def test_one_reply_can_fill_itinerary_route_stays_and_budget_pages(client):
+    """「整个旅游规划」只发一条聊天：四页（流程/路线/住宿/预算）都有内容。"""
+    from app.project import artifact_from_tool
+
+    conv = _new_conv(client, "杭州三天整段规划")
+    store.append_message(conv["id"], "user", "帮我做杭州三天整个旅游规划，出行住宿门票预算都算上")
+    assistant = store.append_message(conv["id"], "assistant", "已经帮你做好完整规划", status="done")
+
+    def add(tool, payload):
+        art = artifact_from_tool(tool, json.dumps(payload, ensure_ascii=False))
+        assert art is not None, tool
+        store.add_artifact(
+            conv["id"], assistant["id"], art["kind"], art["payload"], title=art["title"]
+        )
+        return art
+
+    add(
+        "plan_intercity",
+        {
+            "mode": "rail",
+            "from": {"name": "深圳北站", "location": {"lat": 22.609, "lng": 114.029}},
+            "to": {"name": "杭州东站", "location": {"lat": 30.29, "lng": 120.21}},
+            "option": {
+                "code": "G100", "depart": "08:00", "arrive": "15:00",
+                "from_station": "深圳北", "to_station": "杭州东",
+            },
+        },
+    )
+    add(
+        "search_train",
+        {
+            "from": "深圳", "to": "杭州",
+            "trains": [{"train_no": "G100", "prices": {"二等座": "￥600"}}],
+        },
+    )
+    add(
+        "search_live_hotels",
+        {
+            "city": "杭州", "rooms": 1, "nights": 2, "is_live": True,
+            "hotels": [
+                {"name": "西湖边酒店", "price_per_night_cny": 450, "total_price_cny": 900}
+            ],
+        },
+    )
+    add(
+        "search_nearby",
+        {
+            "keyword": "酒店",
+            "center": {"name": "西湖", "location": {"lat": 30.25, "lng": 120.15}},
+            "results": [{"name": "西湖边酒店", "address": "某路 1 号", "distance_meters": 200}],
+        },
+    )
+    add(
+        "plan_itinerary",
+        {"destination": "杭州", "days": 3, "itinerary": [{"day": 1}], "weather": []},
+    )
+    add(
+        "plan_route",
+        {
+            "mode": "walking",
+            "from": {"name": "西湖", "location": {"lat": 30.25, "lng": 120.15}},
+            "to": {"name": "灵隐寺", "location": {"lat": 30.24, "lng": 120.10}},
+        },
+    )
+    add(
+        "estimate_budget",
+        {
+            "destination": "杭州", "days": 3, "travelers": 2,
+            "breakdown": {
+                "lodging": 900, "meals": 780, "local_transit": 270,
+                "tickets": 540, "intercity_roundtrip": 2400,
+            },
+            "total": 4890, "per_person": 2445, "notes": [],
+        },
+    )
+
+    pack = client.get(f"/api/conversations/{conv['id']}/opening").json()
+    arts = pack["artifacts"]
+    assert pack["itinerary_versions"] and arts["latest"]["itinerary"]["payload"]["days"] == 3
+    assert pack["route_versions"] and arts["routes"]
+    assert pack["stay_versions"] and arts["lodgings"]
+    assert arts["latest"]["stays"]["payload"]["hotels"][0]["name"] == "西湖边酒店"
+    assert pack["budget_versions"] and arts["latest"]["budget"]["payload"]["breakdown"]
+    assert arts["trains"]

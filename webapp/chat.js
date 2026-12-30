@@ -34,6 +34,8 @@
   var planVer = {};
   // message_id -> {no, total}：附近住宿表格版本表，用来挂「查看住宿」按钮。
   var stayVer = {};
+  // message_id -> {no, total}：预算版本表，用来挂「查看预算」按钮。
+  var budgetVer = {};
 
   var TOOL_LABEL = {
     search: "搜索网页",
@@ -207,10 +209,13 @@
     var routeVers = applyVersions(pack.route_versions || []);
     applyPlanVersions(pack.itinerary_versions || []);
     applyStayVersions(pack.stay_versions || []);
+    applyBudgetVersions(pack.budget_versions || []);
     (pack.artifacts || (pack.artifacts = {})).itinerary_versions =
       pack.itinerary_versions || [];
     (pack.artifacts || (pack.artifacts = {})).stay_versions =
       pack.stay_versions || [];
+    (pack.artifacts || (pack.artifacts = {})).budget_versions =
+      pack.budget_versions || [];
     renderMessages();
     scrollBottom(true);
 
@@ -300,6 +305,17 @@
     return list;
   }
 
+  /** 灌预算版本表，用来给气泡挂「查看预算」按钮（仅做过预算的回复才有）。 */
+  function applyBudgetVersions(list) {
+    budgetVer = {};
+    list = list || [];
+    var total = list.length;
+    list.forEach(function (v) {
+      budgetVer[v.message_id] = { no: v.no, total: total };
+    });
+    return list;
+  }
+
   /**
    * 回复结束后刷新图带 / 版本表 / 右侧面板 —— 同样只发**一个** ``/opening``。
    *
@@ -331,10 +347,13 @@
     var vers = applyVersions(pack.route_versions || []);
     applyPlanVersions(pack.itinerary_versions || []);
     applyStayVersions(pack.stay_versions || []);
+    applyBudgetVersions(pack.budget_versions || []);
     (pack.artifacts || (pack.artifacts = {})).itinerary_versions =
       pack.itinerary_versions || [];
     (pack.artifacts || (pack.artifacts = {})).stay_versions =
       pack.stay_versions || [];
+    (pack.artifacts || (pack.artifacts = {})).budget_versions =
+      pack.budget_versions || [];
     renderMessages();
     await window.Tabs.load(convId, vers, pack.artifacts);
   }
@@ -431,7 +450,7 @@
     }
 
     return '<div class="bubble-bot"><div class="body">' + body + "</div>" +
-      routeCtaHtml(m) + planCtaHtml(m) + stayCtaHtml(m) + metaBar(m) + "</div>";
+      routeCtaHtml(m) + planCtaHtml(m) + stayCtaHtml(m) + budgetCtaHtml(m) + metaBar(m) + "</div>";
   }
 
   /**
@@ -476,6 +495,18 @@
     var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
     return '<div class="route-cta stay-cta"><button type="button" data-stay="' + esc(m.id) + '">' +
       head + "，查看住宿" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
+      "</button></div>";
+  }
+
+  /** 气泡下的「查看预算」：只有这一条回复真的算过预算（有 budget 产物）才挂。
+   *  只是推荐景点、没调 estimate_budget 的回复不会出现这个按钮。 */
+  function budgetCtaHtml(m) {
+    var v = budgetVer[m.id];
+    if (!v) return "";
+    var head = v.no > 1 ? "预算已更新" : "预算已生成";
+    var tail = v.total > 1 ? " · 第 " + v.no + "/" + v.total + " 版" : "";
+    return '<div class="route-cta budget-cta"><button type="button" data-budget="' + esc(m.id) + '">' +
+      head + "，查看预算" + tail + '<i class="arrow" aria-hidden="true">&#8250;</i>' +
       "</button></div>";
   }
 
@@ -1009,6 +1040,13 @@
       el.addEventListener("click", function () {
         window.App.openPanel();
         window.Tabs.showStayVersion(el.dataset.stay);
+      });
+    });
+    // 「查看预算」：先推面板再切到那一版预算。
+    $$("[data-budget]", root).forEach(function (el) {
+      el.addEventListener("click", function () {
+        window.App.openPanel();
+        window.Tabs.showBudgetVersion(el.dataset.budget);
       });
     });
   }
