@@ -840,11 +840,11 @@ body.lb-open { overflow: hidden; }
   overflow: hidden;
 }
 .stay-head {
-  display: flex; align-items: baseline; justify-content: space-between;
-  gap: 8px; padding: 11px 12px 9px;
+  display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap;
+  gap: 4px 8px; padding: 11px 12px 9px;
 }
-.stay-head h4 { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink); }
-.stay-sub { font-size: 11.5px; color: var(--muted); text-align: right; line-height: 1.5; }
+.stay-head h4 { margin: 0; font-size: 14px; font-weight: 600; color: var(--ink); white-space: nowrap; }
+.stay-sub { font-size: 11.5px; color: var(--muted); text-align: right; line-height: 1.5; flex: 1 1 160px; min-width: 0; }
 .stay-table-wrap { overflow-x: auto; }
 .stay-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .stay-table th {

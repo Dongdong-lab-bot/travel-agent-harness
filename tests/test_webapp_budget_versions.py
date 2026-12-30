@@ -232,9 +232,10 @@ def test_stays_tab_shows_live_hotel_suggestions_without_lodging_table():
         "payload": {
             "city": "杭州", "checkin": "2026-12-29", "checkout": "2026-12-31",
             "nights": 2, "is_live": True,
+            "near": {"query": "西湖", "name": "西湖", "radius_m": 3000},
             "hotels": [
                 {"name": "西湖边酒店", "price_per_night_cny": 468,
-                 "total_price_cny": 936, "rank": 1,
+                 "total_price_cny": 936, "rank": 1, "distance_m": 856,
                  "booking_url": "https://example.com/h/1"},
                 {"name": "河坊街客栈", "price_per_night_cny": 388,
                  "total_price_cny": 776, "rank": 2},
@@ -247,4 +248,6 @@ def test_stays_tab_shows_live_hotel_suggestions_without_lodging_table():
     assert "西湖边酒店" in html and "￥468/晚" in html and "全程 ￥936" in html
     assert "河坊街客栈" in html
     assert "Trip.com 公开页参考价" in html
+    assert "按距 西湖 由近到远" in html and "直线 3.0 公里内" in html
+    assert "距西湖 约 856 米" in html
     assert "这一段对话还没有附近住宿表格" not in html

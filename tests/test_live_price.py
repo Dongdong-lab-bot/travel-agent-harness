@@ -289,10 +289,18 @@ def test_prompt_and_descriptions_keep_nearby_poi_and_live_prices_separate():
     assert 'search_nearby(keyword="酒店")' in prompt
     assert "每条结果同时写出工具返回的 `address` 作为具体地址" in prompt
     assert "不能编造或补全门牌号" in prompt
+    # 按景点/地标查附近带价酒店（near）：建议酒店就是景点旁那家，不得拿全城最低价顶替
+    assert "**加传 `near`**" in prompt
+    assert "住迪士尼旁边" in prompt
+    assert "不要拿全城最低价酒店顶替" in prompt
+    assert "按 `distance_m` 由近到远排序" in prompt
+    assert "必须加传 `near`" in prompt
 
     registry = build_default_registry()
     live_desc = registry.get("search_live_hotels").description
-    assert "只按**城市**整城搜索" in live_desc
+    assert "不传 near 时按城市整城查询、按总价排序" in live_desc
+    assert "带 near 时还返回每家的 distance_m" in live_desc
+    assert "rank=1 就是离该点最近的有价酒店" in live_desc
     assert "不要把这些价格挂到" in live_desc
     nearby_desc = registry.get("search_nearby").description
     assert "NO prices" in nearby_desc
@@ -350,3 +358,129 @@ def test_prompt_only_fetches_photos_when_explicitly_or_introducing_spot():
     assert "用户明确要图" in prompt and "推荐景点" in prompt and "想了解某个景点" in prompt
     assert "不要调 `spot_photos`" in prompt
     assert "广州长隆门票" in prompt
+
+
+def test_search_live_hotels_near_keeps_only_in_radius_and_sorts_by_distance(monkeypatch):
+    """near：只留半径内、有坐标、有展示价的酒店，按直线距离由近到远（不是按价格）。"""
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+    monkeypatch.setattr(
+        live_price,
+        "_resolve_near_anchor",
+        lambda near, city: {"name": "测试乐园", "lat": 31.1000, "lng": 121.6000},
+    )
+    monkeypatch.setattr(
+        live_price,
+        "_near_candidate_hotels",
+        lambda *args, **kwargs: {"501": "近店", "504": "更近店", "502": "远店", "503": "无坐标店"},
+    )
+    monkeypatch.setattr(live_price, "_fetch_hotel_html", lambda url: (HOTEL_HTML, url, "http_html"))
+    named = {
+        "501": [{"name": "近店", "price_per_night_cny": 300, "total_price_cny": 600,
+                 "hotel_id": "501", "booking_url": "u501",
+                 "location": {"lat": 31.1010, "lng": 121.6000}}],
+        "504": [{"name": "更近店", "price_per_night_cny": 900, "total_price_cny": 1800,
+                 "hotel_id": "504", "booking_url": "u504",
+                 "location": {"lat": 31.1003, "lng": 121.6000}}],
+        "502": [{"name": "远店", "price_per_night_cny": 100, "total_price_cny": 200,
+                 "hotel_id": "502", "booking_url": "u502",
+                 "location": {"lat": 31.3000, "lng": 121.6000}}],
+        "503": [{"name": "无坐标店", "price_per_night_cny": 50, "total_price_cny": 100,
+                 "hotel_id": "503", "booking_url": "u503"}],
+    }
+    monkeypatch.setattr(
+        live_price,
+        "search_named_hotel_rows",
+        lambda city_id, hid, word, ci, co, a, r: (named.get(hid, []), "u"),
+    )
+
+    data = json.loads(
+        live_price.search_live_hotels("杭州", "2026-12-25", "2026-12-27",
+                                      near="测试乐园", radius=2000)
+    )
+    assert "error" not in data
+    assert data["sort"] == "distance"
+    assert [h["name"] for h in data["hotels"]] == ["更近店", "近店"]
+    assert [h["rank"] for h in data["hotels"]] == [1, 2]
+    assert data["hotels"][0]["distance_m"] < data["hotels"][1]["distance_m"] < 2000
+    assert data["near"]["query"] == "测试乐园" and data["near"]["name"] == "测试乐园"
+    assert data["near"]["radius_m"] == 2000
+    assert data["near"]["in_radius_count"] == 2
+    assert "distance_m" in data["price_note"]
+    # 整城页那几张没有坐标的便宜卡不能冒充附近酒店
+    assert all(h["hotel_id"] in ("501", "504") for h in data["hotels"])
+
+
+def test_search_live_hotels_near_empty_does_not_fall_back_to_city_cheapest(monkeypatch):
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+    monkeypatch.setattr(
+        live_price,
+        "_resolve_near_anchor",
+        lambda near, city: {"name": "测试乐园", "lat": 31.1000, "lng": 121.6000},
+    )
+    monkeypatch.setattr(live_price, "_near_candidate_hotels", lambda *a, **k: {"502": "远店"})
+    monkeypatch.setattr(live_price, "_fetch_hotel_html", lambda url: (HOTEL_HTML, url, "http_html"))
+    monkeypatch.setattr(
+        live_price,
+        "search_named_hotel_rows",
+        lambda *a, **k: ([{"name": "远店", "price_per_night_cny": 100, "total_price_cny": 200,
+                           "hotel_id": "502", "location": {"lat": 31.3000, "lng": 121.6000}}], "u"),
+    )
+    data = json.loads(
+        live_price.search_live_hotels("杭州", "2026-12-25", "2026-12-27", near="测试乐园", radius=1000)
+    )
+    assert data["hotels"] == [] and data["count"] == 0
+    assert data["near"]["in_radius_count"] == 0
+    assert "不要拿全城低价酒店顶替" in data["note"]
+
+
+def test_search_live_hotels_near_unknown_place_errors_without_fetching(monkeypatch):
+    monkeypatch.setattr(live_price, "_china_today", lambda: date(2026, 12, 18))
+    monkeypatch.setattr(live_price, "_resolve_near_anchor", lambda near, city: None)
+
+    def forbidden(_url):
+        raise AssertionError("near 无法定位时不应联网")
+
+    monkeypatch.setattr(live_price, "_fetch_hotel_html", forbidden)
+    data = json.loads(
+        live_price.search_live_hotels("杭州", "2026-12-25", "2026-12-27", near="完全不存在的地点")
+    )
+    assert "cannot locate" in data["error"]
+    assert "不要拿全城结果冒充附近酒店" in data["hint"]
+
+
+def test_near_candidates_use_map_nearby_hotel_names_as_keyword_queries(monkeypatch):
+    """Trip.com 对景点名联想不全（迪士尼漏了玩具总动员酒店），要拿地图周边酒店名补联想。"""
+    from agent_harness.tools import map as maps
+
+    seen: dict = {}
+
+    def fake_nearby(keyword, **kwargs):
+        seen["nearby_kwargs"] = kwargs
+        return json.dumps({"results": [{"name": "上海迪士尼度假区玩具总动员酒店"}]})
+
+    def fake_hits(*args, **kwargs):
+        seen["keywords"] = args[1]
+        return [
+            {"query": "上海迪士尼度假区玩具总动员酒店", "keyword": "玩具總動員酒店",
+             "trip_type": "H", "hotel_id": "4687213", "city_id": 2},
+            {"query": "x", "keyword": "别城酒店", "trip_type": "H", "hotel_id": "999", "city_id": 33},
+        ]
+
+    monkeypatch.setattr(maps, "search_nearby", fake_nearby)
+    monkeypatch.setattr(live_price, "keyword_hotel_candidates", fake_hits)
+    got = live_price._near_candidate_hotels(
+        "上海", 2, {"name": "上海迪士尼乐园", "lat": 31.144039, "lng": 121.660317},
+        3000, "2026-12-25", "2026-12-27",
+    )
+    assert got == {"4687213": "玩具總動員酒店"}
+    assert "上海迪士尼乐园" in seen["keywords"]
+    assert "上海迪士尼度假区玩具总动员酒店" in seen["keywords"]
+    assert seen["nearby_kwargs"]["radius"] == 3000
+
+
+def test_hotel_cache_key_separates_near_and_radius():
+    base = live_price._hotel_cache_key("上海", "2026-12-25", "2026-12-27")
+    near = live_price._hotel_cache_key("上海", "2026-12-25", "2026-12-27", near="上海迪士尼乐园")
+    wider = live_price._hotel_cache_key("上海", "2026-12-25", "2026-12-27",
+                                        near="上海迪士尼乐园", radius=8000)
+    assert base != near and near != wider

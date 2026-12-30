@@ -1160,30 +1160,173 @@ def _hotel_cache_key(
     limit: int = 5,
     min_price: int = 0,
     max_price: int = 0,
+    near: str = "",
+    radius: int = 5000,
 ) -> str:
+    near_text = _clean_text(near)
     return tool_cache.make_key(
         "search_live_hotels",
-        [str(city).strip(), str(checkin).strip(), str(checkout).strip()],
+        [str(city).strip(), str(checkin).strip(), str(checkout).strip(), near_text],
         {
             "adults": clamp_int(adults, 1, 9, 2),
             "rooms": clamp_int(rooms, 1, 5, 1),
             "limit": clamp_int(limit, 1, 5, 5),
             "min_price": max(0, clamp_int(min_price, 0, 100000, 0)),
             "max_price": max(0, clamp_int(max_price, 0, 100000, 0)),
+            "radius": clamp_int(radius, 200, 30000, 5000) if near_text else 0,
         },
     )
+
+
+def _resolve_near_anchor(near_text: str, city: str) -> dict[str, Any] | None:
+    """把 near（景点/地标名或 GCJ-02 '纬度,经度'）解析成锚点坐标。"""
+    from agent_harness.tools import map as maps
+
+    coords = maps._tencent.parse_lat_lng(near_text)
+    if coords:
+        lat, lng = coords
+        return {"name": near_text, "lat": lat, "lng": lng}
+    try:
+        origin = maps._resolve_by_city(near_text, _city_key(city) or _clean_text(city), "near")
+    except Exception:  # noqa: BLE001 —— 地图失败按找不到处理，不中断本次查询
+        origin = None
+    if not isinstance(origin, dict):
+        return None
+    loc = origin.get("location") or {}
+    try:
+        lat, lng = float(loc.get("lat")), float(loc.get("lng"))
+    except (TypeError, ValueError):
+        return None
+    return {"name": _clean_text(origin.get("name") or near_text), "lat": lat, "lng": lng}
+
+
+def _near_candidate_hotels(
+    city: str,
+    city_id: int,
+    anchor: dict[str, Any],
+    radius_m: int,
+    checkin: str,
+    checkout: str,
+) -> dict[str, str]:
+    """按景点/地标名联想 Trip.com 酒店条目，返回 {hotel_id: 单店搜索词}。
+
+    Trip.com 对景点名的联想并不全（如「上海迪士尼乐园」漏了旁边的玩具总动员酒店），
+    所以再用地图周边查到的酒店店名补一轮联想；地图店名只当搜索线索，
+    最终返回的店名/价格/坐标仍全部来自 Trip.com 自己的页面，不与地图 POI 拼接。
+    """
+    from agent_harness.tools import map as maps
+
+    name = _clean_text(anchor.get("name") or "")
+    city_text = _clean_text(city)
+    queries: list[str] = [q for q in (name, f"{name} 酒店" if name else "") if q]
+    try:
+        nearby = json.loads(
+            maps.search_nearby(
+                "酒店",
+                lat=anchor["lat"],
+                lng=anchor["lng"],
+                city=name or city_text,
+                radius=clamp_int(radius_m, 100, 50000, 3000),
+                limit=10,
+            )
+        )
+    except Exception:  # noqa: BLE001 —— 地图失败时只用景点名联想
+        nearby = {}
+    for poi in (nearby.get("results") or [])[:10] if isinstance(nearby, dict) else []:
+        if not isinstance(poi, dict):
+            continue
+        poi_name = _clean_text(poi.get("name"))
+        if not poi_name:
+            continue
+        queries.append(poi_name)
+        if city_text and poi_name.startswith(city_text) and len(poi_name) > len(city_text):
+            queries.append(poi_name[len(city_text):])
+    queries = list(dict.fromkeys(queries))[:14]
+    try:
+        hits = keyword_hotel_candidates(city_id, queries, checkin, checkout)
+    except Exception:  # noqa: BLE001 —— 关键词联想失败按没找到处理
+        return {}
+    candidates: dict[str, str] = {}
+    for hit in hits:
+        if hit.get("city_id") not in (None, city_id):
+            continue
+        hid = str(hit.get("hotel_id") or "")
+        if not re.fullmatch(r"[1-9][0-9]{0,15}", hid) or hid in candidates:
+            continue
+        candidates[hid] = _clean_text(hit.get("keyword") or hit.get("query") or name)
+        if len(candidates) >= 16:
+            break
+    return candidates
+
+
+def _near_named_hotel_rows(
+    city: str,
+    city_id: int,
+    anchor: dict[str, Any],
+    radius_m: int,
+    checkin: str,
+    checkout: str,
+    adults: int,
+    rooms: int,
+    low: int,
+    high: int,
+) -> tuple[list[dict[str, Any]], int]:
+    """逐家打开单店页拿 Trip.com 本轮展示价，保留半径内、坐标可核验的有价酒店。
+
+    返回 ``(rows, candidate_count)``；每行带 ``distance_m``（直线距离，米）。
+    """
+    from agent_harness.tools import _batch, map as maps
+
+    candidates = _near_candidate_hotels(city, city_id, anchor, radius_m, checkin, checkout)
+    if not candidates:
+        return [], 0
+
+    def fetch_one(pair: tuple[str, str]) -> list[dict[str, Any]]:
+        hid, word = pair
+        rows, _url = search_named_hotel_rows(city_id, hid, word, checkin, checkout, adults, rooms)
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if str(row.get("hotel_id") or "") != hid:
+                continue
+            loc = row.get("location") or {}
+            try:
+                lat, lng = float(loc["lat"]), float(loc["lng"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            dist = maps._haversine_meters(anchor["lat"], anchor["lng"], lat, lng)
+            if dist > radius_m:
+                continue
+            nightly = row.get("price_per_night_cny")
+            if low > 0 and (nightly is None or nightly < low):
+                continue
+            if high > 0 and (nightly is None or nightly > high):
+                continue
+            row = dict(row)
+            row["distance_m"] = int(round(dist))
+            out.append(row)
+        return out
+
+    rows = [row for group in _batch.collect(fetch_one, list(candidates.items()), 40) for row in group]
+    return rows, len(candidates)
 
 
 @tool(
     name="search_live_hotels",
     description=(
         "个人自用：读取 Trip.com 中文酒店公开搜索页的**当前展示价**。"
-        "附近酒店询价请改用 search_nearby_prices。本工具仅在用户给出目的地城市、入住日期、离店日期（以及人数/房间数若有）时调用。"
-        "返回真实酒店名、页面每晚展示价、连住总价、免费取消信息和详情链接；"
+        "附近酒店只问位置/距离用 search_nearby；附近住宿要本店公开参考价用 search_nearby_prices。"
+        "本工具在用户给出目的地城市、入住日期、离店日期（以及人数/房间数若有）时调用。"
+        "返回真实酒店名、页面每晚展示价、连住总价、免费取消信息、详情链接，"
+        "带 near 时还返回每家的 distance_m（到该点的直线距离，米）；"
         "默认按总价从低到高返回最多 5 家。`city` 可传常见中文城市名或 Trip.com 数字城市 ID；"
         "`checkin`/`checkout` 格式 YYYY-MM-DD；`adults` 默认 2、`rooms` 默认 1、`limit` 最多 5；"
-        "`max_price` 可限制每晚预算（CNY）。只按**城市**整城搜索（没有坐标/半径，"
-        "不按距离筛选，结果按总价排序），返回的店名只可与本工具自己的返回对应："
+        "`max_price` 可限制每晚预算（CNY）。"
+        "**按景点/地标找附近酒店（带价）**：传 `near`（景点/地标名如 上海迪士尼乐园，"
+        "或 GCJ-02 '纬度,经度'）与 `radius`（直线半径米，默认 5000）——"
+        "只返回该点 radius 米内、Trip.com 本轮有展示价且有坐标的酒店，按 distance_m 由近到远排序"
+        "（rank=1 就是离该点最近的有价酒店），结果自带 `near` 回显景点名/坐标/半径；"
+        "找不到或没结果就如实说，不要编造。不传 near 时按城市整城查询、按总价排序。"
+        "返回的店名只可与本工具自己的返回对应："
         "不要把这些价格挂到 `search_nearby`/`find_stay` 等地图 POI 店名上。"
         "结果来自公开页而不是官方实时 API，"
         "价格/房态会变，必须注明参考价、来源与查询时间，以预订页支付金额为准；"
@@ -1200,9 +1343,23 @@ def _hotel_cache_key(
             "checkout": {"type": "string", "description": "离店日期 YYYY-MM-DD（必须晚于入住）"},
             "adults": {"type": "integer", "description": "成人人数 1-9，默认 2", "default": 2},
             "rooms": {"type": "integer", "description": "房间数 1-5，默认 1", "default": 1},
-            "limit": {"type": "integer", "description": "按总价排序返回前几家，1-5，默认 5", "default": 5},
+            "limit": {"type": "integer", "description": "按排序返回前几家，1-5，默认 5", "default": 5},
             "min_price": {"type": "integer", "description": "每晚最低价 CNY（可选，0=不限）", "default": 0},
             "max_price": {"type": "integer", "description": "每晚最高价 CNY（可选，0=不限）", "default": 0},
+            "near": {
+                "type": "string",
+                "description": (
+                    "想住在旁边的景点/地标名（如 上海迪士尼乐园）或 GCJ-02 '纬度,经度'；"
+                    "给了就只查该点 radius 米内的有价酒店并按直线距离由近到远排序；"
+                    "不传则按城市整城查询、按总价排序"
+                ),
+                "default": "",
+            },
+            "radius": {
+                "type": "integer",
+                "description": "配合 near 使用的直线半径（米），200-30000，默认 5000；不传 near 时忽略",
+                "default": 5000,
+            },
         },
         "required": ["city", "checkin", "checkout"],
     },
@@ -1217,18 +1374,23 @@ def search_live_hotels(
     limit: int = 5,
     min_price: int = 0,
     max_price: int = 0,
+    near: str = "",
+    radius: int = 5000,
 ) -> str:
     """读取 Trip.com 公开酒店搜索页的当前展示价（JSON 文本）。
 
     只查 Trip.com：城市不认识、页面无价、被验证或解析失败时如实返回错误/空结果，
-    不编价格、不切换其他报价源。
+    不编价格、不切换其他报价源。给了 near 时只返回该点 radius 米内有价且有坐标的酒店，
+    按直线距离由近到远排序。
     """
     return _hotel_search(city, checkin, checkout, adults, rooms,
-                         clamp_int(limit, 1, 5, 5), min_price, max_price)
+                         clamp_int(limit, 1, 5, 5), min_price, max_price,
+                         near, radius)
 
 
-def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, max_price=0):
-    """展示只取前五，匹配可用同一次响应中所有有价酒店。"""
+def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, max_price=0,
+                  near="", radius=5000):
+    """展示只取前五，匹配可用同一次响应中所有有价酒店；给了 near 则按直线距离筛选排序。"""
     try:
         start = _parse_date(checkin, "checkin")
         end = _parse_date(checkout, "checkout")
@@ -1276,6 +1438,21 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
         )
 
     url = _hotel_url(city_id, start.isoformat(), end.isoformat(), pax, room_count)
+    near_text = _clean_text(near)
+    anchor: dict[str, Any] | None = None
+    radius_m = 0
+    if near_text:
+        anchor = _resolve_near_anchor(near_text, _clean_text(city))
+        if anchor is None:
+            return err(
+                "LiveHotelError: cannot locate the place given in near",
+                near=near_text,
+                hint=(
+                    "请换成更完整的景点/地标名，或传 GCJ-02 '纬度,经度' 坐标；"
+                    "确认不了地点就不要拿全城结果冒充附近酒店。"
+                ),
+            )
+        radius_m = clamp_int(radius, 200, 30000, 5000)
     try:
         html, final_url, method = _fetch_hotel_html(url)
     except Exception as exc:  # noqa: BLE001
@@ -1310,18 +1487,82 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
             min_price=low,
             max_price=high,
         )
-        # 上面用 limit=200 排序全部，这里再取请求的条数；保持 rank 按请求顺序。
-        rows = []
-        for idx, row in enumerate(all_rows[:lim], start=1):
-            row = dict(row)
-            row["rank"] = idx
-            rows.append(row)
     except Exception as exc:  # noqa: BLE001
         return err(
             f"LiveHotelError: 页面解析失败：{type(exc).__name__}: {exc}"[:300],
             city_id=city_id,
             source_url=final_url or url,
         )
+
+    near_info: dict[str, Any] | None = None
+    if anchor is not None:
+        from agent_harness.tools import map as maps
+
+        named_rows, named_candidates = _near_named_hotel_rows(
+            _clean_text(city),
+            city_id,
+            anchor,
+            radius_m,
+            start.isoformat(),
+            end.isoformat(),
+            pax,
+            room_count,
+            low,
+            high,
+        )
+        kept: dict[str, dict[str, Any]] = {}
+        for row in named_rows + all_rows:
+            loc = row.get("location") or {}
+            try:
+                dist = maps._haversine_meters(
+                    anchor["lat"], anchor["lng"], float(loc["lat"]), float(loc["lng"])
+                )
+            except (TypeError, ValueError, KeyError):
+                continue
+            if dist > radius_m:
+                continue
+            key = str(row.get("hotel_id") or "") or str(row.get("name") or "")
+            if not key:
+                continue
+            # 单店页行（已核验 hotel_id 且自带坐标/价格）优先于整城页里同编号的行
+            if key in kept and row.get("distance_m") is None:
+                continue
+            item = dict(row)
+            item["distance_m"] = int(round(dist))
+            item.pop("rank", None)
+            kept[key] = item
+        ranked = sorted(
+            kept.values(),
+            key=lambda r: (
+                r["distance_m"],
+                r.get("total_price_cny")
+                if r.get("total_price_cny") is not None
+                else r.get("price_per_night_cny")
+                if r.get("price_per_night_cny") is not None
+                else 10**12,
+            ),
+        )
+        rows = []
+        for idx, row in enumerate(ranked[:lim], start=1):
+            row["rank"] = idx
+            row["currency"] = "CNY"
+            rows.append(row)
+        near_info = {
+            "query": near_text,
+            "name": anchor["name"],
+            "lat": anchor["lat"],
+            "lng": anchor["lng"],
+            "radius_m": radius_m,
+            "candidates_checked": named_candidates + len(all_rows),
+            "in_radius_count": len(ranked),
+        }
+    else:
+        # 上面用 limit=200 排序全部，这里再取请求的条数；保持 rank 按请求顺序。
+        rows = []
+        for idx, row in enumerate(all_rows[:lim], start=1):
+            row = dict(row)
+            row["rank"] = idx
+            rows.append(row)
 
     payload: dict[str, Any] = {
         "city": _clean_text(city),
@@ -1353,4 +1594,24 @@ def _hotel_search(city, checkin, checkout, adults, rooms, limit, min_price=0, ma
             "请打开 source_url 确认。"
         ),
     }
+    if near_info is not None:
+        payload["near"] = near_info
+        payload["sort"] = "distance"
+        payload["price_note"] += (
+            f"；distance_m 是各酒店到「{near_info['name']}」的球面直线距离（米），"
+            "已按距离由近到远排序。"
+        )
+        payload["note"] = (
+            f"只列出距「{near_info['name']}」直线 {radius_m} 米内、Trip.com 本轮有展示价且"
+            "有坐标的酒店，按 distance_m 由近到远排序（rank=1 为最近的有价酒店）。"
+            "没出现在列表里不代表附近没有酒店（可能无房、未收录、超出半径或页面未返回），"
+            "不要编造店名或价格；可以加大 radius 再查。"
+        )
+        if not rows:
+            payload["note"] += (
+                " 本次半径内没有查到带展示价的酒店：如实说明，不要拿全城低价酒店顶替，"
+                "可建议放大 radius 或换附近地标再查。"
+            )
+    else:
+        payload["sort"] = "price"
     return json.dumps(payload, ensure_ascii=False)

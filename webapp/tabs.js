@@ -3734,6 +3734,10 @@
     }
     sub.push("共 " + rows.length + " 家");
     if (isLive) sub.push("Trip.com 公开页参考价");
+    if (p.near && p.near.name) {
+      sub.push("按距 " + p.near.name + " 由近到远" +
+        (p.near.radius_m ? "（直线 " + fmtStayDistance(p.near.radius_m) + "内）" : ""));
+    }
     var body = rows.map(function (h, i) {
       if (!h || typeof h !== "object") return "";
       var name = String(h.name || h.hotel_name || ("酒店 " + (i + 1)));
@@ -3750,6 +3754,10 @@
       }
       var addr = String(h.address || h.location_text || h.area ||
         (typeof h.location === "string" ? h.location : "") || "").trim();
+      if (!addr && h.distance_m != null && isFinite(Number(h.distance_m))) {
+        addr = "距" + ((p.near && p.near.name) ? p.near.name : "所选地点") +
+          " 约 " + fmtStayDistance(Number(h.distance_m));
+      }
       var link = String(h.booking_url || "").trim();
       return "<tr>" +
         '<td class="stay-name-cell"><span class="stay-name">' + esc(name) + "</span></td>" +

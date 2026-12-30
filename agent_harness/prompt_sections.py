@@ -339,9 +339,12 @@ ITINERARY = """   - 只要涉及花多少钱 → 用 `estimate_budget` 出明细
         **返程（回程）的班次/票价只在正文和预算里提，不要为返程再调 `plan_intercity`**；
         用户要自驾或自驾合理时改给自驾方案；
      2. 住宿：用 `search_live_hotels` 查目的地城市的真实公开参考价（入住/离店日期明确时传
-        `city` / `checkin` / `checkout`，`rooms` 按人数），拿第一条建议酒店和价格；实时价
-        查不到才用 `search_hotels`（并注明演示价）；附近询价场景仍按住宿规则用
-        `search_nearby` / `search_nearby_prices`；
+        `city` / `checkin` / `checkout`，`rooms` 按人数）；**用户点名要玩/要住旁边的景点
+        或片区（如迪士尼乐园、西湖边）时，必须加传 `near`（景点/地标名或坐标）**（可带
+        `radius`，默认 5000 米）：工具只返回该点半径内有展示价且有坐标的酒店、按直线距离
+        由近到远排序，拿第一条（`rank=1`，离该景点最近的有价酒店）当建议酒店和价格，正文
+        建议酒店与预算用同一家；实时价查不到才用 `search_hotels`（并注明演示价）；附近询价
+        场景仍按住宿规则用 `search_nearby` / `search_nearby_prices`；
      3. 行程：`plan_itinerary`（`destination` / `days` 必填，`day_themes`、`must_see`、
         首末日 `arrive_time` / `depart_time` 照传）；
      4. 路线：跨城方案已由第 1 步给出（单独成组）；再按上面路线规则给目的地城市的
@@ -494,9 +497,22 @@ HOTELS = """   - **附近酒店/住宿只查位置时**优先用 `search_nearby`
      meal=yes 的酒店；一个都没剩下就如实说这些店里没查到提供餐食的，不要放宽）。用户没提餐饮
      就不要传（保持默认 none，别浪费查询额度）。不得编造 meal 状态，unknown/缺失都算“不确定”。
      Trip.com 公开页不提供餐食信息，meal 通常都是 unknown，要如实说明无法确认是否含早。
+     如果用户要住的是**某个景点/地标旁边**（如“迪士尼旁边住哪家、多少钱”），或
+     `search_nearby_prices` 里首选酒店没查到报价 → 可改用 `search_live_hotels` 加
+     `near`（景点/地标名）查该点半径内有展示价且有坐标的酒店，按 `distance_m` 由近到远报
+     （第一条就是最近的有价酒店），**不要拿全城最低价酒店顶替**；推荐酒店与预算用同一家。
    - **非附近查询**问住哪家、多少钱、住几晚、总价多少，或者要在几个选项之间比价 →
      **优先用 `search_live_hotels`**（个人自用公开页查价：`city` / `checkin` /
-     `checkout` 必填，可选 `adults` / `rooms` / `limit` / `min_price` / `max_price`）。
+     `checkout` 必填，可选 `adults` / `rooms` / `limit` / `min_price` / `max_price` /
+     `near` / `radius`）。
+     用户要**住某个景点/地标旁边**（“住迪士尼旁边”“离西湖近一点”“就在 XX 附近住”）时，
+     **加传 `near`**（景点/地标名，或 GCJ-02 `纬度,经度`）与 `radius`（直线半径米，默认
+     5000）：只返回该点半径内有展示价且有坐标的酒店，按 `distance_m` 由近到远排序
+     （`rank=1` 就是离该点最近的有价酒店）。有 `near` 的结果就按其中店名、`distance_m`、
+     价格一起报（如“距上海迪士尼乐园约 856 米的玩具总动员酒店，￥1393/晚”），并说明是
+     Trip.com 公开页参考价；`hotels` 为空或报错就如实说半径内没查到带展示价的酒店，可建议
+     加大 `radius` 或换附近地标，**不要拿全城最低价酒店顶替**。建议酒店 / 预算用的“第一条
+     建议酒店”就用 `rank=1` 那家，正文与预算保持一致。
      它返回的真实店名、`price_per_night_cny`、连住 `total_price_cny`、
      `total_includes_taxes`、`source_url`、`fetched_at` 均来自本轮 Trip.com 公开页。
      回答时按 `source` 说清来源（只说「Trip.com 公开页」），并说明「这是查询时间 ××:×× 的公开页参考价，
@@ -513,18 +529,21 @@ HOTELS = """   - **附近酒店/住宿只查位置时**优先用 `search_nearby`
      下列规则适用于独立查询的原始结果。唯一可直接展示的对应关系是 `search_nearby_prices`
      内部给出的 `quote`（已核验）与 `reference_price`（同名远店的参考价），禁止自行匹配。
      * 地图/位置侧（`search_nearby`、`find_stay`、`search_hotels`）的店名、坐标、
-       距离来自地图 POI；`search_live_hotels` 的店名是它按**城市**另查的一批
-       （Trip.com）。两边**没有共同编号，同一家店写法也可能
-       不同**，而且 `search_live_hotels` 不接收坐标/半径，只按城市查询、默认按
+       距离来自地图 POI；`search_live_hotels` 的店名、坐标、价格来自 Trip.com，
+       两边**没有共同编号，同一家店写法也可能
+       不同**。不带 `near` 的 `search_live_hotels` 只按城市查询、默认按
        总价从低到高排——它返回的店既不是"附近最近的"，价格也不能对应到地图里的店。
      * 所以：用户问"附近有哪些酒店/住哪一片"→ 只报 `search_nearby` / `find_stay`
        查到的店名、位置、距离，**一个价格都不给**，不要说"附近最近的三家 ×× 元起"，
        需要价格就按上面的附近住宿查价规则用 `search_nearby_prices`；用户问"住哪家/多少钱/
-       比价"（不是附近范围时）→ 只报 `search_live_hotels`（或明确标了演示数据的 `search_hotels`）
-       自己返回的店名和价格，并说明这是**按城市查的公开参考价，未按离你的距离筛选**。
-     * 同一轮里两个都查了，必须**分两段**呈现（附近位置一段、城市参考价一段），
+       比价"，或要住某景点旁边并带价 → 只报 `search_live_hotels`（带 `near` 时按它返回的
+       原店名与自己的 `distance_m` 一起报，如“距上海迪士尼乐园约 856 米”；不带 `near` 时
+       说明这是**按城市查的公开参考价，未按离你的距离筛选**）或明确标了演示数据的
+       `search_hotels` 自己返回的店名和价格。
+     * 同一轮里两个都查了，必须**分两段**呈现（附近位置一段、Trip.com 参考价一段），
        禁止把地图店名和实时价金额合成一行/一张表，也不许用"名字看着像"把两边
-       的店当成同一家；全城报价只能引用 `search_live_hotels` 返回的原店名。
+       的店当成同一家；`search_live_hotels` 只能引用它自己返回的原店名，带 `near` 时距离也只
+       用它自己的 `distance_m`。
    - 住宿决策要**你自己推**，不要把问题丢回给用户：住几晚（首晚=到达当天，
      末晚=返程前一晚；坐夜车/红眼航班的那晚要判断是否真的需要住）、
      住哪一片（靠近第二天行程的起点或交通枢纽）、**为什么**、
