@@ -1442,7 +1442,10 @@ def reset_cache() -> None:
         "a different `train_code` and a distinct `plan` label -- the route page groups "
         "each labelled plan separately. "
         "Flights have NO real timetable here: flight times are estimated and marked "
-        "`estimated: true`; never quote them as a real departure time."
+        "`estimated: true`; never quote them as a real departure time. "
+        "By default plan ONLY the outbound trip to the destination city: do NOT call "
+        "this tool for the return leg unless the user explicitly asks for a return "
+        "route/plan (return train or flight numbers can still be quoted in the reply)."
     ),
     parameters={
         "type": "object",

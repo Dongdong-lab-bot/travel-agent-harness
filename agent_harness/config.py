@@ -80,7 +80,10 @@ class Config:
     #: 2026-12-30 调到 16：整段规划现在默认要给「前往两套 + 游览两套」方案（跨城
     #: ``plan_intercity`` 两次、游览链多段 ``plan_route``），加上行程、住宿、预算，
     #: 12 轮实测两次都被强制收尾（预算/游览路线来不及出）。
-    max_steps: int = 16
+    #:
+    #: 2026-12-30 再调到 20：多城市（两个目的地城市）整段规划要出每城的
+    #: 「前往两套 + 游览两套」，再加住宿、行程、预算，16 轮不够用。
+    max_steps: int = 20
     max_repeats: int = 2
     temperature: float = 0.7
     max_tokens: int = 4096
@@ -126,7 +129,7 @@ class Config:
             base_url=_env_str("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL),
             model=_env_str("DEEPSEEK_MODEL", DEFAULT_MODEL),
             thinking=_env_str("DEEPSEEK_THINKING", "disabled"),
-            max_steps=_env_int("AGENT_MAX_STEPS", 16),
+            max_steps=_env_int("AGENT_MAX_STEPS", 20),
             max_repeats=_env_int("AGENT_MAX_REPEATS", 2),
             temperature=_env_float("AGENT_TEMPERATURE", 0.7),
             max_tokens=_env_int("AGENT_MAX_TOKENS", 4096),

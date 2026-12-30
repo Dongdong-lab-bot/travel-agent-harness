@@ -1192,13 +1192,23 @@ def test_prompt_fixes_when_routes_are_given(registry):
     assert "用户**明确要路线**" in VACATION_SYSTEM_PROMPT
     assert "路线分两种" in VACATION_SYSTEM_PROMPT
     assert "前往目的城市景点的交通/自驾路线两套方案" in VACATION_SYSTEM_PROMPT
+    assert "默认只给前往\n              目的城市" in VACATION_SYSTEM_PROMPT
+    assert "不给返程方案" in VACATION_SYSTEM_PROMPT
     assert "游览多个景点的路线两套方案" in VACATION_SYSTEM_PROMPT
     assert "只有一个景点**时不加游览方案" in VACATION_SYSTEM_PROMPT
+    assert "也不要调 `plan_route` 给「到达站→景点」" in VACATION_SYSTEM_PROMPT
+    assert "不要为返程再调 `plan_intercity`" in VACATION_SYSTEM_PROMPT
+    intercity_desc = registry.get("plan_intercity").description
+    assert "plan ONLY the outbound trip" in intercity_desc
+    assert "do NOT call this tool for the return leg" in intercity_desc
+    assert "不要为返程调 `plan_intercity` 或生成返程方案" in VACATION_SYSTEM_PROMPT
     assert "景点、酒店、餐厅" in VACATION_SYSTEM_PROMPT
     assert "用户当前就在目的城市（市内）" in VACATION_SYSTEM_PROMPT
     assert "交通方式怎么选" in VACATION_SYSTEM_PROMPT
     assert "不要问「要不要把路线画到地图上」" in VACATION_SYSTEM_PROMPT
     assert "要画路线随时说一声" in VACATION_SYSTEM_PROMPT
+    assert "不要改用\n        `search` / `fetch` / `fetch_js` 去网页补查" in VACATION_SYSTEM_PROMPT
+    assert "整段规划里 `search` / `fetch` 合计" in VACATION_SYSTEM_PROMPT
     assert "必须实际生成**游览多个景点的路线两套方案**" in VACATION_SYSTEM_PROMPT
     assert "不要问「要不要把路线画到地图上」" in VACATION_SYSTEM_PROMPT
     assert "要不要我把每天的路线画到地图上？" not in VACATION_SYSTEM_PROMPT
