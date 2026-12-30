@@ -113,6 +113,7 @@ def make_row(
     to_no: str = "13",
     seat_types: str = "9MOO",
     day: str = "20261020",
+    yp_info: str = "",
 ) -> str:
     """按 12306 的"竖线分隔"格式造一行真实结构的记录。
 
@@ -134,6 +135,7 @@ def make_row(
     fields[16] = from_no
     fields[17] = to_no
     fields[35] = seat_types
+    fields[39] = yp_info  # 余票行自带的票价串（yp_info_new）
     for index, value in (seats or {}).items():
         fields[index] = value
     return "|".join(fields)
@@ -558,6 +560,67 @@ def test_search_train_with_price_merges_prices(monkeypatch):
     assert result["prices_fetched"] == 1
     assert result["trains"][0]["prices"]["二等座"] == "\uffe5553.0"
     assert result["trains"][0]["prices"]["商务座"] == "\uffe51995.0"
+
+
+#: 2027-01-05 深圳北→杭州东 G270 的真实 yp_info_new（实测 2026-12-30）
+G270_YP_INFO = "9249200011M123900021O077500021O077503000"
+
+
+def test_parse_inline_prices_decodes_yp_info_new():
+    prices = train.parse_inline_prices(G270_YP_INFO)
+    assert prices["商务座"] == "\uffe52492.0"
+    assert prices["一等座"] == "\uffe51239.0"
+    assert prices["二等座"] == "\uffe5775.0"
+    # 第 7 位标记 3 = 无座，价格与二等座相同
+    assert prices["无座"] == "\uffe5775.0"
+
+
+def test_parse_inline_prices_handles_empty_and_garbage():
+    assert train.parse_inline_prices("") == {}
+    assert train.parse_inline_prices(None) == {}
+    assert train.parse_inline_prices("short") == {}
+    # 全 0 价格视为没有票价
+    assert train.parse_inline_prices("O000000000") == {}
+
+
+def test_search_train_with_price_prefers_inline_fares(monkeypatch):
+    """余票行自带票价时直接用，不再请求 queryTicketPrice（该接口现在常返回空）。"""
+    rows = [make_row("G270", seats=G_SEATS, yp_info=G270_YP_INFO)]
+    session = _patch(monkeypatch, _happy_routes(rows))
+    result = json.loads(
+        train.search_train("北京", "上海", TRAVEL_DATE, with_price=True)
+    )
+    assert result["prices_fetched"] == 1
+    assert result["trains"][0]["prices"]["二等座"] == "\uffe5775.0"
+    assert "price_note" not in result
+    assert not [c for c in session.calls if "queryTicketPrice" in c["url"]]
+
+
+def test_search_train_reports_zero_fares_honestly(monkeypatch):
+    """票价接口返回空 data 时，说明没拿到价，不能谎称「只查了前几趟」。"""
+    empty_price = FakeResponse(json.dumps({"httpstatus": 200, "data": {}, "status": True}))
+    routes = [
+        ("station_name.js", FakeResponse(STATION_JS)),
+        ("leftTicket/init", FakeResponse("<html>init</html>")),
+        ("leftTicket/queryTicketPrice", empty_price),
+        ("leftTicket/query", FakeResponse(query_payload([make_row("G547", seats=G_SEATS)]))),
+    ]
+    _patch(monkeypatch, routes)
+    result = json.loads(
+        train.search_train("北京", "上海", TRAVEL_DATE, with_price=True)
+    )
+    assert result["prices_fetched"] == 0
+    assert "did not return fares" in result["price_note"]
+    assert "first 1 trains only" not in result["price_note"]
+
+
+def test_search_train_without_price_does_not_expose_inline_fares(monkeypatch):
+    rows = [make_row("G270", seats=G_SEATS, yp_info=G270_YP_INFO)]
+    _patch(monkeypatch, _happy_routes(rows))
+    result = json.loads(train.search_train("北京", "上海", TRAVEL_DATE))
+    assert "prices" not in result["trains"][0]
+    assert "with_price=true" in result["price_hint"]
+    assert "_internal" not in result["trains"][0]
 
 
 def test_search_train_price_failure_is_not_fatal(monkeypatch):

@@ -540,9 +540,17 @@ def apply_budget_suggestions(
                 price, seat = _seat_price(train.get("prices"))
                 if price is not None:
                     train_prices[code] = (price, seat)
-        for art in arts:
-            if not isinstance(art, dict):
-                continue
+        # 先看「建议班次」产物（plan_intercity 的 option，才是模型真正推荐的那趟），
+        # 没有再退到原始查询列表（search_train / search_live_flights 的第一条带价项）。
+        # 否则同轮先查了车次列表时，会把列表里最早发车的普速车当成建议班次。
+        def _is_suggested_trip(art: Any) -> bool:
+            p = art.get("payload") if isinstance(art, dict) else None
+            return isinstance(p, dict) and isinstance(p.get("option"), dict)
+
+        ordered_arts = [a for a in arts if _is_suggested_trip(a)] + [
+            a for a in arts if not _is_suggested_trip(a)
+        ]
+        for art in ordered_arts:
             sug = _transport_from_artifact(art, travelers, train_prices)
             if not sug:
                 continue

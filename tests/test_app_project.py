@@ -353,6 +353,40 @@ def test_budget_matches_train_price_to_plan_intercity_suggestion():
     assert "深圳北→杭州东" in out["adjustments"][0]["basis"]
 
 
+def test_budget_prefers_plan_intercity_choice_over_raw_search_list():
+    """同轮既有车次列表又有城际建议时，按建议的那趟算，不按列表第一趟。"""
+    raw_list = {
+        "kind": "trains",
+        "payload": {
+            "trains": [
+                {
+                    "train_no": "K3126",
+                    "from_station": "深圳北",
+                    "to_station": "杭州东",
+                    "prices": {"二等座": "￥579.0"},
+                },
+                {
+                    "train_no": "G270",
+                    "from_station": "深圳北",
+                    "to_station": "杭州东",
+                    "prices": {"二等座": "￥775.0"},
+                },
+            ]
+        },
+    }
+    chosen = {
+        "kind": "route",
+        "payload": {
+            "mode": "rail",
+            "option": {"code": "G270", "from_station": "深圳北", "to_station": "杭州东"},
+        },
+    }
+    out = project.apply_budget_suggestions(_budget_payload(), [raw_list, chosen])
+    assert out["breakdown"]["intercity_roundtrip"] == 775 * 2 * 2
+    assert "G270" in out["adjustments"][0]["basis"]
+    assert "K3126" not in out["adjustments"][0]["basis"]
+
+
 def test_budget_flags_mock_hotel_price():
     arts = [
         {

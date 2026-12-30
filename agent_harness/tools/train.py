@@ -405,6 +405,44 @@ def normalize_date(text: Any, today: _date | None = None) -> str:
 # --------------------------------------------------------------------------- #
 
 
+def parse_inline_prices(yp_info_new: str) -> dict[str, str]:
+    """解析余票行第 39 列 ``yp_info_new`` 里自带的票价。
+
+    12306 的余票查询响应里，每趟车已经带了票价串（实测 2026-12-30 仍有效）::
+
+        G270 二等座 775、一等座 1239、商务座 2492
+        "9249200011M123900021O077500021O077503000"
+
+    每 10 个字符一段：第 1 位是席别代码，第 2~6 位是价格×10（分位），
+    第 7 位是标记（``3`` 表示无座，与同段其他席别同价）。官方网站前端
+    也是按这个规则解码（``bJ`` 函数），比另外调 ``queryTicketPrice`` 更稳 ——
+    该接口 2026-12-30 实测对任何车次都只回 ``{"status":true,"data":{}}``。
+
+    返回值与 ``parse_price_payload`` 同口径：``{席别名: "￥775.0"}``。
+    """
+    result: dict[str, str] = {}
+    text = yp_info_new or ""
+    for start in range(0, len(text) - len(text) % 10, 10):
+        chunk = text[start : start + 10]
+        code = chunk[0]
+        digits = chunk[1:6]
+        if not digits.isdigit():
+            continue
+        price = int(digits) / 10.0
+        if price <= 0:
+            continue
+        flag = chunk[6] if len(chunk) > 6 else ""
+        if flag == "3":
+            code = "W"  # 无座，价格与同段二等座/硬座相同
+        name = SEAT_CODE_NAMES.get(code) or (
+            "无座" if code == "W" else f"席别代码{code}"
+        )
+        if name in result:
+            continue
+        result[name] = f"\uffe5{price:.1f}"
+    return result
+
+
 def parse_price_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """把票价接口的 ``data`` 解析成 ``{席别名: "￥123.0"}``。
 
@@ -479,6 +517,10 @@ def parse_tickets(
                     "from_station_no": fields[16].strip(),
                     "to_station_no": fields[17].strip(),
                     "seat_types": fields[35].strip(),
+                    # 余票查询响应第 39 列 yp_info_new 自带票价，能解析出来就先用它
+                    "prices": parse_inline_prices(
+                        fields[39].strip() if len(fields) > 39 else ""
+                    ),
                 },
             }
         )
@@ -765,11 +807,16 @@ def search_train(
     trains = trains[:limit]
 
     # ---- 可选的真实票价 ----
+    # 优先用余票行里自带的 yp_info_new 票价（免费、每趟车都有）；
+    # 只有没带的才去调 queryTicketPrice（该接口现在常返回空 data，只作兜底）。
     priced = 0
     if with_price and trains:
         price_limit = min(len(trains), DEFAULT_PRICE_LIMIT)
-        for train in trains[:price_limit]:
-            prices = _query_prices(session, train, date_text, price_limit)
+        for index, train in enumerate(trains):
+            inline = (train.get("_internal") or {}).get("prices") or {}
+            prices = inline or None
+            if not prices and index < price_limit:
+                prices = _query_prices(session, train, date_text, price_limit)
             if prices:
                 train["prices"] = prices
                 priced += 1
@@ -822,10 +869,16 @@ def search_train(
         payload_out["filtered_out_by_depart_time"] = filtered_out
     if with_price:
         payload_out["prices_fetched"] = priced
-        if priced < len(trains):
+        if priced == 0:
             payload_out["price_note"] = (
-                f"Prices were fetched for the first {min(len(trains), DEFAULT_PRICE_LIMIT)} "
-                "trains only (rate limits); others show availability without price."
+                "12306 did not return fares for these trains this time. "
+                "Tell the user the fare is not available right now and they can "
+                "check it on the 12306 page; do not guess a price."
+            )
+        elif priced < len(trains):
+            payload_out["price_note"] = (
+                f"Fares are available for {priced} of {len(trains)} trains; "
+                "the others only show seat availability."
             )
     else:
         payload_out["price_hint"] = (
