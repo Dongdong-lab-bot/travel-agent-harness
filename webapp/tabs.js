@@ -26,6 +26,8 @@
   var MAX_ROUTE_ARTS = 12;     // 一批最多拉这么多条完整产物
   var MAX_SEGMENTS = 16;       // 地图上最多画这么多段
   var routeSeenId = null;      // 已读提示用（「路线」标签的红点）
+  var tabSeenSig = {};         // 各选项卡已看过的内容指纹（最新产物 id）
+  var dotsSeeded = false;      // 本次打开会话是否已把现有内容记为已读
   var lastRouteKey = "";       // 浮层是否需要重绘
   var lastSegs = [];           // 当前这批分段：班次晚到时按索引回填卡片
   /* 跨城"门到门"复合段的展开缓存：artId -> /api/intercity 响应（含 legs）。
@@ -276,6 +278,9 @@
     if (name !== "route" || stayFocus) routeRequest = null;
     if (name !== "route") stayFocus = null;
     S.tab = name;
+    // 点选项卡 / 点气泡下「查看…」按钮最终都会走到 setTab：当前这页即视为已读，
+    // 红点立刻消失（不能等下一次 updateDots，那要等到下一轮回答才触发）
+    markTabSeen(name);
     $$("#tabs button").forEach(function (b) {
       b.classList.toggle("on", b.dataset.tab === name);
     });
@@ -326,6 +331,8 @@
     currentSources = null;
     lastAssistantId = null;
     routeSeenId = null;
+    tabSeenSig = {};
+    dotsSeeded = false;
     lastRouteKey = "";
     // 版本表属于"上一条会话"，不清会让新会话的抽屉短暂显示旧会话的「第 2/3 版」
     routeVersions = [];
@@ -394,6 +401,7 @@
       // 与路线同一条回复里查到的车次：路线只有市内段时据此连出默认高铁段
       loaded.trains = prefetched.trains || [];
       loaded.lodgings = prefetched.lodgings || [];
+      seedDotsSeen();
       updateDots(prefetched.list || []);
       renderTab();
       return;
@@ -467,6 +475,7 @@
     if (seq !== loadSeq) return;
     budgetVersions = bvers;
 
+    seedDotsSeen();
     updateDots(items);
     renderTab();
   }
@@ -909,6 +918,52 @@
     $$("#tabs button .dot").forEach(function (d) { d.remove(); });
   }
 
+  function removeDot(tab) {
+    var btn = $('#tabs button[data-tab="' + tab + '"]');
+    if (!btn) return;
+    var dot = btn.querySelector(".dot");
+    if (dot) dot.remove();
+  }
+
+  /** 某选项卡当前展示内容（最新产物）的指纹，用来判断"有没有出现新东西"。 */
+  function tabContentSig(tab) {
+    if (tab === "route") {
+      var routes = loaded.routes || [];
+      return routes.length ? String(routes[routes.length - 1].id || "") : "";
+    }
+    if (tab === "flow") return loaded.itinerary ? String(loaded.itinerary.id || "") : "";
+    if (tab === "budget") return loaded.budget ? String(loaded.budget.id || "") : "";
+    if (tab === "stays") {
+      var lodgings = loaded.lodgings && loaded.lodgings.length
+        ? loaded.lodgings
+        : (loaded.lodging ? [loaded.lodging] : []);
+      return lodgings.map(function (a) { return String((a && a.id) || ""); }).join("|");
+    }
+    if (tab === "photos") {
+      return (loaded.photos || []).map(function (a) { return String((a && a.id) || ""); }).join("|");
+    }
+    return "";
+  }
+
+  /** 首次打开会话：把现有产物记为已读，旧内容不亮红点；之后再出现更新的产物才亮。 */
+  function seedDotsSeen() {
+    if (dotsSeeded) return;
+    dotsSeeded = true;
+    TABS.forEach(function (tab) {
+      if (tab === "route") return;
+      tabSeenSig[tab] = tabContentSig(tab);
+    });
+    var routes = loaded.routes || [];
+    routeSeenId = routes.length ? routes[routes.length - 1].id : null;
+  }
+
+  /** 用户点了选项卡或气泡下「查看…」按钮（都会走 setTab）：当前这页记为已读。 */
+  function markTabSeen(tab) {
+    if (tab === "route") { markRouteSeen(); return; }
+    tabSeenSig[tab] = tabContentSig(tab);
+    removeDot(tab);
+  }
+
   function updateDots(items) {
     clearDots();
     var kinds = {};
@@ -924,14 +979,21 @@
     var newestRoute = routes.length ? routes[routes.length - 1].id : null;
 
     $$("#tabs button").forEach(function (b) {
-      if (b.dataset.tab === "route") {
-        // 只提示"有新路线"，**不自动切页**；用户点进来就算已读
+      var tab = b.dataset.tab;
+      if (tab === "route") {
+        // 只提示"有新路线"，**不自动切页**；用户点进来（或点「查看路线」）就算已读
         if (newestRoute && newestRoute !== routeSeenId && S.tab !== "route") addDot(b);
         return;
       }
-      var need = mapping[b.dataset.tab];
+      var need = mapping[tab];
       // 住宿页现在也能展示 search_live_hotels / find_stay 的推荐结果
-      if (need && (kinds[need] || (b.dataset.tab === "stays" && kinds.stays))) addDot(b);
+      if (!need || !(kinds[need] || (tab === "stays" && kinds.stays))) return;
+      // 正在看的页：新内容马上就会渲染出来给用户看，直接记为已读、不亮红点
+      if (S.tab === tab) { tabSeenSig[tab] = tabContentSig(tab); return; }
+      // 只有比"已读指纹"更新的产物才亮红点：老内容在打开会话时已记为已读，
+      // 不能因为是同一种 kind 就在每次刷新时重新亮起来
+      var sig = tabContentSig(tab);
+      if (sig && sig !== tabSeenSig[tab]) addDot(b);
     });
   }
 
@@ -941,15 +1003,11 @@
     btn.appendChild(dot);
   }
 
-  /** 用户点进「路线」即视为已读：清掉红点并把当前批次记下来。 */
+  /** 用户点进「路线」即视为已读：清掉红点并把当前这一版记下来。 */
   function markRouteSeen() {
     var routes = loaded.routes || [];
     routeSeenId = routes.length ? routes[routes.length - 1].id : null;
-    var btn = $('#tabs button[data-tab="route"]');
-    if (btn) {
-      var dot = btn.querySelector(".dot");
-      if (dot) dot.remove();
-    }
+    removeDot("route");
   }
 
 

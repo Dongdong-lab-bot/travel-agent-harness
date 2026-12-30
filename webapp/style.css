@@ -598,13 +598,17 @@ body.lb-open { overflow: hidden; }
 #panel-body.map-mode #tab-body { display: none; }
 .empty-tab { color: var(--muted); font-size: 13.5px; text-align: center; padding: 40px 10px; }
 
-/* 打开会话 / 面板等待数据时的小游循环动图（2026-12-28）：点击瞬间出现，
-   数据回来后被整块替换。动图本身循环，这里只负责居中与大小；系统开启
-   「减弱动态效果」时 <picture> 会换成静态 PNG。 */
+/* 打开会话 / 面板等待数据时的小游循环动图（2026-12-28）：占位先放好，但延后
+   0.35s 才淡入。现在 /opening 一个请求就回来，加载很快时动图刚出现就被替换，
+   用户看到的是"每点一次闪一下"；超过延迟才显示，快请求不会再看到它。
+   动图本身循环，这里只负责居中与大小；系统开启「减弱动态效果」时
+   <picture> 会换成静态 PNG。 */
 .xy-loading {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 4px; min-height: 58vh; padding: 24px 16px; text-align: center;
+  opacity: 0; animation: xy-loading-in .18s ease .35s forwards;
 }
+@keyframes xy-loading-in { to { opacity: 1; } }
 .xy-loading picture { display: block; width: 100%; }
 .xy-loading-img {
   display: block; width: 148px; max-width: 50%; height: auto; margin: 0 auto;

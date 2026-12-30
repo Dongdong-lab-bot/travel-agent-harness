@@ -897,3 +897,29 @@ def test_brand_returns_home_and_home_hides_the_chat_list():
     assert "body.home-view #app { --sb-w: 0px; --gut-l: 0px; }" in CSS
     assert "body.home-view #sidebar, body.home-view #gutter-left { display: none; }" in CSS
     assert ".brand-home" in CSS and ".brand-home:hover .brand-name" in CSS
+
+
+def test_loading_mascot_fades_in_only_after_a_short_delay():
+    """加载很快时动图不能闪一下：占位先放好，但延迟约 0.35s 才淡入。"""
+    rule = _rule(".xy-loading")
+    assert "opacity: 0" in rule
+    assert "animation: xy-loading-in" in rule
+    assert ".35s" in rule and "forwards" in rule
+    assert "@keyframes xy-loading-in" in CSS
+
+
+def test_new_content_dots_clear_when_tab_or_view_button_is_clicked():
+    """红点：出现新方案时亮，点选项卡或气泡下「查看…」按钮（都会走 setTab）后立刻消失；
+    打开会话时把已有产物记为已读，旧内容不再亮红点。"""
+    set_tab = _fn(TABS, "setTab(", "  /** 手动切到「路线」")
+    assert "markTabSeen(name)" in set_tab
+    dots = _fn(TABS, "clearDots(", "  // ------------------------------------------------------------ 渲染入口")
+    assert "function markTabSeen(" in dots and "removeDot(tab)" in dots
+    assert "function seedDotsSeen(" in dots and "tabSeenSig[tab]" in dots
+    assert "tabContentSig" in dots
+    assert 'S.tab !== "route"' in dots and "newestRoute !== routeSeenId" in dots
+    assert "sig !== tabSeenSig[tab]" in dots
+    load_fn = _fn(TABS, "load(", "    var list;")
+    assert "seedDotsSeen()" in load_fn
+    reset_fn = _fn(TABS, "reset(", "  /**\n   * ``seed``")
+    assert "tabSeenSig = {}" in reset_fn and "dotsSeeded = false" in reset_fn
