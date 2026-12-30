@@ -160,6 +160,54 @@ _WET_CODES = frozenset(
 
 _WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
+#: 恶劣天气关键词：命中就建议「不建议出行」（台风/暴雨/暴雪/冰雹等；WMO 文本里带冰雹/雷暴的也会命中）
+_SEVERE_WEATHER_WORDS = ("台风", "飓风", "龙卷", "暴雨", "暴雪", "冰雹", "雷暴", "沙尘暴")
+
+#: 高温阈值（℃）：白天最高气温达到这个数就提醒防暑、把户外挪到室内或早晚
+_HOT_TEMP_C = 35.0
+
+#: 偏热阈值（℃）：达到就提醒午后少户外、补水（还不到「高温」那档）
+_WARM_TEMP_C = 31.0
+
+
+def weather_advice(row: dict[str, Any]) -> str:
+    """按一天的天气给一句可执行建议 —— **不管什么天气都要给**，不返回空串。
+
+    规则（与前端 ``flowWeatherAdvice`` 同一口径，前端只在老产物缺 ``advice`` 时兜底）：
+    - 恶劣天气（台风/暴雨/暴雪/冰雹/雷暴/沙尘暴…）→ 不建议出行；
+    - 有降水（wet / 雨雪文字 / 降水概率 ≥ 50%）→ 带伞、户外避开雨小时段或改室内；
+    - 高温（最高 ≥ 35℃）→ 午后室内、防暑补水；偏热（≥ 31℃）→ 午后少户外、补水；
+    - 低温（最低 ≤ 0℃）→ 防寒保暖；偏凉（≤ 8℃）→ 早晚添衣；
+    - 以上都没有（晴天/多云、温度适宜）→ 天气适宜，适合户外游玩。
+    """
+    if not isinstance(row, dict):
+        return ""
+    weather = str(row.get("weather") or "").strip()
+    if any(word in weather for word in _SEVERE_WEATHER_WORDS):
+        return "天气恶劣，不建议出行；如非必要请改期，并留意当地气象预警。"
+    hi = _weather_number(row.get("temp_max"), -80, 70)
+    lo = _weather_number(row.get("temp_min"), -80, 70)
+    precip = _weather_number(row.get("precip_prob"), 0, 100)
+    wet = (
+        row.get("wet") is True
+        or any(word in weather for word in ("雨", "雪"))
+        or (precip is not None and precip >= 50)
+    )
+    bits: list[str] = []
+    if wet:
+        bits.append("有降水，记得带伞，户外景点尽量安排在雨小时段或室内")
+    if hi is not None and hi >= _HOT_TEMP_C:
+        bits.append("气温较高，建议午后安排室内活动并注意防暑补水")
+    elif hi is not None and hi >= _WARM_TEMP_C:
+        bits.append("午后偏热，避免长时间户外并注意补水")
+    if lo is not None and lo <= 0:
+        bits.append("气温较低，注意防寒保暖")
+    elif lo is not None and lo <= 8:
+        bits.append("早晚偏凉，注意添衣")
+    if not bits:
+        return "天气适宜，适合户外游玩。"
+    return "；".join(bits) + "。"
+
 #: 分时段天气：key -> (起始小时[含], 结束小时[不含], 代表小时)
 _SLOT_WINDOWS: dict[str, tuple[int, int, int]] = {
     "morning": (6, 12, 9),
@@ -285,6 +333,8 @@ def get_weather(location: str, days: int = DEFAULT_FORECAST_DAYS) -> str:
         slots = slots_by_day.get(str(date_text))
         if slots:
             row["slots"] = slots
+        # 每天一句可执行的建议，不管晴雨冷热都给（流程页「天气预报」栏直接展示）
+        row["advice"] = weather_advice(row)
         rows.append(row)
 
     wet_days = [row["date"] for row in rows if row["wet"]]
@@ -3055,6 +3105,10 @@ def normalize_weather(raw: Any, days: int = 3) -> list[dict[str, Any]]:
                     clean_slots[slot_key] = cleaned
             if clean_slots:
                 row["slots"] = clean_slots
+        # 建议由工具按清洗后的字段统一算（不照抄模型可能漏传/改写的文字）；
+        # 老产物或只剩日期的行没有可判断的天气字段时就不硬编。
+        if row.get("weather") or any(k in row for k in ("temp_max", "temp_min", "precip_prob")):
+            row["advice"] = weather_advice(row)
         out.append(row)
     return out
 
@@ -3090,6 +3144,8 @@ def build_plan(
     depart_minutes: int | None = None,
     day_themes: list[str] | None = None,
     weather: Any = None,
+    origin_city: str = "",
+    origin_weather: Any = None,
 ) -> dict[str, Any]:
     """行程编排的纯函数版本：把候选景点填进逐日时段槽位。
 
@@ -3221,9 +3277,25 @@ def build_plan(
         notes.append(
             "已附上逐日天气预报（weather，来自 get_weather）：回答里要如实转述天气、"
             "气温与降水概率，不要自己编；weather 每行的 slots 是上午/下午/晚上分时段天气，"
-            "流程页会在当天提到的时段显示，正文提到某时段时也按对应 slots 说；"
-            "下雨天优先安排室内或调整户外顺序。"
+            "流程页会在当天每个景点下列出对应时段天气，正文提到某时段时也按对应 slots 说；"
+            "每行还有 advice（按天气给的建议），流程页「天气预报」栏会一并展示，"
+            "回答里也要照这个口径给建议（晴好说适合户外、高温提醒防暑、恶劣天气不建议出行）。"
         )
+    origin_name = str(origin_city or "").strip()[:24]
+    origin_rows = normalize_weather(origin_weather, DEFAULT_MAX_FORECAST_DAYS) if origin_weather else []
+    if origin_name or origin_rows:
+        origin_block: dict[str, Any] = {}
+        if origin_name:
+            origin_block["city"] = origin_name
+        if origin_rows:
+            origin_block["weather"] = origin_rows
+        result["origin"] = origin_block
+        if origin_rows:
+            notes.append(
+                "已附上出发地城市天气（origin）：流程页「出发到达目的地」栏会同时显示"
+                "出发地城市与目的地城市的天气；出发地或目的地天气恶劣（如台风）时，"
+                "要明确说不建议出行并说明原因。"
+            )
     if transport:
         result["transport"] = transport
     return result
@@ -3250,6 +3322,9 @@ def build_plan(
         "(one per day, starting with day 1) unchanged -- each row also carries per-slot "
         "`slots` (morning / afternoon / evening), and the flow page then shows the forecast "
         "weather for each time slot the day actually uses. "
+        "For a cross-city trip also pass `origin_city` and that city's `forecast` rows as "
+        "`origin_weather` (from `get_weather(origin city)`) so the flow page can show the "
+        "departure city's weather next to the arrival city's. "
         "Call it without them only when the traveller's transport is genuinely unknown. "
         "Follow the route rules in your instructions: for a cross-city trip (destination "
         "not in the user's current city), after this plan call the route tools directly "
@@ -3322,10 +3397,31 @@ def build_plan(
                 "type": "array",
                 "description": (
                     "per-day forecast copied from `get_weather`'s `forecast` rows, first row = "
-                    "day 1, one row per day; the flow page shows them under each day. Example: "
+                    "day 1, one row per day; the flow page shows them under each day. Copy each "
+                    "row UNCHANGED -- keep `slots` (morning / afternoon / evening weather), "
+                    "`advice`, `wet` and the temperatures: the flow page puts a weather box on "
+                    "every stop from `slots`. Example: "
                     '[{"date":"2026-12-30","weekday":"周三","weather":"小雨","temp_max":22,'
-                    '"temp_min":16,"precip_prob":70,"wet":true}]. Use the real get_weather '
-                    "result -- never invent weather."
+                    '"temp_min":16,"precip_prob":70,"wet":true,"slots":{"morning":'
+                    '{"weather":"小雨","temp":18,"precip_prob":70,"wet":true}}}]'
+                    ". Use the real get_weather result -- never invent weather."
+                ),
+                "items": {"type": "object"},
+            },
+            "origin_city": {
+                "type": "string",
+                "description": (
+                    "for a cross-city trip: the departure city (e.g. '深圳'). The flow page "
+                    "shows it with its weather in the '出发到达目的地' section."
+                ),
+            },
+            "origin_weather": {
+                "type": "array",
+                "description": (
+                    "for a cross-city trip: forecast rows for the DEPARTURE city copied "
+                    "unchanged from `get_weather(origin city)` (same shape as `weather`, "
+                    "including `slots` / `advice`). Use the real get_weather result -- never "
+                    "invent weather."
                 ),
                 "items": {"type": "object"},
             },
@@ -3343,11 +3439,15 @@ def plan_itinerary(
     depart_time: str | None = None,
     day_themes: list[str] | None = None,
     weather: Any = None,
+    origin_city: str = "",
+    origin_weather: Any = None,
 ) -> str:
     """按天生成上午 / 下午 / 晚上的行程骨架（JSON 文本）。
 
     ``arrive_time`` / ``depart_time`` 是**真实交通时刻**，由模型从
     ``search_train`` / ``flight_deals`` 的结果里取来传入；本工具自己不联网。
+    ``origin_city`` / ``origin_weather`` 是跨城行程的出发城市与其天气预报（来自
+    ``get_weather(出发城市)``），单列在产物的 ``origin`` 里供流程页「出发到达目的地」栏用。
     """
     if not isinstance(destination, str) or not destination.strip():
         return err("ItineraryError: empty destination")
@@ -3369,5 +3469,7 @@ def plan_itinerary(
         depart_minutes=depart_minutes,
         day_themes=day_themes,
         weather=weather,
+        origin_city=origin_city,
+        origin_weather=origin_weather,
     )
     return json.dumps(result, ensure_ascii=False)

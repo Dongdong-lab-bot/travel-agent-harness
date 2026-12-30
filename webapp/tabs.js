@@ -3446,6 +3446,45 @@
     return bits.join(" · ");
   }
 
+  /* 天气建议：不管晴雨冷热都要给一句可执行的话（规则与后端 weather_advice 同一口径；
+     新产物自带 advice，这里只给老产物兜底）。 */
+  var FLOW_SEVERE_WX = /台风|飓风|龙卷|暴雨|暴雪|冰雹|雷暴|沙尘暴/;
+
+  function flowWxNum(v) {
+    if (v == null || v === "") return NaN;
+    var n = Number(v);
+    return isFinite(n) ? n : NaN;
+  }
+
+  function flowWeatherSevere(w) {
+    return !!w && FLOW_SEVERE_WX.test(String(w.weather || ""));
+  }
+
+  function flowWeatherWet(w) {
+    if (!w) return false;
+    var weather = String(w.weather || "");
+    var precip = flowWxNum(w.precip_prob);
+    return w.wet === true || /雨|雪/.test(weather) || (isFinite(precip) && precip >= 50);
+  }
+
+  function flowWeatherAdvice(w) {
+    if (!w) return "";
+    if (typeof w.advice === "string" && w.advice.trim()) return w.advice.trim();
+    var weather = String(w.weather || "");
+    if (FLOW_SEVERE_WX.test(weather)) {
+      return "天气恶劣，不建议出行；如非必要请改期，并留意当地气象预警。";
+    }
+    var hi = flowWxNum(w.temp_max), lo = flowWxNum(w.temp_min);
+    var bits = [];
+    if (flowWeatherWet(w)) bits.push("有降水，记得带伞，户外景点尽量安排在雨小时段或室内");
+    if (isFinite(hi) && hi >= 35) bits.push("气温较高，建议午后安排室内活动并注意防暑补水");
+    else if (isFinite(hi) && hi >= 31) bits.push("午后偏热，避免长时间户外并注意补水");
+    if (isFinite(lo) && lo <= 0) bits.push("气温较低，注意防寒保暖");
+    else if (isFinite(lo) && lo <= 8) bits.push("早晚偏凉，注意添衣");
+    if (!bits.length) return "天气适宜，适合户外游玩。";
+    return bits.join("；") + "。";
+  }
+
   /** 流程页模型：逐日安排 + 逐日/分时段天气（来自工具产物 weather，缺了就不显示，不编天气）
    *  + 交通约束（transport）。 */
   function flowModel() {
@@ -3486,8 +3525,141 @@
       pace: PACE_CN[p.pace] || "",
       interests: Array.isArray(p.interests) ? p.interests : [],
       transport: p.transport && typeof p.transport === "object" ? p.transport : null,
+      // 出发地城市与其天气（跨城行程用；来自 plan_itinerary(origin_city, origin_weather)）
+      origin: p.origin && typeof p.origin === "object" ? {
+        city: String(p.origin.city || ""),
+        weather: Array.isArray(p.origin.weather) ? p.origin.weather : [],
+      } : null,
+      weather: rows,
       rainy: rainy
     };
+  }
+
+  /** 跨城行程栏（「出发到达目的地」）：只读同一回复里 plan_intercity 的产物。
+   *  不按天分；只取整段起点站 / 终点站（中转站不进这一栏），日期 + 时段写成「12月30日上午」。 */
+  function flowTrips() {
+    var art = loaded.itinerary;
+    var mid = art && art.message_id != null ? String(art.message_id) : "";
+    var arts = Array.isArray(loaded.routes) ? loaded.routes : [];
+    var out = [], seen = {};
+    arts.forEach(function (a, idx) {
+      var p = a && a.payload;
+      if (!p) return;
+      if (mid && a.message_id != null && String(a.message_id) !== mid) return;
+      var mode = MODE_ALIAS[String(p.mode || "").trim().toLowerCase()] || "driving";
+      var isCross = p.distance_kind === "straight_line" || mode === "rail" || mode === "flight";
+      if (!isCross) return;
+      var opt = p.option || {};
+      var fromStation = String(opt.from_station || "").trim();
+      var toStation = String(opt.to_station || "").trim();
+      if (!fromStation || !toStation) return;
+      var sig = [mode, p.date || "", opt.depart || "", opt.arrive || "",
+        opt.code || "", fromStation, toStation].join("|");
+      if (seen[sig]) return;
+      seen[sig] = true;
+      out.push({
+        key: String(a.id || ("t" + idx)),
+        mode: mode,
+        code: String(opt.code || "").trim(),
+        date: String(p.date || ""),
+        depart: String(opt.depart || "").trim(),
+        arrive: String(opt.arrive || "").trim(),
+        arriveNextDay: opt.arrive_next_day === true,
+        fromStation: fromStation,
+        toStation: toStation,
+        fromCity: String((p.from && p.from.city) || ""),
+        toCity: String((p.to && p.to.city) || ""),
+      });
+    });
+    out.sort(function (x, y) {
+      var kx = (x.date || "") + " " + (x.depart || "");
+      var ky = (y.date || "") + " " + (y.depart || "");
+      return kx < ky ? -1 : kx > ky ? 1 : 0;
+    });
+    return out;
+  }
+
+  /** 跨城时段标签：具体哪天的上午 / 下午 / 晚上，例如「12月30日上午」。 */
+  function flowTripSlotLabel(date, time) {
+    var m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(date || ""));
+    var dayPart = m ? Number(m[2]) + "月" + Number(m[3]) + "日" : "";
+    var h = parseInt(String(time || "").split(":")[0], 10);
+    var slot = isFinite(h) ? (h < 12 ? "上午" : h < 18 ? "下午" : "晚上") : "";
+    return dayPart + slot;
+  }
+
+  /** 按日期取当天天气行；无日期时只有一行才敢用（不拿别的日期顶替）。 */
+  function flowWeatherOn(rows, date) {
+    if (!Array.isArray(rows) || !rows.length) return null;
+    var d = String(date || "");
+    if (!d) return rows.length === 1 ? rows[0] : null;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i] && String(rows[i].date || "") === d) return rows[i];
+    }
+    return null;
+  }
+
+  function flowTripsHtml(plan) {
+    var trips = flowTrips();
+    if (!trips.length) return "";
+    var origin = plan && plan.origin ? plan.origin : null;
+    var html = [
+      '<section class="flow-trips">',
+      '<div class="flow-trips-head"><b class="flow-trips-title">出发到达目的地</b>',
+      '<span class="flow-trips-sub">跨城交通 · 起点站与终点站</span></div>',
+    ];
+    trips.forEach(function (t) {
+      var slotLabel = flowTripSlotLabel(t.date, t.depart);
+      var ow = flowWeatherOn(origin && origin.weather, t.date);
+      var dw = flowWeatherOn(plan && plan.weather, t.date);
+      var fromCity = String((origin && origin.city) || t.fromCity || "").trim();
+      var toCity = String((plan && plan.destination) || t.toCity || "").trim();
+      var severe = flowWeatherSevere(ow) || flowWeatherSevere(dw);
+      html.push('<div class="flow-trip' + (severe ? " danger" : "") + '" data-trip="' + esc(t.key) + '">');
+      html.push(
+        '<div class="flow-trip-main">',
+        (slotLabel ? '<span class="flow-trip-slot">' + esc(slotLabel) + "</span>" : ""),
+        '<span class="flow-trip-route">' + esc(t.fromStation) +
+          '<span class="flow-trip-arrow" aria-hidden="true">→</span>' +
+          esc(t.toStation) + "</span>",
+        "</div>"
+      );
+      var meta = [];
+      if (t.code) meta.push('<span class="flow-trip-code">' + esc(t.code) + "</span>");
+      if (t.depart || t.arrive) {
+        var when = "";
+        if (t.depart) when += esc(t.depart) + " 开";
+        if (t.arrive) {
+          when += (when ? " → " : "") + (t.arriveNextDay ? "次日 " : "") + esc(t.arrive) + " 到";
+        }
+        meta.push('<span class="flow-trip-time">' + when + "</span>");
+      }
+      if (meta.length) html.push('<div class="flow-trip-meta">' + meta.join("") + "</div>");
+      var wx = [];
+      if (ow || fromCity) {
+        wx.push('<span class="flow-trip-wx' + (flowWeatherWet(ow) ? " wet" : "") + '">出发地 ' +
+          esc(fromCity || "出发城市") + (ow ? " · " + esc(flowWeatherText(ow)) : " · 天气未查") +
+          "</span>");
+      }
+      if (dw || toCity) {
+        wx.push('<span class="flow-trip-wx' + (flowWeatherWet(dw) ? " wet" : "") + '">目的地 ' +
+          esc(toCity || "目的城市") + (dw ? " · " + esc(flowWeatherText(dw)) : " · 天气未查") +
+          "</span>");
+      }
+      if (wx.length) html.push('<div class="flow-trip-wxs">' + wx.join("") + "</div>");
+      if (ow || dw) {
+        var advice = severe
+          ? "出发地或目的地天气恶劣，不建议出行；如非必要请改期，并留意当地气象预警。"
+          : flowWeatherAdvice(dw || ow);
+        if (advice) {
+          html.push('<div class="flow-trip-advice' + (severe ? " danger" : "") + '">' +
+            esc(advice) + "</div>");
+        }
+      }
+      html.push("</div>");
+    });
+    html.push("</section>");
+    return html.join("");
   }
 
   /** 流程页顶部的版本条：只有一版时不出现，样式与路线抽屉的版本条一致。 */
@@ -3539,6 +3711,9 @@
     }
     html.push("</div>");
 
+    // 跨城行程：出发到达目的地（不按天分，起点站/终点站 + 两城天气）
+    html.push(flowTripsHtml(plan));
+
     html.push('<div class="flow-list">');
     plan.days.forEach(function (d) {
       var open = !!flowOpen[String(d.day)];
@@ -3547,10 +3722,9 @@
       var metaBits = [];
       var dateBits = [];
       if (w && w.date) dateBits.push(String(w.date).slice(5));
-      if (w && w.weekday) dateBits.push(String(w.weekday));
+      if (w && w.weekday) dateBits.push(w.weekday);
       if (dateBits.length) metaBits.push(dateBits.join(" "));
       metaBits.push(d.nodes.length + " 个地点");
-      if (w && w.wet) metaBits.push("有雨带伞");
       html.push(
         '<section class="flow-day' + (open ? " open" : "") + '" data-day="' + esc(String(d.day)) + '">',
         '<button class="flow-day-head" type="button" aria-expanded="' + (open ? "true" : "false") + '">',
@@ -3559,8 +3733,6 @@
         (d.theme ? '<span class="flow-day-theme">' + esc(d.theme) + "</span>" : ""),
         '<span class="flow-day-meta">',
         '<span class="flow-day-when">' + esc(metaBits.join(" · ")) + "</span>",
-        (wText ? '<span class="flow-day-weather' + (w && w.wet ? " wet" : "") + '">' +
-          esc(wText) + "</span>" : ""),
         "</span>",
         "</span>",
         '<span class="flow-day-chev" aria-hidden="true">' +
@@ -3569,12 +3741,13 @@
         "</button>",
         '<div class="flow-day-body"><div class="flow-day-inner">'
       );
-      // 展开后的天气说明：有雨时给出可执行的建议，而不是只重复一遍数字
+      // 当天的天气与建议全部放「天气预报」这一栏（不管晴雨冷热都有建议）
       if (wText) {
+        var advice = flowWeatherAdvice(w);
         html.push(
-          '<div class="flow-weather-note' + (w && w.wet ? " wet" : "") + '">' +
-          "天气预报：" + esc(wText) +
-          (w && w.wet ? "。当天有降水，记得带伞，户外地点尽量放在雨小的时候或换成室内场馆。" : "") +
+          '<div class="flow-weather-note' + (w && w.wet ? " wet" : "") +
+          (flowWeatherSevere(w) ? " danger" : "") + '">' +
+          "天气预报：" + esc(wText) + (advice ? "。" + esc(advice) : "") +
           "</div>"
         );
       }
@@ -3583,17 +3756,15 @@
         html.push('<div class="flow-cut">' + esc(c) + "</div>");
       });
       html.push('<ol class="flow-stops">');
-      // 流程里提到了哪些时段（上午/下午/晚上），就在该时段的第一个地点旁列出该时段天气；
-      // 被撤掉的时段不算「提到」，不显示它的天气。
-      var slotShown = {};
+      // 每个地点都带一个天气小框：优先用该时段天气（slots），缺了退回当天天气（标「全天」），
+      // 两者都没有（超出预报期）就不显示，绝不编天气。
       d.nodes.forEach(function (n, k) {
         var free = /^(自由安排|机动)/.test(n.name);
-        var slotW = null;
-        if (!slotShown[n.key] && w && w.slots && typeof w.slots === "object") {
-          slotW = w.slots[n.key] || null;
-        }
-        slotShown[n.key] = true;
-        var slotWText = flowSlotWeatherText(slotW);
+        var slotW = w && w.slots && typeof w.slots === "object" ? (w.slots[n.key] || null) : null;
+        var wxW = slotW || w;
+        var wxText = slotW ? flowSlotWeatherText(slotW)
+          : (w ? flowWeatherText(w) : "");
+        if (!slotW && wxText) wxText = "全天 " + wxText;
         html.push(
           '<li class="flow-stop' + (free ? " is-free" : "") + '" data-slot="' + esc(n.key) + '">',
           '<span class="flow-stop-rail" aria-hidden="true"><i class="flow-stop-dot"></i></span>',
@@ -3604,8 +3775,8 @@
           '<span class="flow-stop-slot">' + esc(n.slot) + "</span>",
           '<span class="flow-stop-name">' + esc(n.name) + "</span>",
           "</span>",
-          (slotWText ? '<span class="flow-stop-wx' + (slotW && slotW.wet ? " wet" : "") + '">' +
-            esc(slotWText) + "</span>" : ""),
+          (wxText ? '<span class="flow-stop-wx' + (flowWeatherWet(wxW) ? " wet" : "") + '">' +
+            esc(wxText) + "</span>" : ""),
           "</span>",
           "</span>",
         );

@@ -62,9 +62,12 @@ def test_card_renders_time_row_between_path_and_meta():
 def test_time_row_and_weather_styles_exist():
     assert ".seg-time {" in CSS
     assert ".seg-card.miss .seg-time" in CSS
-    for rule in (".flow-overview", ".flow-day-weather", ".flow-weather-note",
-                 ".flow-cut", ".flow-stop-wx", ".flow-stop-idx"):
+    for rule in (".flow-overview", ".flow-weather-note", ".flow-weather-note.danger",
+                 ".flow-cut", ".flow-stop-wx", ".flow-stop-idx",
+                 ".flow-trips", ".flow-trip", ".flow-trip-wx", ".flow-trip-advice",
+                 ".flow-trip-advice.danger"):
         assert rule in CSS, rule
+    assert ".flow-day-weather" not in CSS  # 日头部的天气小框已去掉，天气统一放「天气预报」栏
     assert ".flow-unplaced" not in CSS  # 流程页不再说「没排进日程」
 
 
@@ -74,13 +77,18 @@ def test_flow_render_reads_weather_and_richer_fields():
     assert "rows[idx]" in model
     assert "day.cuts" in model
     assert "p.transport" in model
+    assert "p.origin" in model
     assert "p.unplaced" not in model
     flow = _block("function renderFlow(", "function bindFlow(")
     assert "flowWeatherText(w)" in flow
     assert "flowSlotWeatherText" in flow
+    assert "flowWeatherAdvice" in flow
+    assert "flowTripsHtml(plan)" in flow
     assert "flow-stop-wx" in flow
     assert "flow-weather-note" in flow
     assert "flow-cut" in flow
+    assert "flow-day-weather" not in flow  # 日头部不再挂天气小框
+    assert "有雨带伞" not in flow
     assert "flow-unplaced" not in flow and "没排进" not in flow
     assert "flow-overview" in flow
     assert "planVerBarHtml()" in flow
@@ -445,16 +453,15 @@ def _itinerary_artifact(with_weather: bool = True) -> dict:
 def test_flow_page_shows_daily_weather_and_richer_summary():
     out = _run(flow_art=_itinerary_artifact(True))
     html = out["flowHtml"]
-    # 逐日天气：每天头部常显（折叠也能看到），带日期/星期、气温、降水
-    assert "小雨 7~14℃ 降水 80%" in html
-    assert "多云 9~17℃ 降水 20%" in html
+    # 逐日天气：日头部不再挂天气小框，全部放进展开后的「天气预报」栏（日期/星期仍在头部）
     assert "12-30 周三" in html and "12-31 周四" in html
-    assert html.count('class="flow-day-weather') == 2
-    assert "flow-day-weather wet" in html, "有雨的天气徽章要有区分样式"
-    assert "有雨带伞" in html
-    # 展开后的天气说明 + 被撤时段原因
-    assert "天气预报：小雨 7~14℃ 降水 80%" in html
-    assert "记得带伞" in html
+    assert "flow-day-weather" not in html
+    assert "有雨带伞" not in html
+    # 「天气预报」栏：天气 + 建议，不管晴雨都有建议
+    assert "天气预报：小雨 7~14℃ 降水 80%。" in html
+    assert "有降水，记得带伞" in html
+    assert "早晚偏凉，注意添衣" in html
+    assert "天气预报：多云 9~17℃ 降水 20%。天气适宜，适合户外游玩。" in html
     assert "18:30 出发，需提前 30 分钟到站" in html
     # 概览：目的地/天数/节奏/交通时刻/有雨天数/兴趣
     assert "茂名 · 2 天行程" in html
@@ -462,7 +469,7 @@ def test_flow_page_shows_daily_weather_and_richer_summary():
     assert "首日 11:30 抵达" in html and "末日 18:30 返程" in html
     assert "1 天有雨" in html
     assert "兴趣方向：自然风光 · 人文" in html
-    # 分时段天气：只列流程里实际提到的时段（上午/下午），每个时段只在该时段第一个地点旁出现
+    # 每个地点都带一个天气小框：用该时段的天气（上午/下午/晚上各取自己的 slots）
     assert "小雨 9℃ · 降水 80%" in html
     assert "阴 13℃ · 降水 30%" in html
     assert "多云 10℃ · 降水 20%" in html
@@ -471,6 +478,8 @@ def test_flow_page_shows_daily_weather_and_richer_summary():
     assert "flow-stop-wx wet" in html, "该时段有雨要区分样式"
     assert "雷阵雨" not in html, "第 1 天晚上没排流程，不显示晚上天气"
     assert "阵雨" not in html, "第 2 天晚上被撤掉，不算提到的时段"
+    # 没有跨城路线产物时，不出现「出发到达目的地」栏
+    assert "flow-trips" not in html
     # 流程项直接照抄工具返回的行程，不再说「没排进日程」
     assert "放鸡岛" not in html
     assert "没排进" not in html and "flow-unplaced" not in html
@@ -492,12 +501,160 @@ def test_flow_page_without_weather_does_not_invent_one():
 
 
 @pytestmark_node
-def test_flow_page_with_daily_weather_only_skips_time_slots():
-    """旧产物 / 只传了逐日天气没有 slots：照常显示当天天气，但不去编分时段天气。"""
+def test_flow_page_with_daily_weather_only_falls_back_to_all_day_box():
+    """只传了逐日天气没有 slots：每个地点仍有天气小框，但用当天天气并标「全天」，不编分时段。"""
     art = _itinerary_artifact(True)
     for row in art["payload"]["weather"]:
         row.pop("slots", None)
     out = _run(flow_art=art)
     html = out["flowHtml"]
-    assert "小雨 7~14℃ 降水 80%" in html
-    assert "flow-stop-wx" not in html
+    assert html.count('class="flow-stop-wx') == 4
+    assert "全天 小雨 7~14℃ 降水 80%" in html
+    assert "全天 多云 9~17℃ 降水 20%" in html
+    assert "小雨 9℃" not in html and "阴 13℃" not in html
+    # 天气预报栏的每日天气与建议照常显示
+    assert "天气预报：小雨 7~14℃ 降水 80%。" in html
+    assert "天气适宜，适合户外游玩。" in html
+
+
+@pytestmark_node
+def test_every_stop_in_the_same_slot_gets_its_own_weather_box():
+    """同一时段有多个地点时，不是只给第一个地点挂天气，而是每个地点都带小框。"""
+    art = _itinerary_artifact(True)
+    art["payload"]["itinerary"][0]["slots"]["afternoon"] = ["中国第一滩", "浪漫海岸"]
+    art["payload"]["itinerary"][1]["slots"]["afternoon"] = []
+    out = _run(flow_art=art)
+    html = out["flowHtml"]
+    # day1: 上午 仙人洞；下午 中国第一滩、浪漫海岸；day2: 上午 自由安排
+    assert "阴 13℃ · 降水 30%" in html
+    assert html.count("阴 13℃ · 降水 30%") == 2, "同一时段两个地点各有一个天气框"
+    assert html.count('class="flow-stop-wx') == 4
+
+
+def _advice_artifact(rows: list[dict]) -> dict:
+    art = _itinerary_artifact(True)
+    art["payload"]["itinerary"] = [
+        {"day": i + 1, "theme": "第 %d 天" % (i + 1),
+         "slots": {"morning": ["景点%d" % (i + 1)], "afternoon": [], "evening": []}}
+        for i in range(len(rows))
+    ]
+    art["payload"]["days"] = len(rows)
+    art["payload"]["weather"] = [dict(row, date="2026-12-%02d" % (30 + i)) for i, row in enumerate(rows)]
+    return art
+
+
+@pytestmark_node
+def test_weather_advice_covers_sunny_hot_rain_and_severe():
+    """不管什么天气都有建议：晴好适合户外、高温防暑室内、台风/暴雨不建议出行。"""
+    out = _run(flow_art=_advice_artifact([
+        {"weekday": "周三", "weather": "晴", "temp_max": 22, "temp_min": 14, "precip_prob": 5, "wet": False},
+        {"weekday": "周四", "weather": "晴", "temp_max": 36, "temp_min": 27, "precip_prob": 10, "wet": False},
+        {"weekday": "周五", "weather": "台风", "temp_max": 27, "temp_min": 24, "precip_prob": 95, "wet": True},
+    ]))
+    html = out["flowHtml"]
+    assert "天气适宜，适合户外游玩。" in html
+    assert "气温较高，建议午后安排室内活动并注意防暑补水" in html
+    assert "天气恶劣，不建议出行" in html
+    assert "flow-weather-note wet danger" in html
+    # 台风天也要给每个景点挂天气框
+    assert "台风 24~27℃ 降水 95%" in html
+
+
+@pytestmark_node
+def test_weather_advice_prefers_backend_advice_field():
+    """新产物自带 advice（后端规则算好）时直接展示，不在前端重复改写。"""
+    art = _advice_artifact([
+        {"weekday": "周三", "weather": "晴", "temp_max": 20, "temp_min": 12,
+         "precip_prob": 0, "wet": False, "advice": "后端给的建议：天气很好，放心出门。"},
+    ])
+    out = _run(flow_art=art)
+    assert "后端给的建议：天气很好，放心出门。" in out["flowHtml"]
+    assert "天气适宜，适合户外游玩。" not in out["flowHtml"]
+
+
+def _intercity_art(option: dict | None = None, date: str = "2026-12-30",
+                   from_city: str = "深圳", to_city: str = "茂名") -> dict:
+    opt = {
+        "code": "G6011/G6083", "depart": "08:10", "arrive": "13:05",
+        "from_station": "深圳北站", "to_station": "茂名站",
+        "transfer_kind": "station", "via": ["广州南站"],
+        "legs": [
+            {"code": "G6011", "depart": "08:10", "arrive": "08:45",
+             "from_station": "深圳北站", "to_station": "广州南站"},
+            {"code": "G6083", "depart": "10:20", "arrive": "13:05",
+             "from_station": "广州站", "to_station": "茂名站"},
+        ],
+    }
+    if option:
+        opt.update(option)
+    return {
+        "id": "a_trip", "message_id": "m1", "kind": "route", "created_at": 1,
+        "payload": {
+            "ok": True, "mode": "rail", "distance_kind": "straight_line",
+            "distance_meters": 420000, "duration_minutes": 400,
+            "date": date,
+            "from": {"name": "深圳酒店", "location": {"lat": 22.543, "lng": 114.058}, "city": from_city},
+            "to": {"name": "茂名景点", "location": {"lat": 21.663, "lng": 110.925}, "city": to_city},
+            "option": opt,
+            "plan": "方案一：G6011/G6083 深圳北出发",
+        },
+    }
+
+
+def _cross_city_flow_art(origin_weather: list[dict] | None = None) -> dict:
+    art = _itinerary_artifact(True)
+    art["payload"]["origin"] = {
+        "city": "深圳",
+        "weather": origin_weather if origin_weather is not None else [
+            {"date": "2026-12-30", "weekday": "周三", "weather": "晴",
+             "temp_max": 22, "temp_min": 15, "precip_prob": 10, "wet": False},
+        ],
+    }
+    return art
+
+
+@pytestmark_node
+def test_flow_shows_departure_arrival_section_for_cross_city_trip():
+    """明确有跨城行程：加「出发到达目的地」栏——不按天分、只给起点站/终点站（不列中转站）、
+    出发地与目的地城市天气、时段写成「具体哪天的上午」。"""
+    out = _run(flow_art=_cross_city_flow_art(), route_arts=[_intercity_art()])
+    html = out["flowHtml"]
+    assert "出发到达目的地" in html
+    assert "flow-trips" in html
+    # 起点站 / 终点站，不要中转站（广州南站、广州站都不出现在这一栏）
+    assert "深圳北站" in html and "茂名站" in html
+    assert "广州南站" not in html and "广州站" not in html
+    assert "G6011/G6083" in html and "08:10 开 → 13:05 到" in html
+    # 「上午」写成具体哪天的上午
+    assert "12月30日上午" in html
+    # 出发地 + 目的地两城天气
+    assert "出发地 深圳 · 晴 15~22℃ 降水 10%" in html
+    assert "目的地 茂名 · 小雨 7~14℃ 降水 80%" in html
+    # 目的地有雨给带伞建议（不是恶劣天气）
+    trip = html[html.index('class="flow-trips"'):html.index('class="flow-list"')]
+    assert "有降水，记得带伞" in trip
+    assert "不建议出行" not in trip
+
+
+@pytestmark_node
+def test_departure_arrival_section_warns_when_either_city_is_severe():
+    """出发地或目的地天气恶劣（如台风）→ 不建议出行。"""
+    origin = [{"date": "2026-12-30", "weekday": "周三", "weather": "台风",
+               "temp_max": 28, "temp_min": 24, "precip_prob": 95, "wet": True}]
+    out = _run(flow_art=_cross_city_flow_art(origin), route_arts=[_intercity_art()])
+    html = out["flowHtml"]
+    trip = html[html.index('class="flow-trips"'):html.index('class="flow-list"')]
+    assert "出发地或目的地天气恶劣，不建议出行" in trip
+    assert "flow-trip-advice danger" in trip
+    assert "flow-trip danger" in trip
+
+
+@pytestmark_node
+def test_flow_without_cross_city_routes_has_no_departure_section():
+    out = _run(flow_art=_itinerary_artifact(True), route_arts=[{
+        "id": "a_city", "message_id": "m1", "kind": "route", "created_at": 1,
+        "payload": {"mode": "walking", "distance_meters": 850, "duration_minutes": 12,
+                    "from": {"name": "酒店", "location": {"lat": 22.54, "lng": 114.05}},
+                    "to": {"name": "景点", "location": {"lat": 22.55, "lng": 114.06}}},
+    }])
+    assert "flow-trips" not in out["flowHtml"]

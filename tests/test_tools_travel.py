@@ -1399,3 +1399,78 @@ def test_prompt_keeps_reply_itinerary_and_route_on_the_same_places(registry):
     route_desc = registry.get("plan_route").description
     assert "same reply's itinerary" in route_desc
     assert "never draw a different set of stops" in route_desc
+
+
+# ----------------------------------------------------------------------
+# 行程页天气改版（2026-12-30）：每天都有建议 + 出发地/目的地城市天气
+# ----------------------------------------------------------------------
+
+
+def test_weather_advice_always_returns_an_actionable_line():
+    """不管什么天气都要给建议：晴好适合户外、高温防暑、有雨带伞、低温保暖、恶劣不建议出行。"""
+    mild = travel.weather_advice({"weather": "晴", "temp_max": 22, "temp_min": 14, "precip_prob": 5, "wet": False})
+    assert "天气适宜，适合户外游玩" in mild
+    hot = travel.weather_advice({"weather": "晴", "temp_max": 36, "temp_min": 27, "precip_prob": 10, "wet": False})
+    assert "气温较高" in hot and "室内" in hot and "防暑" in hot
+    warm = travel.weather_advice({"weather": "多云", "temp_max": 32, "temp_min": 24, "precip_prob": 10, "wet": False})
+    assert "午后偏热" in warm
+    rain = travel.weather_advice({"weather": "小雨", "temp_max": 18, "temp_min": 12, "precip_prob": 80, "wet": True})
+    assert "记得带伞" in rain
+    cold = travel.weather_advice({"weather": "阴", "temp_max": 4, "temp_min": -3, "precip_prob": 2, "wet": False})
+    assert "气温较低" in cold and "防寒保暖" in cold
+    severe = travel.weather_advice({"weather": "台风", "temp_max": 27, "temp_min": 24, "precip_prob": 95, "wet": True})
+    assert "不建议出行" in severe
+    # 任何一类都不返回空串
+    assert all(travel.weather_advice({"weather": w}) for w in ("晴", "多云", "小雨", "雷阵雨伴大冰雹", "未知"))
+
+
+def test_get_weather_rows_carry_advice_for_every_day(monkeypatch):
+    _patch_weather(monkeypatch, [
+        ("geocoding-api", FakeResponse(geocode_payload())),
+        ("/v1/forecast", FakeResponse(forecast_payload([0, 61, 96]))),
+    ])
+    payload = _load(travel.get_weather("杭州", 3))
+    rows = payload["forecast"]
+    assert len(rows) == 3
+    assert all(row.get("advice") for row in rows), "每一天都要有建议，不管什么天气"
+    assert "天气适宜，适合户外游玩" in rows[0]["advice"]
+    assert "记得带伞" in rows[1]["advice"]
+    assert "不建议出行" in rows[2]["advice"]
+
+
+def test_normalize_weather_attaches_advice_from_real_fields():
+    rows = travel.normalize_weather(WEATHER_ROWS, days=3)
+    assert "记得带伞" in rows[0]["advice"]
+    assert "天气适宜，适合户外游玩" in rows[1]["advice"]
+    # 只剩日期、没有天气内容的行不硬编建议
+    assert "advice" not in travel.normalize_weather([{"date": "2026-12-30"}])[0]
+
+
+def test_plan_itinerary_accepts_origin_city_and_weather(registry):
+    origin_rows = [{
+        "date": "2026-12-30", "weekday": "周三", "weather": "晴",
+        "temp_max": 22, "temp_min": 15, "precip_prob": 10, "wet": False,
+        "slots": {"morning": {"weather": "晴", "temp": 18, "precip_prob": 5, "wet": False}},
+    }]
+    payload = _load(registry.execute("plan_itinerary", {
+        "destination": "茂名", "days": 1, "must_see": ["仙人洞"],
+        "origin_city": "深圳", "origin_weather": origin_rows,
+        "weather": WEATHER_ROWS[:1],
+    }))
+    assert "error" not in payload
+    assert payload["origin"]["city"] == "深圳"
+    assert payload["origin"]["weather"][0]["weather"] == "晴"
+    assert "天气适宜，适合户外游玩" in payload["origin"]["weather"][0]["advice"]
+    assert "slots" in payload["origin"]["weather"][0]
+    params = registry.get("plan_itinerary").parameters
+    assert "origin_city" in params["properties"] and "origin_weather" in params["properties"]
+    assert "origin_city" not in params.get("required", [])
+    desc = registry.get("plan_itinerary").description
+    assert "origin_weather" in desc and "unchanged" in desc
+
+
+def test_plan_itinerary_without_origin_has_no_origin_block(registry):
+    payload = _load(registry.execute("plan_itinerary", {
+        "destination": "茂名", "days": 1, "must_see": ["仙人洞"],
+    }))
+    assert "origin" not in payload

@@ -773,23 +773,18 @@ body.lb-open { overflow: hidden; }
 }
 .flow-ov-sub { margin-top: 6px; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
 
-/* 每天头部：主题独占一行，日期 / 地点数 / 天气同一行（天气始终可见，展开与否都能看到） */
+/* 每天头部：主题独占一行，日期 / 地点数同一行（天气与建议统一放展开后的「天气预报」栏） */
 .flow-day-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
 .flow-day-when { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
-.flow-day-weather {
-  flex: none; padding: 0 7px; border-radius: 999px;
-  background: #f1f5f9; color: var(--ink-2); border: 1px solid #e2e8f0;
-  font-size: 11px; line-height: 1.65; white-space: nowrap;
-}
-.flow-day-weather.wet { background: #eef6ff; color: var(--brand); border-color: #cfe3fb; }
 
-/* 展开后的天气说明 / 被交通时刻撤掉的时段提示 */
+/* 展开后的「天气预报」栏（当天天气 + 建议，不管晴雨冷热都有） */
 .flow-weather-note {
   margin: 0 12px 4px; padding: 7px 10px;
   border-radius: 9px; background: #f8fafc; border: 1px solid #eef2f7;
   font-size: 12px; color: var(--ink-2); line-height: 1.55;
 }
 .flow-weather-note.wet { background: #eff6ff; border-color: #cfe3fb; color: #1c5fb8; }
+.flow-weather-note.danger { background: #fdf1f0; border-color: #f3c9c5; color: #b23b36; font-weight: 600; }
 .flow-cut {
   margin: 0 12px 4px; padding: 6px 10px;
   border-radius: 9px; background: #fff7ea; border: 1px solid #f6e3c2;
@@ -806,13 +801,54 @@ body.lb-open { overflow: hidden; }
 .flow-stop.is-free .flow-stop-name { color: var(--ink-2); }
 .flow-stop.is-free .flow-stop-idx { color: var(--muted); background: #eef2f7; }
 
-/* 分时段天气：挂在当天该时段的第一个地点下方（只列流程里实际提到的时段） */
+/* 每个地点下方的天气小框：优先该时段天气，缺分时段数据时显示「全天 …」 */
 .flow-stop-wx {
-  align-self: flex-start; padding: 0 7px; border-radius: 999px;
+  align-self: flex-start; padding: 1px 8px; border-radius: 8px;
   background: #f1f5f9; color: var(--ink-2); border: 1px solid #e2e8f0;
-  font-size: 11px; line-height: 1.75; white-space: nowrap;
+  font-size: 11px; line-height: 1.7; white-space: normal;
 }
 .flow-stop-wx.wet { background: #eef6ff; color: #1f6fd0; border-color: #d6e8fb; }
+
+/* 跨城行程栏：出发到达目的地（不按天分；起点站→终点站，不列中转站；两城天气） */
+.flow-trips {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 11px 12px;
+  margin-bottom: 10px;
+}
+.flow-trips-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.flow-trips-title { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.flow-trips-sub { font-size: 11.5px; color: var(--muted); }
+.flow-trip {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border: 1px solid #eef2f7; border-radius: 10px;
+  background: #f8fafc;
+}
+.flow-trip + .flow-trip { margin-top: 8px; }
+.flow-trip.danger { border-color: #e9c7c5; background: #fdf8f8; }
+.flow-trip-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.flow-trip-slot {
+  flex: none; padding: 1px 8px; border-radius: 999px;
+  background: var(--brand-soft); color: var(--brand);
+  font-size: 11.5px; font-weight: 600; line-height: 1.7; white-space: nowrap;
+}
+.flow-trip-route {
+  font-size: 13px; font-weight: 600; color: var(--ink);
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.flow-trip-arrow { color: #3d7bd9; font-weight: 400; }
+.flow-trip-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; font-size: 11.5px; color: var(--ink-2); }
+.flow-trip-code { font-weight: 600; color: var(--brand); }
+.flow-trip-wxs { display: flex; flex-wrap: wrap; gap: 6px; }
+.flow-trip-wx {
+  padding: 1px 8px; border-radius: 8px;
+  background: #f1f5f9; border: 1px solid #e2e8f0;
+  font-size: 11px; color: var(--ink-2); line-height: 1.7; white-space: normal;
+}
+.flow-trip-wx.wet { background: #eef6ff; color: #1f6fd0; border-color: #d6e8fb; }
+.flow-trip-advice { font-size: 11.5px; line-height: 1.55; color: var(--ink-2); }
+.flow-trip-advice.danger { color: #b23b36; font-weight: 600; }
 
 /* 流程页顶部的版本条：与路线抽屉同一套观感，多版时才出现 */
 .flow-ver {
