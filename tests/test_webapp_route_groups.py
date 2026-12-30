@@ -184,6 +184,8 @@ _PT = {
     "深圳坪山站": (22.718, 114.334),
     "深圳宝安国际机场": (22.639, 113.812),
     "遵义站": (27.679, 106.931),
+    "遵义会址": (27.693, 106.927),
+    "红军山": (27.690, 106.920),
     "遵义新舟机场": (27.811, 107.099),
     "遵义市": (27.725, 107.031),
     "深圳": (22.543, 114.058),
@@ -366,6 +368,46 @@ def test_assign_plan_keys_groups_sightseeing_routes_by_plan_label():
     keys = _run(plan_keys=r1 + r2)["planKeys"]
     assert keys == ["plan:transit:路线一：亲子轻松线", "plan:transit:路线一：亲子轻松线",
                     "plan:transit:路线二：山海风光线"]
+
+
+@pytestmark_node
+def test_assign_plan_keys_does_not_absorb_a_sightseeing_chain_into_cross_plan():
+    """到达站出发的多段游览链不能被并进跨城方案（跨城与游览分开成组）。"""
+    ride = _seg("ride", "rail", "cross", "", "rail", "深圳北站", "遵义站")
+    ride["artId"] = "artA"
+    ride["planStationFrom"] = "深圳北站"
+    ride["planStationTo"] = "遵义站"
+    c1 = _seg("s1", "transit", "city", "", "transit", "遵义站", "遵义会址")
+    c1["_chain"] = 0
+    c2 = _seg("s2", "transit", "city", "", "transit", "遵义会址", "红军山")
+    c2["_chain"] = 0
+    keys = _run(plan_keys=[ride, c1, c2])["planKeys"]
+    assert keys == ["x:artA", "c:0", "c:0"]
+
+
+@pytestmark_node
+def test_sightseeing_chain_starting_at_arrival_station_is_its_own_group():
+    """跨城方案终点=到达站、游览链起点也是到达站：仍分两组，不按首尾相接合并。"""
+    ride = _seg("ride", "rail", "cross", "x:artA", "rail", "深圳北站", "遵义站")
+    c1 = _seg("s1", "transit", "city", "c:0", "transit", "遵义站", "遵义会址")
+    c2 = _seg("s2", "transit", "city", "c:0", "transit", "遵义会址", "红军山")
+    got = _run([ride, c1, c2])["groups"]
+    assert got is not None and len(got) == 2
+    assert [g["items"] for g in got] == [[0], [1, 2]]
+    # 线上的标签不同也各自成组
+    r1 = [
+        _seg("a1", "rail", "cross", "", "rail", "深圳北站", "遵义站", "前往一：G2930 深圳北出发",
+             "前往一：G2930 深圳北出发"),
+    ]
+    r2 = [
+        _seg("b1", "transit", "city", "", "transit", "遵义站", "遵义会址", "游览一：红色经典线",
+             "游览一：红色经典线"),
+        _seg("b2", "transit", "city", "", "transit", "遵义会址", "红军山", "游览一：红色经典线",
+             "游览一：红色经典线"),
+    ]
+    keys = _run(plan_keys=r1 + r2)["planKeys"]
+    assert keys == ["plan:rail:前往一：G2930 深圳北出发", "plan:transit:游览一：红色经典线",
+                    "plan:transit:游览一：红色经典线"]
 
 
 @pytestmark_node

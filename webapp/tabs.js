@@ -1290,6 +1290,9 @@
     });
     Object.keys(chains).forEach(function (ck) {
       var items = chains[ck];
+      // 只有单段的进站/出站接驳才能并入跨城方案；多段链是市内游览路线，
+      // 即使从到达站出发也要单独成组（跨城方案与游览路线分开）。
+      if (items.length !== 1) return;
       var head = items[0];
       var tail = items[items.length - 1];
       if (!head || !tail) return;
@@ -2250,6 +2253,11 @@
       var bf = segs[b.items[0]];
       if (!af || !al || !bf) return false;
       if (a.label || b.label) return false;
+      // 跨城路线与市内游览路线必须各自成方案，不能因为首尾地名相接就并成一组；
+      // 跨城方案的组里含市内接驳段，所以按「这一组有没有跨城段」判断而不是看首段 scope。
+      var aCross = a.items.some(function (i) { return segs[i] && segs[i].scope === "cross"; });
+      var bCross = b.items.some(function (i) { return segs[i] && segs[i].scope === "cross"; });
+      if (aCross !== bCross) return false;
       if (!samePlace(al.to, bf.from)) return false;
       // 同起点 = 备选方案（两条游览路线 / 两趟车），不是前后两段
       if (samePlace(af.from, bf.from)) return false;

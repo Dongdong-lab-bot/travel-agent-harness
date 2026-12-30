@@ -57,7 +57,7 @@ def test_defaults_when_env_absent(monkeypatch):
     assert config.model == "deepseek-v4-flash"
     assert config.thinking == "disabled"
     assert config.thinking_disabled is True
-    assert config.max_steps == 12
+    assert config.max_steps == 16
     assert config.max_repeats == 2
     assert config.max_tokens == 4096
     assert config.temperature == pytest.approx(0.7)
@@ -82,7 +82,7 @@ def test_blank_api_key_treated_as_missing(monkeypatch):
 def test_invalid_int_falls_back_to_default(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     monkeypatch.setenv("AGENT_MAX_STEPS", "abc")
-    assert Config.from_env(load_dotenv_fn=_noop_loader).max_steps == 12
+    assert Config.from_env(load_dotenv_fn=_noop_loader).max_steps == 16
 
 
 def test_invalid_float_falls_back_to_default(monkeypatch):

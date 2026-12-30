@@ -3251,10 +3251,11 @@ def build_plan(
         "`slots` (morning / afternoon / evening), and the flow page then shows the forecast "
         "weather for each time slot the day actually uses. "
         "Call it without them only when the traveller's transport is genuinely unknown. "
-        "After presenting a concrete multi-stop itinerary when the user did not ask for "
-        "a route, end your reply by asking once whether they want the daily route drawn "
-        "on the map; do not call `plan_route` unless the user explicitly asks for it or "
-        "accepts that offer."
+        "Follow the route rules in your instructions: for a cross-city trip (destination "
+        "not in the user's current city), after this plan call the route tools directly "
+        "to give the required travel options and sightseeing routes (each option with its "
+        "own `plan` label); for an in-city outing, give one combined route plan. Never "
+        "end your reply by asking whether to draw the daily route on the map."
     ),
     parameters={
         "type": "object",

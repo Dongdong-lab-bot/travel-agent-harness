@@ -1185,18 +1185,29 @@ def test_prompt_requires_day_themes_for_plan_itinerary():
 
 
 def test_prompt_fixes_when_routes_are_given(registry):
-    """排行程不等于要路线：明确要才给，否则结尾问一句，不要随机给。"""
+    """路线分跨城/市内两类：跨城两套前往+两套游览，市内一个方案；直接给不问。"""
     from agent_harness.prompts import VACATION_SYSTEM_PROMPT
 
     assert "路线什么时候给（固定规则" in VACATION_SYSTEM_PROMPT
     assert "用户**明确要路线**" in VACATION_SYSTEM_PROMPT
-    assert "不要顺手调用 `plan_route`" in VACATION_SYSTEM_PROMPT
-    assert "要不要我把每天的路线画到地图上？" in VACATION_SYSTEM_PROMPT
+    assert "路线分两种" in VACATION_SYSTEM_PROMPT
+    assert "前往目的城市景点的交通/自驾路线两套方案" in VACATION_SYSTEM_PROMPT
+    assert "游览多个景点的路线两套方案" in VACATION_SYSTEM_PROMPT
+    assert "只有一个景点**时不加游览方案" in VACATION_SYSTEM_PROMPT
+    assert "景点、酒店、餐厅" in VACATION_SYSTEM_PROMPT
+    assert "用户当前就在目的城市（市内）" in VACATION_SYSTEM_PROMPT
+    assert "交通方式怎么选" in VACATION_SYSTEM_PROMPT
+    assert "不要问「要不要把路线画到地图上」" in VACATION_SYSTEM_PROMPT
+    assert "要画路线随时说一声" in VACATION_SYSTEM_PROMPT
+    assert "必须实际生成**游览多个景点的路线两套方案**" in VACATION_SYSTEM_PROMPT
+    assert "不要问「要不要把路线画到地图上」" in VACATION_SYSTEM_PROMPT
+    assert "要不要我把每天的路线画到地图上？" not in VACATION_SYSTEM_PROMPT
     route_desc = registry.get("plan_route").description
-    assert "explicitly asks for a route" in route_desc
-    assert "Do NOT call it merely while planning" in route_desc
+    assert "never end by" in route_desc and "asking whether to draw" in route_desc
+    assert "plan_intercity" in route_desc
     plan_desc = registry.get("plan_itinerary").description
-    assert "do not call `plan_route` unless" in plan_desc
+    assert "Never end your reply by asking" in plan_desc
+    assert "own `plan` label" in plan_desc
 
 
 def test_prompt_puts_each_multi_spot_photo_under_its_own_spot():
